@@ -378,6 +378,14 @@ logoutLink.addEventListener('click', async (ev) => {
   // auto-pick entirely and show the real entry form, however many other
   // identities remain cached.
   sessionStorage.setItem(SUPPRESS_AUTO_IDENTITY_KEY, '1');
+  // Host-bound gate sessions: the cookie belongs to THIS host, so only a request to this host can end it.
+  // A gated path carrying ct_gate_logout=1 makes the gate's /gate/check (reached via forward_auth) answer 302 with
+  // a Set-Cookie that clears it; redirect:'manual' keeps that answer from being followed, the cookie is applied
+  // regardless. Today's gate ignores the parameter (plain whoami answer), so this is harmless there; the zone-wide
+  // cookie is still cleared by the portal call below.
+  try {
+    await fetch('/api/whoami?ct_gate_logout=1', { credentials: 'include', redirect: 'manual', cache: 'no-store' });
+  } catch (_) {}
   try {
     await fetch('https://bunsenbrenner.org/gate/logout?host=bunsenbrenner.org', {
       credentials: 'include',

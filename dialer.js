@@ -705,7 +705,9 @@ async function runIdentityScreen() {
     idEntry.hidden = true;
     idGateRequired.hidden = false;
     idGateLoginBtn.onclick = () => {
-      location.href = `https://bunsenbrenner.org/gate/start?host=${encodeURIComponent(location.host)}&return=${encodeURIComponent(location.pathname)}`;
+      // Return to a GATED path (Caddyfile: /login-return, redirects to /): a host-bound gate hands the login over as
+      // ?ct_gate_code=..., which only a request that passes forward_auth redeems; the ungated page `/` never would.
+      location.href = `https://bunsenbrenner.org/gate/start?host=${encodeURIComponent(location.host)}&return=${encodeURIComponent('/login-return')}`;
     };
     return;
   }
