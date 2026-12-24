@@ -10,6 +10,18 @@
 // private key) over a different transport. Still live, still ephemeral,
 // still requires both devices online within the pairing window.
 //
+// What the pairing code protects against, and what it does not: the 8-character code is shown on the new
+// device and typed on the already-paired one, so it travels out of band between the two people's screens. The
+// derived AES key is bound to the code and to both public keys (HKDF), so the identity can only be decrypted by
+// the device that published that exact key under that exact code, and a different code or a substituted public key
+// derives a different key and fails instead of silently succeeding. It does NOT hide anything from the bridge:
+// the bridge relays the code (it looks the offer up by it) and both public keys, so a malicious or compromised
+// bridge that actively substitutes keys can still run the exchange with each side. The protection is against
+// passive observers and against a second, different offer for a code already in use -- not against the relay.
+//
+// Version skew: both devices must run the same version of this page. A page that was loaded before the HKDF
+// binding (or one from after it) derives a different key, and the decrypt then fails -- see pairAsNewDevice.
+//
 // Split out of app.js as part of the client-code consolidation
 // (CADS-webconference-demo#91); every function/const here is a verbatim
 // move, comments included, with no behavior change. `api` is imported from
@@ -100,7 +112,12 @@ async function pairAsNewDevice(email) {
     const poll = await api(`/pair/poll?code=${encodeURIComponent(code)}`);
     if (poll.ready) {
       const sharedKey = await pairingSharedKey(keyPair.privateKey, pubJwk, poll.oldDevicePubKeyJwk, code, 'decrypt');
-      const receivedIdentity = await pairingDecrypt(sharedKey, poll.iv, poll.ciphertext);
+      let receivedIdentity;
+      try {
+        receivedIdentity = await pairingDecrypt(sharedKey, poll.iv, poll.ciphertext);
+      } catch (e) {
+        throw new Error('The other device sent its account, but this page could not read it. The two devices are most likely running different versions of the app, or the code was typed wrong. Reload the page on BOTH devices and pair again');
+      }
       const key = storageKeyFor(email);
       // CADS-webconference-demo#119 follow-up: this reads-then-writes the
       // SAME localStorage key identity.js's loadOrCreateIdentity does, so it
