@@ -23,7 +23,24 @@ export function probe(opts) {
     c.width = 320; c.height = 240;
     const g = c.getContext('2d');
     let idx = 0;
+    // opts.holeAfterSwitchMs: stop producing video frames (audio keeps running) for that long, 1.5 s after the
+    // call switched to the direct channel -- a starved, throttled or low-light sender does the same by accident.
+    e2e.holdPaint = false;
+    if (opts.holeAfterSwitchMs) {
+      let armed = false;
+      setInterval(() => {
+        const b = document.getElementById('transport-badge');
+        if (armed || !b || !b.textContent.includes('direct-channel')) return;
+        armed = true;
+        setTimeout(() => {
+          e2e.holdPaint = true;
+          e2e.holeAt = Date.now();
+          setTimeout(() => { e2e.holdPaint = false; }, opts.holeAfterSwitchMs);
+        }, 1500);
+      }, 50);
+    }
     const paint = () => {
+      if (e2e.holdPaint) return;
       const [r, gg, b] = PALETTE[idx % PALETTE.length];
       g.fillStyle = `rgb(${r},${gg},${b})`;
       g.fillRect(0, 0, c.width, c.height);

@@ -31,6 +31,20 @@ services:
       - webconference-demo-bridge
     restart: unless-stopped
 
+  # One-time ownership change for the bridge's state volume, safe to run any number of times (chown to the same
+  # owner is a no-op). The bridge runs as the unprivileged `node` user (uid 1000); a volume created by an older,
+  # root-running image stays root-owned and the bridge would refuse to start ("state directory ... not writable").
+  # Runs automatically before the bridge; to run it alone:
+  #   docker compose -f <this file> run --rm webconference-demo-bridge-init
+  # Rollback needs nothing here: root (the previous image) can write a volume owned by uid 1000 as well.
+  webconference-demo-bridge-init:
+    image: node:20-bookworm-slim
+    user: "0:0"
+    command: ["chown", "-R", "1000:1000", "/srv/data"]
+    volumes:
+      - webconference_demo_access_requests:/srv/data
+    restart: "no"
+
   webconference-demo-bridge:
     # Directory + presence + call-signaling service (email-based dialing) --
     # see bridge/server.js's own header comment for the full design and the
@@ -140,6 +154,9 @@ services:
       - PLAY_TURN_PER_HOUR=${PLAY_TURN_PER_HOUR:-200}
     volumes:
       - webconference_demo_access_requests:/srv/data
+    depends_on:
+      webconference-demo-bridge-init:
+        condition: service_completed_successfully
     expose:
       - "8791"
     restart: unless-stopped

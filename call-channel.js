@@ -26,16 +26,15 @@
 // a subtle behavior change for a purely cosmetic win, so it stays
 // duplicated, same "prefer duplication over risk" call as before.
 //
-// CADS-webconference-demo#91 (temporary, per the consolidation plan): same
-// circular-import stopgap camera.js/video-filters.js already use, for
-// setupControls/returnToDialerAfterHangup (shared plumbing still owned by
-// app.js -- see its own header comment there) and activeCallBye (shared
-// mutable state between this transport and the webrtc one; setActiveCallBye
-// is a real setter, not a read-only stopgap, since this module genuinely
-// reassigns it, not just reads it -- see the cycle 9 lesson on why that
-// needs a setter rather than a plain import). To be repointed if
-// setupControls/returnToDialerAfterHangup/activeCallBye ever move out of
-// app.js.
+// CADS-webconference-demo#176: setupControls/returnToDialerAfterHangup/
+// setActiveCallBye live in call-controls.js, shared plumbing between this
+// transport and the webrtc one (setActiveCallBye is a real setter, not a
+// read-only import, since this module genuinely reassigns activeCallBye,
+// not just reads it -- see the cycle 9 lesson on why that needs a setter).
+// Previously imported back from app.js (a real circular import -- app.js
+// imports runChannelMediaCall from this file) as a temporary stopgap;
+// importing from call-controls.js instead means this module no longer
+// depends on app.js at all.
 //
 // CADS-webconference-demo#91 (cycle 17): constructs its own
 // createChannelCallSession(media) and registers it via setActiveSession,
@@ -63,9 +62,10 @@ import {
   remoteVideo, remoteEmpty, localVideo, localEmpty, log, setIceState,
 } from './ui-dom.js';
 import { createAckWaiter, flushOutbox } from './chat-glue.js';
+import { isValidSeq } from './chatStore.js';
 import { getLocalMedia } from './camera.js';
 import { createChannelCallSession, setActiveSession } from './call-session.js';
-import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './app.js';
+import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './call-controls.js';
 
 // Live-reported (call-transport-shared.js's joinChannel own comment has
 // the full root-cause detail): the Noise handshake's own readFramed calls
@@ -194,6 +194,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     if (heartbeatWatchdogTimer) clearInterval(heartbeatWatchdogTimer);
     heartbeatSendTimer = null;
     heartbeatWatchdogTimer = null;
+    clearInterval(videoFreezeTimer); // declared further down, always initialised before any caller can run
   }
   function startHeartbeat() {
     heartbeatLastSeen = Date.now();
@@ -270,6 +271,47 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     pendingChunks.length = 0;
     log(`remote video stream failed permanently after ${mediaRecreateAttempts} recovery attempt(s): ${e.message}`);
   }
+  // Frozen-video recovery. A hole in the SENDER's video (a starved or throttled sender tab, a low-light camera that
+  // stops producing frames) leaves a gap in the video track's buffered range only -- the audio track has none -- and
+  // the encoder's next keyframe comes seconds later (~3.4 s with MediaRecorder's VP8). Measured: either the audio
+  // clock runs on through the gap while no further video frame is ever decoded, or the clock parks in front of the
+  // gap (seek pending, readyState < HAVE_FUTURE_DATA). The data after the gap is P-frames until that keyframe, so
+  // seeking to "the current position" or to the start of the next range cannot be satisfied; a seek near the live
+  // edge can, as soon as the range after the hole contains a keyframe (the browser then starts decoding at it).
+  // Audio and video jump together, so they stay in sync; a few seconds of the call are skipped, not frozen for good.
+  // Receiver-local, nothing on the wire changes, so old peers are unaffected. Detected as "no new video frame for
+  // FREEZE_AFTER_MS" (also when playback never started) and retried every FREEZE_RETRY_MS until frames flow again.
+  const FREEZE_CHECK_MS = 500;
+  const FREEZE_AFTER_MS = 1500;
+  const FREEZE_RETRY_MS = 3000;
+  const FREEZE_LIVE_EDGE_MARGIN_S = 0.3;
+  let freezeFrames = -1;
+  let freezeFramesSince = 0;
+  let freezeFramesAtTime = 0;
+  let freezeNextTryAt = 0;
+  const videoFreezeTimer = setInterval(() => {
+    if (!sourceBuffer || !remoteVideo.videoWidth || !remoteVideo.getVideoPlaybackQuality) return;
+    const now = Date.now();
+    const frames = remoteVideo.getVideoPlaybackQuality().totalVideoFrames;
+    const t = remoteVideo.currentTime;
+    if (frames !== freezeFrames) {
+      freezeFrames = frames; freezeFramesSince = now; freezeFramesAtTime = t;
+      return;
+    }
+    if (now - freezeFramesSince < FREEZE_AFTER_MS || now < freezeNextTryAt) return;
+    freezeNextTryAt = now + FREEZE_RETRY_MS;
+    const ranges = remoteVideo.buffered;
+    const liveEdge = ranges.length ? ranges.end(ranges.length - 1) : 0;
+    const target = liveEdge - FREEZE_LIVE_EDGE_MARGIN_S;
+    if (target > t + 0.5) {
+      log(`remote video frozen at ${t.toFixed(2)}s, ${(liveEdge - t).toFixed(1)}s of media buffered -- jumping to the live edge`);
+      remoteVideo.currentTime = target;
+      if (remoteVideo.paused) remoteVideo.play().catch(() => {}); // autoplay never fired if the hole came before the first playable data
+    } else if (t - freezeFramesAtTime >= 1) {
+      log(`remote video frozen at ${t.toFixed(2)}s (clock running, no new frames) -- restarting the video pipeline`);
+      remoteVideo.currentTime = t;
+    }
+  }, FREEZE_CHECK_MS);
   function flushPending() {
     if (remoteMediaFatal) { pendingChunks.length = 0; return; }
     if (sourceBuffer && !sourceBuffer.updating && pendingChunks.length) {
@@ -357,6 +399,16 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // which side reconnects first not matter.
   const CHANNEL_RECONNECT_GRACE_MS = 20000; // matches ICE_RESTART_GRACE_MS
   let channelReconnectAttempted = false;
+  // CADS-webconference-demo#164: hoisted above this receive-loop IIFE (it used
+  // to be declared only after `await getLocalMedia()`, well below). The IIFE
+  // starts running immediately, concurrently with that await -- if the call
+  // ends (TAG_BYE) or a bad frame arrives while getLocalMedia() is still
+  // pending (e.g. the camera permission prompt), its teardown referenced
+  // these two `let`s before the line that declared them had ever executed,
+  // throwing a TDZ ReferenceError that killed this whole async IIFE before
+  // ws.close()/setActiveSession(null)/returnToDialerAfterHangup() could run.
+  let recorder = null;
+  let activeMediaBackpressureInterval = null; // CADS-webconference-demo#70 -- cleared in onHangup below
   (async () => {
     while (true) {
       let cipher;
@@ -530,7 +582,12 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
             } else if (parsed) {
               const { seq, text } = parsed;
               addChatMessage(text, 'peer');
-              if (chatStore && peerEmail && seq != null) {
+              // CADS-webconference-demo#167: seq is peer-controlled -- see
+              // chat-glue.js's matching backgroundChatSession comment for why
+              // `!= null` wasn't enough (poisons the sync cursor, and a
+              // string with quote/bracket characters crashes messenger-ui.js's
+              // querySelector on every later render of this conversation).
+              if (chatStore && peerEmail && isValidSeq(seq)) {
                 // CADS-webconference-demo#43 (finding 2) -- see
                 // backgroundChatSession's matching comment. Persist before
                 // acking, not after (or not at all, as before).
@@ -577,8 +634,6 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // a true no-op session, registered so camera.js/video-filters.js resolve
   // to a real (inert) session during a channel call instead of finding none.
   setActiveSession(createChannelCallSession(media));
-  let recorder = null;
-  let activeMediaBackpressureInterval = null; // CADS-webconference-demo#70 -- cleared in onHangup below
   if (media.kind === 'media') {
     localVideo.srcObject = media.stream;
     localEmpty.style.display = 'none';

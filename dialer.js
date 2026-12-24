@@ -25,7 +25,7 @@ import {
   simpleModeEnterBtn, simpleExitBtn, simplePracticeBtn, showSimpleScreen, showMessengerShell,
   showAlertOverlay,
 } from './ui-dom.js';
-import { computeAttestation, loadStoredIdentity, SUPPRESS_AUTO_IDENTITY_KEY } from './identity.js';
+import { computeAttestation, loadStoredIdentity, StoredIdentityUnreadableError, SUPPRESS_AUTO_IDENTITY_KEY } from './identity.js';
 import { loadOrPairIdentity } from './pairing.js';
 import { withTimeout, WASM_INIT_TIMEOUT_MS } from './call-transport-shared.js';
 import { syncNow } from './sync.js';
@@ -139,8 +139,26 @@ async function runDialer(identity, { verified = false } = {}) {
   // free-text identity was never actually logged in anywhere to log out of.
   logoutLink.hidden = !verified;
 
-  await api('/register', { body: { email: identity.email, holderPub: identity.holderPub, noisePub: identity.noisePub } });
-  pollEvery(() => api('/heartbeat', { body: { email: identity.email } }), 15000);
+  // CADS-webconference-demo#157: this bridge's directory is in-memory only
+  // (wiped on every restart/redeploy -- start-webconference-on-boot.sh
+  // force-recreates the container on every boot), but this tab registers
+  // exactly once per page load and never checks either call's own result.
+  // A failed initial /register, or a directory wiped out from under an
+  // already-open tab later, used to mean every subsequent heartbeat (and
+  // every call to/from this identity) kept failing silently until the user
+  // thought to reload. Retry /register on an initial failure, and
+  // re-register automatically the moment the heartbeat sees the 404 that
+  // means "the bridge doesn't know this email anymore".
+  const registerWithBridge = () => api('/register', { body: { email: identity.email, holderPub: identity.holderPub, noisePub: identity.noisePub } });
+  const initialRegister = await registerWithBridge();
+  if (initialRegister.error) log(`initial /register failed (${initialRegister.error}) -- will retry automatically`);
+  pollEvery(async () => {
+    const hb = await api('/heartbeat', { body: { email: identity.email } });
+    if (hb._status === 404) {
+      log('bridge heartbeat says this identity is not registered -- re-registering');
+      await registerWithBridge();
+    }
+  }, 15000);
   ensureNotificationPermission(); // CADS-webconference-demo#55
 
   dialForm.addEventListener('submit', async (ev) => {
@@ -705,7 +723,9 @@ async function runIdentityScreen() {
     idEntry.hidden = true;
     idGateRequired.hidden = false;
     idGateLoginBtn.onclick = () => {
-      location.href = `https://bunsenbrenner.org/gate/start?host=${encodeURIComponent(location.host)}&return=${encodeURIComponent(location.pathname)}`;
+      // Return to a GATED path (Caddyfile: /login-return, redirects to /): a host-bound gate hands the login over as
+      // ?ct_gate_code=..., which only a request that passes forward_auth redeems; the ungated page `/` never would.
+      location.href = `https://bunsenbrenner.org/gate/start?host=${encodeURIComponent(location.host)}&return=${encodeURIComponent('/login-return')}`;
     };
     return;
   }
@@ -738,19 +758,26 @@ async function runIdentityScreen() {
     // CADS-webconference-demo#133: goes through identity.js's loadStoredIdentity
     // now, not a raw JSON.parse -- the stored value is AES-GCM-encrypted since
     // #133 (or transparently migrated from a pre-#133 plaintext blob on read),
-    // no longer plain JSON a direct parse can read. loadStoredIdentity already
-    // has its own try/catch (returns null on a decrypt failure, logged there);
-    // this call site's own #32 "drop the corrupted entry" behavior is preserved
-    // for a genuine failure -- loadStoredIdentity returning null after logging
-    // an error is exactly that case, not a *different* failure mode to handle.
+    // no longer plain JSON a direct parse can read.
+    //
+    // CADS-webconference-demo#162: this used to treat ANY read failure as "the
+    // #32 corrupted-entry case" -- deleting lastKey outright and falling
+    // through to the identity form, where typing the same email back in would
+    // mint (via loadOrCreateIdentity) and persist a BRAND NEW identity,
+    // permanently destroying the real holder/noise private keys (and every
+    // local chat row they could decrypt) over what could just as easily be a
+    // transient failure, not real corruption. loadStoredIdentity now throws
+    // StoredIdentityUnreadableError instead of returning null for exactly this
+    // case, so it can't be confused with "genuinely nothing stored here" --
+    // leave the blob in place and surface the failure instead of erasing it.
     const lastKey = existingKeys[existingKeys.length - 1];
-    const identity = await loadStoredIdentity(lastKey);
-    if (!identity) {
-      log('stored identity was unreadable, ignoring it');
-      localStorage.removeItem(lastKey);
-    } else {
+    try {
+      const identity = await loadStoredIdentity(lastKey);
       await runDialer(identity);
       return;
+    } catch (e) {
+      if (!(e instanceof StoredIdentityUnreadableError)) throw e;
+      log(`stored identity was unreadable (${e.message}) -- left in place, not deleted; reload to retry`);
     }
   }
 
@@ -791,6 +818,13 @@ async function runIdentityScreen() {
     try {
       const identity = await loadOrPairIdentity(email);
       await runDialer(identity);
+    } catch (e) {
+      // CADS-webconference-demo#162: same reasoning as runIdentityScreen's own
+      // auto-login catch above -- surface this instead of letting
+      // loadOrCreateIdentity (inside loadOrPairIdentity) overwrite the
+      // still-present, just-unreadable blob with a brand-new identity.
+      if (!(e instanceof StoredIdentityUnreadableError)) throw e;
+      log(`stored identity was unreadable (${e.message}) -- left in place, not replaced; reload to retry`);
     } finally {
       if (submitBtn) submitBtn.disabled = false;
     }

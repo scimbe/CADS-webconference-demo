@@ -155,6 +155,35 @@ script's own header comment for every env var). The TLS certificate is issued
 holds that credential; see CADS-Tunnel's `docs/dns01-desec.md` for the full
 cert-issuance walkthrough.
 
+### Updating a running deployment (and rolling back)
+
+Merging to `main` deploys nothing; an update is done by hand on the host, in this order:
+
+1. Remember the rollback point: `git rev-parse HEAD`, and keep the running images, e.g.
+   `docker tag <bridge image> webconference-bridge:previous` (`docker compose -f <file> images` lists them).
+2. `git pull`, then `./build-wasm.sh` (the browser half of the wire protocol, `pkg/`).
+3. **Rebuild the grant CLI.** The bridge image does not compile it: it copies the binary that is already in
+   `video-call-grant/target/release/` (`additional_contexts: grant-bin`), so an `up --build` without this step
+   silently keeps minting grants with the old binary. Build it with the version pinned in `video-call-grant/Cargo.toml`
+   (`ct-common`, tag `v0.5.3`; `Cargo.lock` is committed):
+   `cargo build --release --manifest-path video-call-grant/Cargo.toml`, or without a local toolchain
+   `docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim cargo build --release`.
+   v0.5.3 renamed `channel::verify` to `verify_stateless` (only used by the CLI's own tests); minting is
+   byte-identical to the previous v0.4.13 build for the same keys, so grants and the edge are unaffected.
+4. `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d`
+   (`./run-demo.sh up` for the base file). The Caddyfile is bind-mounted, the client JavaScript is baked into the
+   origin image: both change together, so the origin container is recreated by this command. The one-time
+   `webconference-demo-bridge-init` service runs first and gives the bridge's state volume to the unprivileged
+   `node` user (uid 1000); it is safe to run again at any time. The bridge refuses to start, with a message naming
+   the directory, if it still cannot write its state.
+5. Check `docker compose ... logs webconference-demo-bridge` shows `listening`, then place a test call.
+
+**Rollback:** `git checkout <rollback commit>`, repeat steps 2-4 from that commit (rebuild `pkg/` and the grant CLI
+there, they are build outputs and not in git), or, if the images were kept, `docker tag` them back and run
+`docker compose ... up -d --no-build`. Nothing needs undoing in the data: the volume stays owned by uid 1000, which
+the previous root-running bridge image can still write, and the sync store and access-request files keep their format.
+Clients that were loaded after the update only need a page reload once the old version is back.
+
 ## Self-hosting: running your own instance (not on the operator's host)
 
 This demo needs a **CADS-Tunnel plane you control** (an edge + control-plane you

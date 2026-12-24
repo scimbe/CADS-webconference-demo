@@ -147,6 +147,19 @@ function hexToBytes(hex) {
   return new Uint8Array(hex.match(/.{2}/g).map((h) => parseInt(h, 16)));
 }
 
+// CADS-webconference-demo#167: the one check every peer-supplied `seq` has
+// to pass before it's trusted as an IndexedDB key component or rendered
+// into a CSS attribute selector (messenger-ui.js's appendConvMessage/
+// markConvMessageDelivered) -- a non-integer/negative/non-finite seq would
+// otherwise poison the numeric sync cursor and, worse, a string containing
+// quote/bracket characters would make querySelector throw on every later
+// render of that conversation. Shared by this file's own BroadcastChannel
+// check and every receive site across chat-glue.js/call-channel.js, so
+// there's exactly one definition of "valid seq" to keep in sync.
+export function isValidSeq(seq) {
+  return typeof seq === 'number' && Number.isInteger(seq) && Number.isSafeInteger(seq) && seq >= 0;
+}
+
 async function deriveKey(holderPrivHex) {
   const baseKey = await crypto.subtle.importKey('raw', hexToBytes(holderPrivHex), 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
@@ -196,7 +209,7 @@ export class ChatStore {
         || typeof d.peerEmail !== 'string' || !d.peerEmail
         || (d.from !== 'me' && d.from !== 'peer')
         || !contentValid
-        || !Number.isInteger(d.seq) || !Number.isSafeInteger(d.seq) || d.seq < 0
+        || !isValidSeq(d.seq)
         || !Number.isFinite(d.ts)
       ) {
         return;
@@ -594,6 +607,39 @@ export class ChatStore {
     );
   }
 
+  // CADS-webconference-demo#159: the single most recent row for a
+  // conversation, for the contact-list preview -- history() decrypts and
+  // returns EVERY row (up to MAX_MESSAGES_PER_CONVERSATION), including full
+  // file bodies, just so the caller can pick the last one. renderContacts
+  // called this on every contact on a 5s poll (and after most user
+  // actions), so a conversation with a real file/image attachment got
+  // re-read and re-decrypted in full, repeatedly, forever. Opens the
+  // byConversation index with a REVERSE cursor instead, so this never
+  // touches more than exactly one row no matter how long the conversation
+  // is. A file row's body is never decrypted here at all --
+  // fileName/fileMimeType/fileSize are already in-the-clear metadata (see
+  // this class's own header comment), enough for a preview on their own.
+  async lastMessage(peerEmail) {
+    const db = await this._getDb();
+    const conversation = conversationKey(this.identity.email, peerEmail);
+    const row = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const idx = tx.objectStore(STORE).index('byConversation');
+      const range = IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity]);
+      const req = idx.openCursor(range, 'prev');
+      req.onsuccess = (ev) => resolve(ev.target.result ? ev.target.result.value : null);
+      tx.onerror = () => reject(tx.error);
+    });
+    if (!row) return null;
+    const base = { peerEmail: row.peerEmail, seq: row.seq, from: row.from, ts: row.ts, pending: !!row.pending, kind: row.kind || 'text' };
+    if (row.kind === 'file') return { ...base, fileName: row.fileName, fileMimeType: row.fileMimeType, fileSize: row.fileSize };
+    try {
+      return { ...base, text: await this._decrypt(row.iv, row.ciphertext, row) };
+    } catch {
+      return { ...base, text: '', corrupted: true };
+    }
+  }
+
   // Outbox: every not-yet-delivered outgoing message for one peer, oldest
   // first -- what setupChatChannel's 'open' handler flushes the moment a
   // live channel to that peer actually exists. CADS-webconference-demo#24:
@@ -653,7 +699,14 @@ export class ChatStore {
         const cursor = ev.target.result;
         if (!cursor) return resolve();
         if (cursor.value.seq === seq && cursor.value.pending) {
-          cursor.update({ ...cursor.value, pending: false });
+          // Integration fix on top of #166: rowsSince() cursors by the auto-increment `id`, so a row that is
+          // flipped to delivered IN PLACE keeps its old (low) id -- if a newer row was already pushed in the
+          // meantime (e.g. a message from the peer arrived while this one was queued), the push cursor is past
+          // it and it would never reach the other devices. Re-insert it so its id is the moment it became
+          // eligible for sync. (conversation, seq, from, ciphertext and the AAD do not involve `id`.)
+          const { id, ...rest } = cursor.value;
+          cursor.delete();
+          tx.objectStore(STORE).add({ ...rest, pending: false });
         }
         cursor.continue();
       };
@@ -661,15 +714,26 @@ export class ChatStore {
     });
   }
 
-  // CADS-webconference-demo#87/#88: raw (still-encrypted) rows for a
-  // conversation past a given seq, for the cross-device sync push. Pending
-  // (not-yet-delivered) drafts are excluded -- a second device must never
-  // attempt to re-deliver an outgoing message the originating device
-  // hasn't actually sent yet; once it's genuinely sent, markDelivered()
-  // flips pending false and the next push picks it up normally.
-  async rowsSince(peerEmail, sinceSeq) {
+  // CADS-webconference-demo#87/#88/#166: raw (still-encrypted) rows for a
+  // conversation past a given cursor, for the cross-device sync push.
+  // Pending (not-yet-delivered) drafts are excluded -- a second device
+  // must never attempt to re-deliver an outgoing message the originating
+  // device hasn't actually sent yet; once it's genuinely sent,
+  // markDelivered() flips pending false and the next push picks it up
+  // normally.
+  //
+  // Cursor is this row's auto-increment `id` (its STRICT insertion order
+  // in this store), not `seq` (a Lamport seq -- causal order, not
+  // insertion order). A message queued offline and only delivered after
+  // newer rows were already pushed, or a peer message that happens to
+  // carry a lower seq than one already pushed, would fall below a
+  // seq-based cursor and never get pushed at all. `id` has no such gap:
+  // every row this device ever writes gets a strictly-increasing id the
+  // moment it's written, in the exact order a later push cycle will see
+  // it, regardless of what seq it carries or when it becomes non-pending.
+  async rowsSince(peerEmail, sinceId) {
     const records = await this._recordsForConversation(peerEmail);
-    return records.filter((r) => r.seq > (sinceSeq || 0) && !r.pending);
+    return records.filter((r) => r.id > (sinceId || 0) && !r.pending);
   }
 
   // CADS-webconference-demo#87/#88: writes a row that arrived ALREADY

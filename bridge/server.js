@@ -33,6 +33,7 @@ const http = require('http');
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
 const { mediaFallbackDecision } = require('./media-fallback.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
@@ -198,8 +199,28 @@ const contactRequests = new Map();
 // needs a real SMTP/webhook config surface and is a separate feature, not a
 // data-loss bug fix; the admin UI already lists pending requests whenever
 // an admin next signs in, and now they'll actually still be there.
+// A state file whose directory the process cannot write to used to fail only as a log line on every later
+// persist, so access requests and the sync store silently stopped surviving a restart (seen after the bridge
+// image started running as the unprivileged `node` user against an existing, root-owned volume). Check at start
+// with a real write and stop with a message that names the directory and the fix.
+function assertStateDirWritable(file, what) {
+  const dir = path.dirname(path.resolve(file));
+  const probe = path.join(dir, `.write-probe-${process.pid}`);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+  } catch (e) {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : '?';
+    console.error(`bridge: cannot start -- the state directory ${dir} (for ${what}: ${file}) is not writable by uid ${uid} (${e.code || e.message}).`);
+    console.error('bridge: persisted state would silently be lost on the next restart. Fix the ownership of that directory/volume once:');
+    console.error(`bridge:   chown -R ${uid}:${uid} <that directory or volume>   (compose deployments: docker compose ... run --rm webconference-demo-bridge-init)`);
+    process.exit(1);
+  }
+}
 const accessRequests = new Map();
 const ACCESS_REQUESTS_FILE = process.env.WEBCONFERENCE_ACCESS_REQUESTS_FILE || './access-requests.json';
+assertStateDirWritable(ACCESS_REQUESTS_FILE, 'access requests');
 try {
   const raw = fs.readFileSync(ACCESS_REQUESTS_FILE, 'utf8');
   for (const entry of JSON.parse(raw)) {
@@ -245,33 +266,82 @@ function persistAccessRequests() {
 // comment, not silently dropped).
 const syncStore = new Map();
 const SYNC_STORE_FILE = process.env.WEBCONFERENCE_SYNC_STORE_FILE || './sync-store.json';
+assertStateDirWritable(SYNC_STORE_FILE, 'the sync store');
 // CADS-webconference-demo#77's own precedent: unbounded per-identity growth
 // here is the exact same shared-storage-exhaustion shape that issue fixed
 // client-side -- bounding it server-side too, FIFO-pruned oldest-revision-
 // first once exceeded, same reasoning.
 const MAX_SYNC_MESSAGES_PER_IDENTITY = 20_000;
+// CADS-webconference-demo#160: row COUNT alone doesn't bound total bytes --
+// a handful of real file/image attachments (each stored as a JSON number
+// array, ~3.5-4x the raw bytes) can still make one identity's state huge
+// well under the 20,000-row cap. Tracked incrementally (approxMessageBytes
+// below) rather than re-serializing the whole array on every push just to
+// check it.
+const MAX_SYNC_BYTES_PER_IDENTITY = 100 * 1024 * 1024; // 100MB of JSON-encoded message rows
 try {
   const raw = fs.readFileSync(SYNC_STORE_FILE, 'utf8');
   for (const [email, state] of Object.entries(JSON.parse(raw))) {
+    state.approxMessageBytes = state.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
     syncStore.set(email, state);
   }
   console.log(`loaded sync state for ${syncStore.size} identit(y/ies) from ${SYNC_STORE_FILE}`);
 } catch (e) {
   if (e.code !== 'ENOENT') console.log(`could not load ${SYNC_STORE_FILE}: ${e.message} -- starting with no sync state`);
 }
-function persistSyncStore() {
+// CADS-webconference-demo#160: this used to run synchronously (writeFileSync,
+// the whole store, for every identity) on EVERY /sync/push -- including each
+// individual chunk of a large file's chunked upload (sync.js's own
+// pushChunkedRow sends one /sync/push PER CHUNK, so a single big attachment
+// could mean thousands of full-store rewrites in a row). Debounced instead:
+// a push just marks the store dirty and schedules one write a short delay
+// later, coalescing a burst of pushes (the common case) into a single
+// rewrite; a process exit still flushes any pending write first.
+let persistTimer = null;
+let persistDirty = false;
+function writeSyncStoreNow() {
+  persistDirty = false;
   const tmp = `${SYNC_STORE_FILE}.tmp-${process.pid}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(syncStore)));
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(syncStore), (k, v) => (k === 'approxMessageBytes' ? undefined : v)));
     fs.renameSync(tmp, SYNC_STORE_FILE);
   } catch (e) {
     console.log(`could not persist sync store to ${SYNC_STORE_FILE}: ${e.message}`);
   }
 }
+const SYNC_STORE_PERSIST_DEBOUNCE_MS = 2000;
+function persistSyncStore() {
+  persistDirty = true;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (persistDirty) writeSyncStoreNow();
+  }, SYNC_STORE_PERSIST_DEBOUNCE_MS);
+  persistTimer.unref?.();
+}
+process.on('exit', () => {
+  if (persistDirty) writeSyncStoreNow();
+});
+// The 'exit' handler above only covers process.exit()/natural event-loop-
+// empty exits -- a SIGTERM (what `docker stop`/a container orchestrator
+// sends, and what start-webconference-on-boot.sh's own force-recreate-on-
+// every-boot ultimately triggers) has no listener installed by default,
+// so Node's default action terminates the process immediately WITHOUT
+// emitting 'exit' at all -- confirmed live: without this, up to
+// SYNC_STORE_PERSIST_DEBOUNCE_MS worth of pushes could be silently lost on
+// every single graceful restart, a real regression the debounce above
+// would otherwise introduce. SIGINT (Ctrl+C, local/manual runs) gets the
+// same treatment for the same reason.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    if (persistDirty) writeSyncStoreNow();
+    process.exit(0);
+  });
+}
 function getSyncState(email) {
   let state = syncStore.get(email);
   if (!state) {
-    state = { nextRevision: 1, messages: [], contacts: { entries: {} }, blocked: { entries: {} } };
+    state = { nextRevision: 1, messages: [], contacts: { entries: {} }, blocked: { entries: {} }, approxMessageBytes: 0 };
     syncStore.set(email, state);
   }
   return state;
@@ -299,9 +369,41 @@ const pendingChunkedMessages = new Map();
 // legitimate retry-from-scratch), so this only bounds truly distinct,
 // still-incomplete uploads.
 const MAX_PENDING_CHUNKED_UPLOADS_PER_IDENTITY = 20;
+// CADS-webconference-demo#160: the count cap above bounds how many DISTINCT
+// incomplete uploads one identity can hold, but not for how LONG -- a
+// client that starts an upload (chunkIndex 0) and then goes away for good
+// (closed tab, uninstalled, dead device) left its buffer sitting in that
+// identity's small budget forever, right alongside genuinely in-progress
+// ones. 10 minutes is generous for a real multi-chunk upload (even a
+// slow/retrying one) and short relative to this bridge's day-scale sweep
+// intervals elsewhere.
+const PENDING_CHUNK_UPLOAD_TTL_MS = 10 * 60_000;
+function pruneExpiredChunkUploads() {
+  const cutoff = Date.now() - PENDING_CHUNK_UPLOAD_TTL_MS;
+  for (const [key, pending] of pendingChunkedMessages) {
+    if (pending.startedAt < cutoff) pendingChunkedMessages.delete(key);
+  }
+}
+setInterval(pruneExpiredChunkUploads, 60_000).unref();
+// CADS-webconference-demo#160 -- see MAX_SYNC_CHUNK_COUNT's own comment at
+// its one call site.
+const MAX_SYNC_CHUNK_COUNT = 20_000;
 function pendingChunkKeysFor(email) {
   const prefix = `${email}:`;
   return [...pendingChunkedMessages.keys()].filter((k) => k.startsWith(prefix));
+}
+// CADS-webconference-demo#160: state.approxMessageBytes is maintained
+// incrementally by these two instead of re-running
+// JSON.stringify(state.messages) on every push/evict just to enforce
+// MAX_SYNC_BYTES_PER_IDENTITY -- cheap even for a very large, long-lived
+// store.
+function pushSyncMessageRow(state, row) {
+  state.messages.push(row);
+  state.approxMessageBytes += JSON.stringify(row).length;
+}
+function popOldestSyncMessageRow(state) {
+  const [row] = state.messages.splice(0, 1);
+  if (row) state.approxMessageBytes -= JSON.stringify(row).length;
 }
 // Last-write-wins merge, identical rule to app.js's localSetFor.merge() --
 // the server has to converge on the SAME result the client would reach
@@ -345,6 +447,22 @@ function prunePairingOffers() {
     if (offer.offeredAt < cutoff) pairingOffers.delete(code);
   }
 }
+// CADS-webconference-demo#163: declared before the FIRST makeRateLimiter()
+// call below (pairingRateLimited) -- makeRateLimiter itself is a hoisted
+// function declaration so calling it early is fine, but it closes over
+// this array, which is not; declaring it any later (even just above the
+// function itself, textually closer) would TDZ-throw on this exact call.
+const allRateLimiters = [];
+function pruneRateLimiters() {
+  const now = Date.now();
+  for (const { hits, windowMs } of allRateLimiters) {
+    for (const [key, entry] of hits) {
+      if (now - entry.windowStart > windowMs) hits.delete(key);
+    }
+  }
+}
+setInterval(pruneRateLimiters, 5 * 60_000).unref();
+
 // Same fixed-window-per-IP shape as accessRequestRateLimited/callRateLimited
 // above -- bounds both a brute-force guess sweep across the code space and
 // plain memory growth from offer spam, without needing per-code state.
@@ -374,6 +492,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // resource cost: each call spawns a real execFile process).
 function makeRateLimiter(maxCount, windowMs) {
   const hits = new Map(); // key -> { count, windowStart }
+  allRateLimiters.push({ hits, windowMs });
   return function rateLimited(key) {
     const now = Date.now();
     const entry = hits.get(key);
@@ -729,6 +848,56 @@ async function cpFetchForm(path, fields) {
   return { status, text: await resp.text().catch(() => '') };
 }
 
+// CADS-webconference-demo#169: five routes each re-implemented this same
+// check two different ways (gateVerifiedEmail(req) || '' here now, vs the
+// equivalent-in-practice-but-drift-prone raw
+// (req.headers['x-gate-email'] || '').trim().toLowerCase() some of them
+// used before this) and two different policies -- fail-closed (503) for
+// the two GRANT-capability routes (#76's own reasoning: granting tunnel
+// access is worth requiring real admin config for), fail-open on an empty
+// ADMIN_EMAILS for the three read/revoke ones (kept permissive for the
+// same demo-ergonomics reason #10's own fix originally allowed). One place
+// to change either policy now; sends the response itself and returns null
+// on failure so a call site's own `if (!requireAdmin(...)) return;` reads
+// the same as every other early-return guard in this file.
+function requireAdmin(req, res, { failClosed = false } = {}) {
+  const caller = gateVerifiedEmail(req) || '';
+  if (ADMIN_EMAILS.size === 0) {
+    if (failClosed) {
+      json(res, 503, { error: 'admin not configured (WEBCONFERENCE_ADMIN_EMAILS unset) -- cannot grant tunnel access without a configured admin' });
+      return null;
+    }
+    // Permissive-when-unconfigured: a truthy sentinel, NOT `caller` itself
+    // -- `caller` is '' (falsy) whenever there's no gate-verified identity
+    // at all, which every call site's own `if (!requireAdmin(...)) return;`
+    // would then misread as failure, early-returning without this function
+    // having sent any response -- the request would simply hang forever.
+    return true;
+  }
+  if (!ADMIN_EMAILS.has(caller)) {
+    json(res, 403, { error: 'admin only' });
+    return null;
+  }
+  return true;
+}
+
+// CADS-webconference-demo#169: /api/allowlist/add and
+// /api/access-requests/approve duplicated this exact cpFetchForm call and
+// its 502 mapping; /api/allowlist/remove duplicated the mapping a third
+// time. CADS-webconference-demo#134 follow-up's own fix (surfacing
+// cpFetchForm's `text` diagnosis instead of a bare status code) now only
+// has to exist once.
+function mapAllowlistError(resp) {
+  if (resp.status < 400) return null;
+  return { error: `control plane -> ${resp.status}${resp.text ? `: ${resp.text}` : ''}` };
+}
+async function allowlistAdd(email) {
+  return mapAllowlistError(await cpFetchForm(`/portal/tunnels/${TUNNEL_ID}/login-allowlist`, { email }));
+}
+async function allowlistRemove(email) {
+  return mapAllowlistError(await cpFetchForm(`/portal/tunnels/${TUNNEL_ID}/login-allowlist/${encodeURIComponent(email)}/remove`, {}));
+}
+
 // Attempts real control-plane registration for a pending call once both
 // sides' attestations are in. Never fabricates success: reports the exact
 // failure (almost always 401 today, see header comment) rather than
@@ -914,6 +1083,24 @@ function identityAllowed(req, claimedEmail) {
   return verified === (claimedEmail || '').trim().toLowerCase();
 }
 
+// CADS-webconference-demo#172: none of /api/attest, /api/cancel,
+// /api/decline, or /api/call-status checked that the gate-verified caller
+// is actually a participant on the channel they're acting on or polling --
+// any gate-verified caller could act on (or read the status of) ANY call
+// by guessing/observing its channel id, not just one of their own. Same
+// fail-open default as identityAllowed above when there's no gate-verified
+// identity to check against at all (ungated deployment, or the free-text/
+// no-login identity path) -- returns null in that case rather than
+// restricting anything. Otherwise returns the caller's actual role on
+// this call ('caller'/'callee'), or 'none' if they're neither.
+function participantRole(req, call) {
+  const verified = gateVerifiedEmail(req);
+  if (!verified) return null;
+  if (verified === (call.callerEmail || '').toLowerCase()) return 'caller';
+  if (verified === (call.calleeEmail || '').toLowerCase()) return 'callee';
+  return 'none';
+}
+
 // ---------- Play without an account (My Daily Idea live games) ----------
 // Two browsers meet in a ct-agent channel through a one-time invite token carried in a shared link (WhatsApp and the
 // like). No email, no login: the token is the only thing that ties the pair together, it is burnt on first use, and
@@ -1006,7 +1193,16 @@ function mintPlayGrants(holderAPub, holderBPub) {
 async function cpDelete(path) { return (await playCp('DELETE', path)).status; }
 function sweepPlay() {
   const now = Date.now();
-  for (const [token, inv] of playInvites) if (now - inv.createdAt > (inv.channel ? PLAY_GAME_TTL_MS : PLAY_INVITE_TTL_MS)) playInvites.delete(token);
+  // CADS-webconference-demo#165: an invite's own TTL switches from the
+  // generous 15-minute PLAY_INVITE_TTL_MS to the much shorter 5-minute
+  // PLAY_GAME_TTL_MS the moment it has a channel (join), but this used to
+  // keep measuring from the invite's original createdAt -- an invite
+  // joined when it was already older than 5 minutes (still well within
+  // its advertised 15-minute validity) got deleted by the very next sweep
+  // tick, out from under both peers while they were still polling
+  // /api/play/status to finish registration. Measure the game-phase TTL
+  // from joinedAt (set in /api/play/join, below) instead.
+  for (const [token, inv] of playInvites) if (now - (inv.channel ? inv.joinedAt : inv.createdAt) > (inv.channel ? PLAY_GAME_TTL_MS : PLAY_INVITE_TTL_MS)) playInvites.delete(token);
   for (const [channel, g] of playChannels) {
     if (now - g.createdAt <= PLAY_GAME_TTL_MS) continue;
     playChannels.delete(channel); pendingCalls.delete(channel);
@@ -1022,7 +1218,20 @@ async function handlePlay(req, res, url) {
   const polling = req.method === 'GET' && url.pathname === '/api/play/status';
   if (req.method === 'POST' && !/^application\/json/i.test(req.headers['content-type'] || '')) return json(res, 415, { error: 'json only' });
   const opening = req.method === 'POST' && (url.pathname === '/api/play/open' || url.pathname === '/api/play/join');
-  if (polling ? playPollLimited(url.searchParams.get('token') || '') : opening && playRateLimited('play')) return busy(res, 429, 'rate', 20);
+  // CADS-webconference-demo#163: this used to key playPollLimited on the raw
+  // token BEFORE the TOKEN_RE check further down ever ran -- every distinct
+  // string an attacker sent (never mind whether it was even shaped like a
+  // real token) created its own permanent budget in that limiter's map,
+  // defeating the very rate limit it's meant to enforce. Reject a
+  // malformed token up front, same shape the status handler itself already
+  // uses below for a genuinely unknown token.
+  if (polling) {
+    const pollToken = url.searchParams.get('token') || '';
+    if (!TOKEN_RE.test(pollToken)) return json(res, 404, { error: 'invite gone', code: 'gone' });
+    if (playPollLimited(pollToken)) return busy(res, 429, 'rate', 20);
+  } else if (opening && playRateLimited('play')) {
+    return busy(res, 429, 'rate', 20);
+  }
   if (req.method === 'POST' && url.pathname === '/api/play/open') {
     const { holderPub, noisePub } = await readBody(req);
     if (!HEX64.test(holderPub || '') || !HEX64.test(noisePub || '')) return json(res, 400, { error: 'bad keys' });
@@ -1049,6 +1258,7 @@ async function handlePlay(req, res, url) {
     pendingCalls.set(call.channel, call);
     playChannels.set(call.channel, { createdAt: Date.now(), registered: false, token: token, holders: { caller: inv.a.holderPub, callee: holderPub.toLowerCase() }, attested: {}, ice: {} });
     inv.channel = call.channel;
+    inv.joinedAt = Date.now(); // CADS-webconference-demo#165 -- see sweepPlay's own comment
     return json(res, 200, { channel: call.channel, grant: call.grantForCallee, ws: PLAY_WS_URL, role: 'callee' });
   }
   if (req.method === 'GET' && url.pathname === '/api/play/status') {
@@ -1102,7 +1312,19 @@ async function handlePlay(req, res, url) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://bridge');
+  // CADS-webconference-demo#161: this parse used to run before the try block
+  // below even starts -- a request target the WHATWG URL parser rejects
+  // (e.g. a scheme-relative target with an invalid host) threw here,
+  // becoming an unhandled rejection in this async handler that, on this
+  // Node version, terminates the whole process by default: one malformed
+  // request restarted the bridge, wiping the in-memory directory, pending
+  // calls, pairing offers, and rate-limit state for every connected client.
+  let url;
+  try {
+    url = new URL(req.url, 'http://bridge');
+  } catch (e) {
+    return json(res, 400, { error: 'invalid request URL' });
+  }
   try {
     if (url.pathname.startsWith('/api/play/')) { await handlePlay(req, res, url); return; }
     if (req.method === 'GET' && url.pathname === '/api/whoami') {
@@ -1206,6 +1428,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/register') {
       const { email, holderPub, noisePub } = await readBody(req);
       if (!email || !holderPub || !noisePub) return json(res, 400, { error: 'email, holderPub, noisePub required' });
+      // CADS-webconference-demo#171: only ever truthy-checked before -- the
+      // play routes already apply HEX64 to the same shaped values
+      // (holderPub/noisePub). An invalid value stored here surfaces much
+      // later and far less clearly, as a 500 "grant minting failed" from
+      // whichever OTHER call tries to mint against it (or, worse, reaches
+      // the grant binary's own argv -- see video-call-grant's own
+      // from_hex32 fix alongside this one).
+      if (typeof email !== 'string' || !HEX64.test(holderPub) || !HEX64.test(noisePub)) {
+        return json(res, 400, { error: 'email must be a string; holderPub/noisePub must each be 64 lowercase hex characters' });
+      }
       // CADS-webconference-demo#9: registering overwrites directory[email]
       // with caller-supplied public keys, unconditionally -- a gate-verified
       // caller could register as anyone else, taking over future calls to
@@ -1292,31 +1524,13 @@ const server = http.createServer(async (req, res) => {
       if (!TUNNEL_ID) return json(res, 503, { error: 'WEBCONFERENCE_TUNNEL_ID not configured' });
       const { email } = await readBody(req);
       if (!email) return json(res, 400, { error: 'email required' });
-      const caller = gateVerifiedEmail(req) || '';
-      // CADS-webconference-demo#76: this GRANTS tunnel access to an
-      // arbitrary account -- the ADMIN_EMAILS.size>0 short-circuit that
-      // every admin guard here uses meant an unconfigured admin list made
-      // this a no-op check, open to any gate-admitted caller, reopening
-      // exactly the #10 escalation this comment block already describes.
-      // Fails closed instead when unconfigured, unlike the read/revoke
-      // endpoints below (GET access-requests, decline, allowlist/remove),
-      // which stay permissive on an empty ADMIN_EMAILS for the same demo-
-      // ergonomics reason #10's own fix originally allowed -- granting
-      // access is the one action worth requiring real admin config for.
-      if (ADMIN_EMAILS.size === 0) {
-        return json(res, 503, { error: 'admin not configured (WEBCONFERENCE_ADMIN_EMAILS unset) -- cannot grant tunnel access without a configured admin' });
-      }
-      if (!ADMIN_EMAILS.has(caller)) {
-        return json(res, 403, { error: 'admin only' });
-      }
-      const resp = await cpFetchForm(`/portal/tunnels/${TUNNEL_ID}/login-allowlist`, { email });
-      // CADS-webconference-demo#134 follow-up hardening: used to discard cpFetchForm's
-      // own `text` field, surfacing only a bare status code -- exactly the difference
-      // between "control plane -> 401" (useless for anyone debugging this) and
-      // cpFetchForm's actual diagnosis ("CT_PORTAL_SESSION_COOKIE not configured" or
-      // "...is likely expired or invalid", live-hit while investigating CADS-Tunnel#525).
-      // That detail was already computed, just never reached the caller.
-      if (resp.status >= 400) return json(res, 502, { error: `control plane -> ${resp.status}${resp.text ? `: ${resp.text}` : ''}` });
+      // CADS-webconference-demo#76/#169: this GRANTS tunnel access to an
+      // arbitrary account, so it fails closed on an unconfigured admin list
+      // instead of the read/revoke routes' own permissive-when-unconfigured
+      // policy -- see requireAdmin's own comment.
+      if (!requireAdmin(req, res, { failClosed: true })) return;
+      const err = await allowlistAdd(email);
+      if (err) return json(res, 502, err);
       return json(res, 200, { ok: true });
     }
     // Contact requests: "I added you" shows up in the OTHER person's
@@ -1375,22 +1589,13 @@ const server = http.createServer(async (req, res) => {
       if (!TUNNEL_ID) return json(res, 503, { error: 'WEBCONFERENCE_TUNNEL_ID not configured' });
       const { email } = await readBody(req);
       if (!email) return json(res, 400, { error: 'email required' });
-      // CADS-webconference-demo#9/#10: same fix as /api/is-admin (#46) and
-      // approve/decline (#41) -- was checking the client-supplied
+      // CADS-webconference-demo#9/#10/#169: same fix as /api/is-admin (#46)
+      // and approve/decline (#41) -- was checking the client-supplied
       // callerEmail body field, letting any gate-admitted non-admin spoof
       // it to a real admin's address and revoke anyone's access.
-      const caller = gateVerifiedEmail(req) || '';
-      if (ADMIN_EMAILS.size > 0 && !ADMIN_EMAILS.has(caller)) {
-        return json(res, 403, { error: 'admin only' });
-      }
-      const resp = await cpFetchForm(`/portal/tunnels/${TUNNEL_ID}/login-allowlist/${encodeURIComponent(email)}/remove`, {});
-      // CADS-webconference-demo#134 follow-up hardening: used to discard cpFetchForm's
-      // own `text` field, surfacing only a bare status code -- exactly the difference
-      // between "control plane -> 401" (useless for anyone debugging this) and
-      // cpFetchForm's actual diagnosis ("CT_PORTAL_SESSION_COOKIE not configured" or
-      // "...is likely expired or invalid", live-hit while investigating CADS-Tunnel#525).
-      // That detail was already computed, just never reached the caller.
-      if (resp.status >= 400) return json(res, 502, { error: `control plane -> ${resp.status}${resp.text ? `: ${resp.text}` : ''}` });
+      if (!requireAdmin(req, res)) return;
+      const err = await allowlistRemove(email);
+      if (err) return json(res, 502, err);
       return json(res, 200, { ok: true });
     }
 
@@ -1432,10 +1637,7 @@ const server = http.createServer(async (req, res) => {
       // X-Gate-Email / ADMIN_EMAILS check as approve/decline, so the
       // "admin-only" claim is actually true at the server, not just in
       // the client.
-      const caller = (req.headers['x-gate-email'] || '').trim().toLowerCase();
-      if (ADMIN_EMAILS.size > 0 && !ADMIN_EMAILS.has(caller)) {
-        return json(res, 403, { error: 'admin only' });
-      }
+      if (!requireAdmin(req, res)) return;
       return json(res, 200, { requests: [...accessRequests.values()].sort((a, b) => a.createdAt - b.createdAt) });
     }
     if (req.method === 'POST' && url.pathname === '/api/access-requests/approve') {
@@ -1450,26 +1652,13 @@ const server = http.createServer(async (req, res) => {
       // gate-verified signal /api/whoami and (#46) /api/is-admin already
       // trust -- never client-supplied, set by Caddy's forward_auth only
       // after a real verified session.
-      const caller = (req.headers['x-gate-email'] || '').trim().toLowerCase();
-      // CADS-webconference-demo#76: same GRANT-capability reasoning as
+      // CADS-webconference-demo#76/#169: same GRANT-capability reasoning as
       // allowlist/add's matching comment -- this also adds an arbitrary
       // account to the tunnel's login allow-list, so it fails closed on an
-      // unconfigured admin list instead of the size>0 short-circuit making
-      // the check a no-op.
-      if (ADMIN_EMAILS.size === 0) {
-        return json(res, 503, { error: 'admin not configured (WEBCONFERENCE_ADMIN_EMAILS unset) -- cannot grant tunnel access without a configured admin' });
-      }
-      if (!ADMIN_EMAILS.has(caller)) {
-        return json(res, 403, { error: 'admin only' });
-      }
-      const resp = await cpFetchForm(`/portal/tunnels/${TUNNEL_ID}/login-allowlist`, { email });
-      // CADS-webconference-demo#134 follow-up hardening: used to discard cpFetchForm's
-      // own `text` field, surfacing only a bare status code -- exactly the difference
-      // between "control plane -> 401" (useless for anyone debugging this) and
-      // cpFetchForm's actual diagnosis ("CT_PORTAL_SESSION_COOKIE not configured" or
-      // "...is likely expired or invalid", live-hit while investigating CADS-Tunnel#525).
-      // That detail was already computed, just never reached the caller.
-      if (resp.status >= 400) return json(res, 502, { error: `control plane -> ${resp.status}${resp.text ? `: ${resp.text}` : ''}` });
+      // unconfigured admin list -- see requireAdmin's own comment.
+      if (!requireAdmin(req, res, { failClosed: true })) return;
+      const err = await allowlistAdd(email);
+      if (err) return json(res, 502, err);
       accessRequests.delete(email.trim().toLowerCase());
       persistAccessRequests();
       return json(res, 200, { ok: true });
@@ -1478,10 +1667,7 @@ const server = http.createServer(async (req, res) => {
       const { email } = await readBody(req);
       if (!email) return json(res, 400, { error: 'email required' });
       // CADS-webconference-demo#41 (finding 1) -- see approve's matching comment.
-      const caller = (req.headers['x-gate-email'] || '').trim().toLowerCase();
-      if (ADMIN_EMAILS.size > 0 && !ADMIN_EMAILS.has(caller)) {
-        return json(res, 403, { error: 'admin only' });
-      }
+      if (!requireAdmin(req, res)) return;
       accessRequests.delete(email.trim().toLowerCase());
       persistAccessRequests();
       return json(res, 200, { ok: true });
@@ -1489,8 +1675,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/call') {
       // CADS-webconference-demo#12 (finding 8) -- see callRateLimited's own
-      // comment for why this is keyed by IP.
-      if (callRateLimited(clientIp(req))) return json(res, 429, { error: 'too many calls -- try again in a moment' });
+      // comment for why this falls back to IP. CADS-webconference-demo#163:
+      // prefer the gate-verified email when one exists, same reasoning as
+      // /api/ice-config's own limiter -- this bridge sits behind one tunnel
+      // address, so a pure per-IP key can bucket every distinct real user
+      // together into one shared budget. Falls back to IP exactly as
+      // before on an ungated deployment, which has no verified identity to
+      // key on at all.
+      if (callRateLimited(gateVerifiedEmail(req) || clientIp(req))) return json(res, 429, { error: 'too many calls -- try again in a moment' });
       const { fromEmail, toEmail, transport, kind } = await readBody(req);
       // CADS-webconference-demo#9: fromEmail used to be trusted outright --
       // a gate-verified caller could place a call "from" any registered
@@ -1503,7 +1695,16 @@ const server = http.createServer(async (req, res) => {
       const caller = directory.get(from);
       const callee = directory.get(to);
       if (!caller) return json(res, 400, { error: 'caller not registered' });
-      if (!isOnline(callee, to)) return json(res, 200, { status: 'offline' });
+      // CADS-webconference-demo#157: isOnline(entry, email) can return true from
+      // the WS-socket check alone even when `entry` (directory.get(to)) is
+      // undefined -- a callee whose WS reconnected without re-registering in
+      // the directory (e.g. after a bridge restart wiped it). Falling through
+      // to `callee.holderPub` below then threw a TypeError evaluated inside
+      // the mintGrants try/catch, surfacing as a generic 500 "grant minting
+      // failed" instead of the honest 'offline' this caller actually needs
+      // (prompting their own re-register, see the heartbeat-retry fix
+      // alongside this one).
+      if (!callee || !isOnline(callee, to)) return json(res, 200, { status: 'offline' });
       let minted;
       try {
         minted = await mintGrants(caller.holderPub, callee.holderPub);
@@ -1513,6 +1714,33 @@ const server = http.createServer(async (req, res) => {
         // error) -- logged in full server-side, generic to the client.
         console.error('bridge: grant minting failed:', e);
         return json(res, 500, { error: 'grant minting failed' });
+      }
+      const requestedKind = kind === 'chat-delivery' ? 'chat-delivery' : 'call';
+      // CADS-webconference-demo#158: the channel id is deterministic per
+      // holder-pubkey pair (channel_id_for_link(operator, holder_a,
+      // holder_b)), so a silent chat-delivery call (sent right after
+      // composing a message, and by the periodic background-delivery
+      // sweep) and a real call between the SAME two people land on the
+      // exact same channel -- and pendingCalls.set() below used to
+      // overwrite whichever entry was already there unconditionally. The
+      // callee auto-accepts a chat-delivery session with no user action, so
+      // a chat-delivery request arriving while a real call is still ringing
+      // (or already accepted) silently replaced it -- the caller's own
+      // pollCallStatus then saw 'accepted_and_registered' from the
+      // chat-delivery session's own attest flow, even though the callee
+      // never actually answered anything. Refuse the chat-delivery instead
+      // of clobbering a live call-kind entry for this exact channel; a real
+      // call is still allowed to proceed over a leftover chat-delivery
+      // entry (those are ephemeral and never shown to either user, so
+      // nothing is lost by superseding one).
+      const existingForChannel = pendingCalls.get(minted.channel);
+      const existingStillLive = existingForChannel && (
+        existingForChannel.status?.state === 'accepted_and_registered'
+          ? Date.now() - existingForChannel.createdAt <= ACCEPTED_CALL_STALE_MS
+          : Date.now() - existingForChannel.createdAt <= CALL_TTL_MS
+      );
+      if (requestedKind === 'chat-delivery' && existingStillLive && existingForChannel.kind !== 'chat-delivery') {
+        return json(res, 200, { status: 'busy' });
       }
       const call = {
         channel: minted.channel,
@@ -1529,7 +1757,7 @@ const server = http.createServer(async (req, res) => {
         // all, see showIncoming's branch in app.js). Threaded through so a
         // background message flush never surfaces a ringing card for
         // something the recipient never asked to be interrupted for.
-        kind: kind === 'chat-delivery' ? 'chat-delivery' : 'call',
+        kind: requestedKind,
         createdAt: Date.now(),
         callerAttest: null,
         calleeAttest: null,
@@ -1548,6 +1776,19 @@ const server = http.createServer(async (req, res) => {
       const { channel, role, holderPub, noisePub, attestation } = await readBody(req);
       const call = pendingCalls.get(channel);
       if (!call) return json(res, 404, { error: 'no such pending call' });
+      // CADS-webconference-demo#172: play channels share this map but are
+      // registered through their own control-plane account (registerPlay,
+      // /api/play/attest) -- never let the two credential domains mix.
+      if (call.kind === 'play') return json(res, 404, { error: 'no such pending call' });
+      const actualRole = participantRole(req, call);
+      if (actualRole && actualRole !== role) return json(res, 403, { error: 'not a participant on this call in that role' });
+      // CADS-webconference-demo#171: these forwarded straight to the
+      // control plane (via tryRegister/cpFetch below) with no shape check
+      // at all -- the play routes already apply this same HEX64/128-hex
+      // validation to the identically-shaped fields on /api/play/attest.
+      if (!HEX64.test(holderPub || '') || !HEX64.test(noisePub || '') || !/^[0-9a-f]{128}$/i.test(attestation || '')) {
+        return json(res, 400, { error: 'bad attestation' });
+      }
       const rec = { holder: holderPub, noise_pubkey: noisePub, noise_attestation: attestation };
       if (role === 'caller') call.callerAttest = rec;
       else if (role === 'callee') call.calleeAttest = rec;
@@ -1566,6 +1807,11 @@ const server = http.createServer(async (req, res) => {
       const { channel } = await readBody(req);
       const call = pendingCalls.get(channel);
       if (!call) return json(res, 404, { error: 'no such pending call' });
+      if (call.kind === 'play') return json(res, 404, { error: 'no such pending call' });
+      // CADS-webconference-demo#172: only the caller can cancel their own
+      // call -- see participantRole's own comment.
+      const cancelRole = participantRole(req, call);
+      if (cancelRole && cancelRole !== 'caller') return json(res, 403, { error: 'only the caller can cancel this call' });
       // #69-follow: same clobber-guard as /api/decline below -- see that
       // comment for the full race. A stale cancel arriving after the call
       // already registered must not silently revert a genuine connection.
@@ -1587,6 +1833,11 @@ const server = http.createServer(async (req, res) => {
       const { channel } = await readBody(req);
       const call = pendingCalls.get(channel);
       if (!call) return json(res, 404, { error: 'no such pending call' });
+      if (call.kind === 'play') return json(res, 404, { error: 'no such pending call' });
+      // CADS-webconference-demo#172: only the callee can decline their own
+      // call -- see participantRole's own comment.
+      const declineRole = participantRole(req, call);
+      if (declineRole && declineRole !== 'callee') return json(res, 403, { error: 'only the callee can decline this call' });
       // #69-follow: call.status is a single value keyed only by channel, but
       // a callee can have more than one tab/window open under the same
       // identity, each independently running its own 45s ring-timeout /
@@ -1614,6 +1865,10 @@ const server = http.createServer(async (req, res) => {
       const channel = url.searchParams.get('channel');
       const call = pendingCalls.get(channel);
       if (!call) return json(res, 404, { error: 'no such pending call' });
+      if (call.kind === 'play') return json(res, 404, { error: 'no such pending call' });
+      // CADS-webconference-demo#172: either participant may poll status,
+      // but nobody else -- see participantRole's own comment.
+      if (participantRole(req, call) === 'none') return json(res, 403, { error: 'not a participant on this call' });
       return json(res, 200, { status: call.status });
     }
 
@@ -1663,7 +1918,27 @@ const server = http.createServer(async (req, res) => {
           // a complete ciphertext -- reassembled across however many
           // /sync/push calls it takes before landing in state.messages
           // exactly like a normal (small, single-request) row does.
-          if (typeof row.chunkIndex === 'number' && typeof row.chunkCount === 'number' && row.chunkCount > 0) {
+          //
+          // CADS-webconference-demo#160: chunkCount/chunkIndex were only
+          // ever checked for being *a* number, with no upper bound --
+          // `new Array(row.chunkCount)` for an attacker-chosen huge or
+          // non-finite chunkCount (Infinity passes `> 0` outright) throws a
+          // RangeError. MAX_SYNC_CHUNK_COUNT is generous for any real
+          // upload (sync.js's own SYNC_CIPHERTEXT_CHUNK_BYTES means even
+          // MAX_FILE_BYTES's largest legitimate attachment needs well under
+          // this many chunks).
+          // CADS-webconference-demo#160 (fixed up after the bounds check
+          // below was added): a row carrying EITHER chunk field at all is
+          // unambiguously meant as a chunk, never a complete row -- falling
+          // through to the plain `pushSyncMessageRow(state, { ...row, ... })`
+          // below for one that FAILS the bounds check would store it as a
+          // bogus "complete" row anyway (chunkIndex/chunkCount/
+          // ciphertextChunk dangling, no real `ciphertext` field at all),
+          // not drop it as intended. Reject the whole row up front instead.
+          if (row.chunkIndex !== undefined || row.chunkCount !== undefined) {
+            if (!(Number.isInteger(row.chunkIndex) && row.chunkIndex >= 0 && Number.isInteger(row.chunkCount) && row.chunkCount > 0 && row.chunkCount <= MAX_SYNC_CHUNK_COUNT)) {
+              continue;
+            }
             const chunkKey = `${emailKey}:${row.conversation}:${row.seq}:${row.from}`;
             let pending = pendingChunkedMessages.get(chunkKey);
             if (row.chunkIndex === 0) {
@@ -1677,6 +1952,7 @@ const server = http.createServer(async (req, res) => {
               pending = {
                 parts: new Array(row.chunkCount),
                 received: 0,
+                startedAt: Date.now(), // CADS-webconference-demo#160 -- see pruneExpiredChunkUploads below
                 meta: { conversation: row.conversation, seq: row.seq, from: row.from, ts: row.ts, kind: row.kind, iv: row.iv, fileName: row.fileName, fileMimeType: row.fileMimeType, fileSize: row.fileSize },
               };
               pendingChunkedMessages.set(chunkKey, pending);
@@ -1687,13 +1963,21 @@ const server = http.createServer(async (req, res) => {
             if (pending.received < pending.parts.length) continue; // still waiting on more chunks
             const ciphertext = pending.parts.flat();
             pendingChunkedMessages.delete(chunkKey);
-            state.messages.push({ ...pending.meta, ciphertext, rev: state.nextRevision++ });
+            pushSyncMessageRow(state, { ...pending.meta, ciphertext, rev: state.nextRevision++ });
             continue;
           }
-          state.messages.push({ ...row, rev: state.nextRevision++ });
+          pushSyncMessageRow(state, { ...row, rev: state.nextRevision++ });
         }
-        const overflow = state.messages.length - MAX_SYNC_MESSAGES_PER_IDENTITY;
-        if (overflow > 0) state.messages.splice(0, overflow); // oldest-revision-first, same FIFO shape as #77's local cap
+        // CADS-webconference-demo#77's own precedent: oldest-revision-first
+        // eviction, extended by #160 to ALSO enforce a total-byte budget
+        // (row count alone doesn't bound bytes -- see MAX_SYNC_BYTES_PER_IDENTITY's
+        // own comment), not just a row count.
+        let overflow = state.messages.length - MAX_SYNC_MESSAGES_PER_IDENTITY;
+        while (overflow > 0 || state.approxMessageBytes > MAX_SYNC_BYTES_PER_IDENTITY) {
+          if (!state.messages.length) break;
+          popOldestSyncMessageRow(state);
+          overflow--;
+        }
       }
       if (contacts && typeof contacts.entries === 'object') mergeEntries(state.contacts.entries, contacts.entries);
       if (blocked && typeof blocked.entries === 'object') mergeEntries(state.blocked.entries, blocked.entries);
@@ -1736,6 +2020,21 @@ const server = http.createServer(async (req, res) => {
       if (!code || !PAIRING_CODE_RE.test(code)) return json(res, 400, { error: 'invalid pairing code' });
       if (!tempPubKeyJwk || typeof tempPubKeyJwk !== 'object') return json(res, 400, { error: 'tempPubKeyJwk required' });
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
+      // CADS-webconference-demo#173: this used to overwrite any existing
+      // offer for the same code unconditionally -- the 8-char code space
+      // (~37 bits, per PAIRING_CODE_RE's own comment) makes a genuine
+      // collision within the 5-minute window astronomically unlikely, but
+      // nothing stopped a second, different tempPubKeyJwk from landing for
+      // a code already in use (a race, or a deliberate second offer) and
+      // silently replacing it -- the delivering (already-paired) device
+      // would then encrypt the real identity to whichever key won the
+      // race, with no way to tell. Refuse a second DIFFERENT key for a
+      // still-unexpired code; the SAME key resubmitting (e.g. a retried
+      // request) is allowed and just refreshes offeredAt.
+      const existingOffer = pairingOffers.get(code);
+      if (existingOffer && (existingOffer.tempPubKeyJwk?.x !== tempPubKeyJwk.x || existingOffer.tempPubKeyJwk?.y !== tempPubKeyJwk.y)) {
+        return json(res, 409, { error: 'this pairing code is already in use' });
+      }
       pairingOffers.set(code, { email: email.toLowerCase(), tempPubKeyJwk, offeredAt: Date.now(), result: null });
       return json(res, 200, { ok: true });
     }
@@ -1824,6 +2123,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('upgrade', (req, socket, head) => {
+  // CADS-webconference-demo#161: this whole handler ran with no try/catch at
+  // all -- an uncaught exception here (starting with new URL() below, for
+  // the same malformed-target reason as the request handler's own fix)
+  // becomes an uncaught exception in Node's 'upgrade' event, which
+  // terminates the process by default, same bridge-wide impact as the
+  // request-handler case.
+  try {
   const url = new URL(req.url, 'http://bridge');
   const rawEmail = url.searchParams.get('email') || '';
   const email = rawEmail.toLowerCase();
@@ -1865,6 +2171,10 @@ server.on('upgrade', (req, socket, head) => {
   wsAttachReader(socket, () => {
     if (wsClients.get(email) === socket) wsClients.delete(email);
   });
+  } catch (e) {
+    console.error('bridge: unhandled error on WS upgrade:', e);
+    try { socket.destroy(); } catch (_) {}
+  }
 });
 
 // CADS-webconference-demo#12 (finding 7): Node has no default request
@@ -1887,5 +2197,6 @@ server.listen(Number(port), host, () => {
       : readSecret('CT_PORTAL_SESSION_COOKIE')
         ? 'portal session cookie (will expire in ~8h, no refresh; login-allowlist add/remove needs this regardless)'
         : 'NONE -- registration will fail';
-  console.log(`webconference-demo-bridge listening on ${LISTEN} (cp=${CP_URL}, registration auth: ${authMode})`);
+  // the bound port, not the configured one: with port 0 the system picks a free one (tests)
+  console.log(`webconference-demo-bridge listening on ${host}:${server.address().port} (cp=${CP_URL}, registration auth: ${authMode})`);
 });
