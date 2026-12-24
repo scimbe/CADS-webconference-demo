@@ -17,7 +17,7 @@ function start(env) {
         CT_CHANNEL_OPERATOR_KEY: crypto.randomBytes(32).toString('hex'),
         CT_AGENT_HOSTNAME: 'localhost',
         CT_AGENT_CP_URL: 'http://127.0.0.1:1',
-        WEBCONFERENCE_BRIDGE_LISTEN: `127.0.0.1:${19000 + Math.floor(Math.random() * 900)}`,
+        WEBCONFERENCE_BRIDGE_LISTEN: '127.0.0.1:0',
         ...env,
       },
       stdio: ['ignore', 'pipe', 'pipe'],

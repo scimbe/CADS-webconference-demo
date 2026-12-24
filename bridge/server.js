@@ -2197,5 +2197,6 @@ server.listen(Number(port), host, () => {
       : readSecret('CT_PORTAL_SESSION_COOKIE')
         ? 'portal session cookie (will expire in ~8h, no refresh; login-allowlist add/remove needs this regardless)'
         : 'NONE -- registration will fail';
-  console.log(`webconference-demo-bridge listening on ${LISTEN} (cp=${CP_URL}, registration auth: ${authMode})`);
+  // the bound port, not the configured one: with port 0 the system picks a free one (tests)
+  console.log(`webconference-demo-bridge listening on ${host}:${server.address().port} (cp=${CP_URL}, registration auth: ${authMode})`);
 });

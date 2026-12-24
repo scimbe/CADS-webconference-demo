@@ -35,7 +35,7 @@ async function withBridge(env, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-bridge-'));
   const stubBin = path.join(dir, 'stub-grant-bin.js');
   fs.writeFileSync(stubBin, STUB_GRANT_SRC, { mode: 0o755 });
-  const port = 18000 + Math.floor(Math.random() * 1000);
+  let port = 0; // the system picks a free one; the bridge prints it
   const child = spawn(process.execPath, [path.join(ROOT, 'bridge', 'server.js')], {
     env: {
       ...process.env,
@@ -44,6 +44,7 @@ async function withBridge(env, fn) {
       CT_AGENT_CP_URL: 'http://127.0.0.1:1',
       WEBCONFERENCE_BRIDGE_LISTEN: `127.0.0.1:${port}`,
       WEBCONFERENCE_ACCESS_REQUESTS_FILE: path.join(dir, 'access-requests.json'),
+      WEBCONFERENCE_SYNC_STORE_FILE: path.join(dir, 'sync-store.json'),
       CT_VIDEO_CALL_GRANT_BIN: stubBin,
       ...env,
     },
@@ -52,7 +53,11 @@ async function withBridge(env, fn) {
   try {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('bridge did not start')), 10000);
-      child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(t); resolve(); } });
+      let out = '';
+      child.stdout.on('data', (d) => {
+        const m = /listening on [^ ]*:(\d+) /.exec(out += d);
+        if (m) { port = m[1]; clearTimeout(t); resolve(); }
+      });
       child.on('exit', (c) => reject(new Error(`bridge exited ${c}`)));
     });
     await fn(`http://127.0.0.1:${port}`);

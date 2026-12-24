@@ -13,7 +13,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 
 export async function withBridge(env, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-bridge-'));
-  const port = 18000 + Math.floor(Math.random() * 1000);
+  let port = 0; // the system picks a free one; the bridge prints it
   const child = spawn(process.execPath, [path.join(ROOT, 'bridge', 'server.js')], {
     env: {
       ...process.env,
@@ -31,7 +31,11 @@ export async function withBridge(env, fn) {
   try {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('bridge did not start')), 10000);
-      child.stdout.on('data', (d) => { if (String(d).includes('listening')) { clearTimeout(t); resolve(); } });
+      let out = '';
+      child.stdout.on('data', (d) => {
+        const m = /listening on [^ ]*:(\d+) /.exec(out += d);
+        if (m) { port = m[1]; clearTimeout(t); resolve(); }
+      });
       child.on('exit', (c) => reject(new Error(`bridge exited ${c}`)));
     });
     await fn(`http://127.0.0.1:${port}`, dir);
