@@ -187,6 +187,9 @@
 		reverse_proxy https://bunsenbrenner.org {
 			method GET
 			rewrite /gate/check
+			# the original URI, so a host-bound gate can redeem ?ct_gate_code / ?ct_gate_logout (its 302 is not 2xx or 401,
+			# so Caddy copies it, with Set-Cookie, to the client)
+			header_up X-Forwarded-Uri {http.request.uri}
 			header_up -Connection
 			header_up -Upgrade
 			@good status 2xx
@@ -226,6 +229,28 @@
 	# Ungated: the SPA shell itself (index.html + every JS module + wasm/
 	# vendor assets) -- see the comment on @gated above for why this no
 	# longer sits behind the login gate.
+	# Login return target (dialer.js): gated, so a host-bound gate's ?ct_gate_code is redeemed here; then back to the app.
+	handle /login-return {
+		route {
+			request_header -X-Gate-Email
+			reverse_proxy https://bunsenbrenner.org {
+				method GET
+				rewrite /gate/check
+				header_up X-Forwarded-Uri {http.request.uri}
+				header_up -Connection
+				header_up -Upgrade
+				@good status 2xx
+				handle_response @good {
+				}
+				@denied status 401
+				handle_response @denied {
+					error 401
+				}
+			}
+			header Cache-Control "no-store"
+			redir * / 302
+		}
+	}
 	handle {
 		root * /srv
 		file_server

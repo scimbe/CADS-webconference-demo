@@ -169,6 +169,21 @@
 	# file_server/reverse_proxy, regardless of write position) applies
 	# normally here since neither this handle{} nor the @gated one above wrap
 	# header{}/encode themselves.
+	# Where the login returns to (dialer.js). It is gated so that forward_auth redeems the gate's one-time
+	# ?ct_gate_code (host-bound sessions: 302 + Set-Cookie, relayed by Caddy); then, with a session, it only
+	# redirects to the app. Relative target: never leaves this host.
+	handle /login-return {
+		route {
+			request_header -X-Gate-Email
+			forward_auth https://{$CT_GATE_UPSTREAM_HOST} {
+				uri /gate/check
+				copy_headers X-Gate-Email
+			}
+			header Cache-Control "no-store"
+			redir * / 302
+		}
+	}
+
 	handle {
 		root * /srv
 		file_server
