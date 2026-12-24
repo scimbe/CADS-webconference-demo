@@ -23,11 +23,11 @@ test.afterAll(async () => {
   fs.writeFileSync(out, JSON.stringify(metrics, null, 2));
 });
 
-async function openPeer(browser, url, role, blockIce) {
+async function openPeer(browser, url, role, blockIce, holeMs = 0) {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
   page.on('console', (m) => { if (process.env.E2E_VERBOSE) console.log(`[${role}] ${m.text()}`); });
-  await page.addInitScript(probe, { tone: TONE[role], blockIce });
+  await page.addInitScript(probe, { tone: TONE[role], blockIce, holeAfterSwitchMs: holeMs });
   await page.addInitScript(() => {
     // timestamps for the transport badge and every chat line, set up as soon as the DOM exists
     document.addEventListener('DOMContentLoaded', () => {
@@ -49,11 +49,11 @@ async function openPeer(browser, url, role, blockIce) {
   return { ctx, page, t0 };
 }
 
-async function call(browser, { blockIce }) {
+async function call(browser, { blockIce, holeMs = 0 }) {
   const links = await h.newCall();
   const [callee, caller] = await Promise.all([
-    openPeer(browser, links.callee, 'callee', blockIce),
-    openPeer(browser, links.caller, 'caller', blockIce),
+    openPeer(browser, links.callee, 'callee', blockIce, holeMs),
+    openPeer(browser, links.caller, 'caller', blockIce, holeMs),
   ]);
   return { caller, callee, t0: Math.min(caller.t0, callee.t0) };
 }
@@ -78,7 +78,8 @@ const videoState = (p) => p.page.evaluate(() => {
   const v = document.getElementById('remote-video');
   const b = v.buffered;
   return { t: v.currentTime, paused: v.paused, readyState: v.readyState, w: v.videoWidth,
-    buffered: b.length ? [b.start(0), b.end(b.length - 1)] : null, seen: (window.__e2e.seen || []).length };
+    buffered: Array.from({ length: b.length }, (_, i) => [+b.start(i).toFixed(2), +b.end(i).toFixed(2)]),
+    frames: v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : null, seen: (window.__e2e.seen || []).length };
 });
 
 async function expectMediaAndChat({ caller, callee }, label) {
@@ -189,5 +190,29 @@ test('ICE blocked, no account: no automatic switch, also not via the late post-r
     const badges = await p.page.evaluate(() => window.__e2e.badge.map((b) => b.text)).catch(() => []);
     expect(badges.some((t) => t.includes('direct-channel'))).toBe(false);
   }
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+// A hole in the sender's video (starved/throttled sender, sparse low-light frames) used to freeze the remote video for the
+// rest of the call: the audio clock ran on, no further video frame was ever decoded. Video has to resume by itself.
+test('direct channel: remote video resumes after a 600 ms hole in the sender\'s video', async ({ browser }) => {
+  test.setTimeout(120000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const c = await call(browser, { blockIce: true, holeMs: 600 });
+  await expect(c.caller.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: 20000 });
+  await expect(c.callee.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: 10000 });
+  const holeAt = async (p) => p.page.evaluate(() => window.__e2e.holeAt || 0);
+  await expect.poll(async () => Math.min(await holeAt(c.caller), await holeAt(c.callee)), { timeout: 15000 }).toBeGreaterThan(0);
+  const holeEnd = Math.max(await holeAt(c.caller), await holeAt(c.callee)) + 600;
+  // colour switches the receivers see AFTER the hole ended, both directions
+  for (const [sender, receiver, dir] of [[c.caller, c.callee, 'caller->callee'], [c.callee, c.caller, 'callee->caller']]) {
+    try {
+      await expect.poll(async () => (await e2eOf(receiver)).seen.filter((s) => s.t > holeEnd + 1000).length, { timeout: 20000 }).toBeGreaterThanOrEqual(4);
+    } catch (e) {
+      console.log(`video ${dir} frozen after the hole:`, JSON.stringify(await videoState(receiver)));
+      throw e;
+    }
+  }
+  await expectMediaAndChat(c, 'hole');
   await c.caller.ctx.close(); await c.callee.ctx.close();
 });
