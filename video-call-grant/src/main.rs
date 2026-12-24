@@ -215,7 +215,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ct_common::channel::verify;
+    use ct_common::channel::verify_stateless as verify;
 
     fn args(holder_a: [u8; 32], holder_b: [u8; 32]) -> Args {
         Args { holder_a, holder_b, operator_private: None, ttl_secs: DEFAULT_TTL_SECS }
