@@ -33,6 +33,7 @@ const http = require('http');
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
 const { mediaFallbackDecision } = require('./media-fallback.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
@@ -198,8 +199,28 @@ const contactRequests = new Map();
 // needs a real SMTP/webhook config surface and is a separate feature, not a
 // data-loss bug fix; the admin UI already lists pending requests whenever
 // an admin next signs in, and now they'll actually still be there.
+// A state file whose directory the process cannot write to used to fail only as a log line on every later
+// persist, so access requests and the sync store silently stopped surviving a restart (seen after the bridge
+// image started running as the unprivileged `node` user against an existing, root-owned volume). Check at start
+// with a real write and stop with a message that names the directory and the fix.
+function assertStateDirWritable(file, what) {
+  const dir = path.dirname(path.resolve(file));
+  const probe = path.join(dir, `.write-probe-${process.pid}`);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+  } catch (e) {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : '?';
+    console.error(`bridge: cannot start -- the state directory ${dir} (for ${what}: ${file}) is not writable by uid ${uid} (${e.code || e.message}).`);
+    console.error('bridge: persisted state would silently be lost on the next restart. Fix the ownership of that directory/volume once:');
+    console.error(`bridge:   chown -R ${uid}:${uid} <that directory or volume>   (compose deployments: docker compose ... run --rm webconference-demo-bridge-init)`);
+    process.exit(1);
+  }
+}
 const accessRequests = new Map();
 const ACCESS_REQUESTS_FILE = process.env.WEBCONFERENCE_ACCESS_REQUESTS_FILE || './access-requests.json';
+assertStateDirWritable(ACCESS_REQUESTS_FILE, 'access requests');
 try {
   const raw = fs.readFileSync(ACCESS_REQUESTS_FILE, 'utf8');
   for (const entry of JSON.parse(raw)) {
@@ -245,6 +266,7 @@ function persistAccessRequests() {
 // comment, not silently dropped).
 const syncStore = new Map();
 const SYNC_STORE_FILE = process.env.WEBCONFERENCE_SYNC_STORE_FILE || './sync-store.json';
+assertStateDirWritable(SYNC_STORE_FILE, 'the sync store');
 // CADS-webconference-demo#77's own precedent: unbounded per-identity growth
 // here is the exact same shared-storage-exhaustion shape that issue fixed
 // client-side -- bounding it server-side too, FIFO-pruned oldest-revision-
