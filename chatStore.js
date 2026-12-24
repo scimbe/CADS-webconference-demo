@@ -699,7 +699,14 @@ export class ChatStore {
         const cursor = ev.target.result;
         if (!cursor) return resolve();
         if (cursor.value.seq === seq && cursor.value.pending) {
-          cursor.update({ ...cursor.value, pending: false });
+          // Integration fix on top of #166: rowsSince() cursors by the auto-increment `id`, so a row that is
+          // flipped to delivered IN PLACE keeps its old (low) id -- if a newer row was already pushed in the
+          // meantime (e.g. a message from the peer arrived while this one was queued), the push cursor is past
+          // it and it would never reach the other devices. Re-insert it so its id is the moment it became
+          // eligible for sync. (conversation, seq, from, ciphertext and the AAD do not involve `id`.)
+          const { id, ...rest } = cursor.value;
+          cursor.delete();
+          tx.objectStore(STORE).add({ ...rest, pending: false });
         }
         cursor.continue();
       };
