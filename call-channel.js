@@ -194,6 +194,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     if (heartbeatWatchdogTimer) clearInterval(heartbeatWatchdogTimer);
     heartbeatSendTimer = null;
     heartbeatWatchdogTimer = null;
+    clearInterval(videoFreezeTimer); // declared further down, always initialised before any caller can run
   }
   function startHeartbeat() {
     heartbeatLastSeen = Date.now();
@@ -270,6 +271,47 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     pendingChunks.length = 0;
     log(`remote video stream failed permanently after ${mediaRecreateAttempts} recovery attempt(s): ${e.message}`);
   }
+  // Frozen-video recovery. A hole in the SENDER's video (a starved or throttled sender tab, a low-light camera that
+  // stops producing frames) leaves a gap in the video track's buffered range only -- the audio track has none -- and
+  // the encoder's next keyframe comes seconds later (~3.4 s with MediaRecorder's VP8). Measured: either the audio
+  // clock runs on through the gap while no further video frame is ever decoded, or the clock parks in front of the
+  // gap (seek pending, readyState < HAVE_FUTURE_DATA). The data after the gap is P-frames until that keyframe, so
+  // seeking to "the current position" or to the start of the next range cannot be satisfied; a seek near the live
+  // edge can, as soon as the range after the hole contains a keyframe (the browser then starts decoding at it).
+  // Audio and video jump together, so they stay in sync; a few seconds of the call are skipped, not frozen for good.
+  // Receiver-local, nothing on the wire changes, so old peers are unaffected. Detected as "no new video frame for
+  // FREEZE_AFTER_MS" (also when playback never started) and retried every FREEZE_RETRY_MS until frames flow again.
+  const FREEZE_CHECK_MS = 500;
+  const FREEZE_AFTER_MS = 1500;
+  const FREEZE_RETRY_MS = 3000;
+  const FREEZE_LIVE_EDGE_MARGIN_S = 0.3;
+  let freezeFrames = -1;
+  let freezeFramesSince = 0;
+  let freezeFramesAtTime = 0;
+  let freezeNextTryAt = 0;
+  const videoFreezeTimer = setInterval(() => {
+    if (!sourceBuffer || !remoteVideo.videoWidth || !remoteVideo.getVideoPlaybackQuality) return;
+    const now = Date.now();
+    const frames = remoteVideo.getVideoPlaybackQuality().totalVideoFrames;
+    const t = remoteVideo.currentTime;
+    if (frames !== freezeFrames) {
+      freezeFrames = frames; freezeFramesSince = now; freezeFramesAtTime = t;
+      return;
+    }
+    if (now - freezeFramesSince < FREEZE_AFTER_MS || now < freezeNextTryAt) return;
+    freezeNextTryAt = now + FREEZE_RETRY_MS;
+    const ranges = remoteVideo.buffered;
+    const liveEdge = ranges.length ? ranges.end(ranges.length - 1) : 0;
+    const target = liveEdge - FREEZE_LIVE_EDGE_MARGIN_S;
+    if (target > t + 0.5) {
+      log(`remote video frozen at ${t.toFixed(2)}s, ${(liveEdge - t).toFixed(1)}s of media buffered -- jumping to the live edge`);
+      remoteVideo.currentTime = target;
+      if (remoteVideo.paused) remoteVideo.play().catch(() => {}); // autoplay never fired if the hole came before the first playable data
+    } else if (t - freezeFramesAtTime >= 1) {
+      log(`remote video frozen at ${t.toFixed(2)}s (clock running, no new frames) -- restarting the video pipeline`);
+      remoteVideo.currentTime = t;
+    }
+  }, FREEZE_CHECK_MS);
   function flushPending() {
     if (remoteMediaFatal) { pendingChunks.length = 0; return; }
     if (sourceBuffer && !sourceBuffer.updating && pendingChunks.length) {
