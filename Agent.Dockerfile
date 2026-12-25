@@ -12,7 +12,7 @@
 # Keep CT_AGENT_REF equal to the commit the tag points to, and in sync with build-wasm.sh and both compose files.
 FROM debian:bookworm-slim AS fetch
 ARG CT_AGENT_VERSION=v0.8.0
-ARG CT_AGENT_REF=09ac2eefb9500ee0122d7afb7ff7321bd8b4c3a6
+ARG CT_AGENT_REF=6d91fc1f4fced5cdc0d03a06e3673ac591b88fb9
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
