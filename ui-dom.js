@@ -96,14 +96,13 @@ const msgConvPlaceholder = document.getElementById('msg-conv-placeholder');
 const msgConversation = document.getElementById('msg-conversation');
 const msgBackBtn = document.getElementById('msg-back-btn');
 const msgCallBtn = document.getElementById('msg-call-btn');
-const msgBlockBtn = document.getElementById('msg-block-btn');
 const msgComposeForm = document.getElementById('msg-compose-form');
 const msgComposeInput = document.getElementById('msg-compose-input');
 const msgAttachBtn = document.getElementById('msg-attach-btn');
 const msgAttachInput = document.getElementById('msg-attach-input');
 const convAvatar = document.getElementById('conv-avatar');
 const convName = document.getElementById('conv-name');
-const convRenameBtn = document.getElementById('conv-rename-btn');
+const convTitle = document.getElementById('conv-title');
 const convStatus = document.getElementById('conv-status');
 const convMessages = document.getElementById('conv-messages');
 const onlyContactsToggle = document.getElementById('only-contacts-toggle');
@@ -425,8 +424,8 @@ export {
   practiceScreen, practiceVideo, practiceFilterRow, practiceDoneBtn, practiceEmpty,
   showSimpleScreen, showMessengerShell, showPracticeScreen,
   msgMenu, msgSearchForm, msgSearchInput, msgConvPlaceholder, msgConversation, msgBackBtn,
-  msgCallBtn, msgBlockBtn, msgComposeForm, msgComposeInput, msgAttachBtn, msgAttachInput,
-  convAvatar, convName, convRenameBtn, convStatus, convMessages, onlyContactsToggle,
+  msgCallBtn, msgComposeForm, msgComposeInput, msgAttachBtn, msgAttachInput,
+  convAvatar, convName, convTitle, convStatus, convMessages, onlyContactsToggle,
   blockedList, blockedEmpty, tabChats, tabRequests, requestsBadge, requestsList, requestsEmpty,
   sanitizeErrorMessage, isValidEmail, ensureNotificationPermission, notifyIfHidden,
   playIncomingCallSound, playMessageSound, log, setStatus, setIceState, showConnecting,

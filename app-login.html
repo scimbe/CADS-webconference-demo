@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Familienruf anmelden</title>
+<!-- Opened by the Android family app in the real browser, see /api/device/app-login in bridge/server.js. -->
+<style>
+  :root{ --bg:#0c111d; --panel:#141b2c; --line:#2a3450; --text:#eef1f7; --muted:#8a93ad; --accent2:#5fb8ab; --danger:#e2685f; }
+  @media (prefers-color-scheme: light) {
+    :root{ --bg:#f5f7fb; --panel:#ffffff; --line:#d7deec; --text:#131a2c; --muted:#5b6478; --accent2:#2f8a7d; }
+  }
+  *{box-sizing:border-box}
+  body{font-family:system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:1.2rem;font-size:1.15rem}
+  .card{max-width:26rem;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1.6rem}
+  h1{font-size:1.5rem;margin:0 0 .6rem}
+  p{margin:0 0 1rem;overflow-wrap:anywhere}
+  button{width:100%;font:inherit;font-weight:600;background:var(--accent2);color:#08211d;border:none;border-radius:10px;padding:1rem}
+  button:disabled{opacity:.5}
+  a{display:block;margin-top:1.2rem;text-align:center;color:var(--muted)}
+  #note{color:var(--danger);margin:1rem 0 0}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Familienruf anmelden</h1>
+    <p>Dieses Gerät bleibt danach angemeldet als <strong id="who">…</strong></p>
+    <button type="button" id="confirm" disabled>App anmelden</button>
+    <a id="other" href="/">Anderes Konto verwenden</a>
+    <p id="note" role="alert" hidden></p>
+  </div>
+  <script src="./app-login.js"></script>
+</body>
+</html>

@@ -35,6 +35,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { mediaFallbackDecision } = require('./media-fallback.js');
+const { createPush } = require('./push.js');
+const { createDevicePasses } = require('./device-passes.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
 // secrets (the operator key can mint grants for any channel; the OIDC
@@ -338,6 +340,42 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     process.exit(0);
   });
 }
+
+// Push devices of the Android family app -- see push.js. Off without a service account.
+const PUSH_DEVICES_FILE = process.env.WEBCONFERENCE_PUSH_DEVICES_FILE || './push-devices.json';
+const push = createPush({
+  serviceAccount: readSecret('WEBCONFERENCE_FCM_SERVICE_ACCOUNT'),
+  file: PUSH_DEVICES_FILE,
+  apiBase: process.env.WEBCONFERENCE_FCM_API_BASE,
+});
+if (push.enabled) assertStateDirWritable(PUSH_DEVICES_FILE, 'push devices');
+// Keep the family app signed in after one real login -- see device-passes.js. Off without the variable, which only the
+// compose file sets whose Caddyfile also strips a client's own X-Gate-Email and asks /internal/device-pass.
+const DEVICE_PASSES_FILE = process.env.WEBCONFERENCE_DEVICE_PASSES_FILE || '';
+const devicePasses = createDevicePasses({ file: DEVICE_PASSES_FILE });
+if (devicePasses.enabled) assertStateDirWritable(DEVICE_PASSES_FILE, 'device passes');
+// A lost device must go silent as well: no more pushes with callers' names, no open presence socket.
+function revokeDevicePasses(match) {
+  try {
+    return devicePasses.revoke((pass) => {
+      if (!match(pass)) return false;
+      push.dropPass(pass.id);
+      const socket = wsClients.get(pass.email);
+      if (socket?.devicePassId === pass.id) socket.destroy();
+      return true;
+    });
+  } catch (e) {
+    console.error(`bridge: could not persist a device pass revocation: ${e.message}`);
+    return null;
+  }
+}
+// Shorter than CALL_TTL_MS: a wake-up that arrives later could no longer be answered in time.
+const PUSH_CALL_TTL_S = 45;
+// Stops the ringing on every device that was woken: answered, declined elsewhere, or the caller hung up.
+function pushRingingOver(call) {
+  if (call.kind === 'call') void push.send(call.calleeEmail, call.calleeHolderPub, { type: 'end', callId: call.callId }, PUSH_CALL_TTL_S);
+}
+
 function getSyncState(email) {
   let state = syncStore.get(email);
   if (!state) {
@@ -515,6 +553,7 @@ const accessRequestRateLimited = makeRateLimiter(ACCESS_REQUEST_RATE_LIMIT, ACCE
 const CALL_RATE_LIMIT = 20;
 const CALL_RATE_WINDOW_MS = 60 * 1000;
 const callRateLimited = makeRateLimiter(CALL_RATE_LIMIT, CALL_RATE_WINDOW_MS);
+const pushRegisterRateLimited = makeRateLimiter(30, 60 * 1000); // once per page load, and each one writes a file
 // CADS-webconference-demo#134/#517-V2 hardening pass: unlike /api/call above, both
 // /api/ice-config and /api/ice-outcome already REQUIRE a gate-verified identity (401
 // otherwise, see their own handlers) -- so keying by the verified email itself, not IP,
@@ -528,6 +567,8 @@ const callRateLimited = makeRateLimiter(CALL_RATE_LIMIT, CALL_RATE_WINDOW_MS);
 // posting would let one compromised/buggy client poison the aggregate metrics core's
 // own #517-V2 measurement relies on. Limits generous for real usage (a handful of ICE
 // restarts per call is the realistic ceiling) while bounding both costs.
+const deviceHandoverRateLimited = makeRateLimiter(10, 60 * 1000);
+const CHALLENGE = /^[\w-]{43}$/; // SHA-256 in base64url
 const iceConfigRateLimited = makeRateLimiter(10, 60 * 1000);
 const iceOutcomeRateLimited = makeRateLimiter(20, 60 * 1000);
 // Real client IP, not the reverse proxy's own socket -- Caddy's
@@ -921,6 +962,7 @@ async function tryRegister(call) {
     return;
   }
   call.status = { state: 'accepted_and_registered' };
+  pushRingingOver(call);
   // The "ringing" phase is over the moment a call is genuinely accepted --
   // without this, incomingByEmail keeps pointing at this (now long-finished)
   // channel forever, since sweepExpired() deliberately never expires an
@@ -1327,6 +1369,13 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     if (url.pathname.startsWith('/api/play/')) { await handlePlay(req, res, url); return; }
+    // Only the origin's Caddyfile asks this, before the login gate. Always 204: with X-Gate-Email the request may pass
+    // as that account, without it the gate decides.
+    if (url.pathname === '/internal/device-pass') {
+      const email = devicePasses.check(req);
+      res.writeHead(204, email ? { 'x-gate-email': email } : {});
+      return res.end();
+    }
     if (req.method === 'GET' && url.pathname === '/api/whoami') {
       // CADS-Tunnel#214: X-Gate-Email is set by the origin's Caddyfile from
       // the login gate's verified /gate/check response -- never client-set,
@@ -1334,6 +1383,63 @@ const server = http.createServer(async (req, res) => {
       // verified identity available", not an error.
       const email = req.headers['x-gate-email'] || null;
       return json(res, 200, { email });
+    }
+
+    // Signing in the family app. Its WebView cannot do it: Google refuses to log anybody in inside another app. So the
+    // app opens app-login in the real browser with the hash of a secret it keeps (PKCE's idea), the person confirms on
+    // app-login.html, and the browser passes a short-lived code back to the app, which is worthless without the secret.
+    // app-login and handover are not in PASS_PATHS, so they need a login the gate has just confirmed.
+    if (req.method === 'GET' && url.pathname === '/api/device/app-login') {
+      const challenge = url.searchParams.get('c') || '';
+      if (!CHALLENGE.test(challenge)) return json(res, 400, { error: 'bad challenge' });
+      res.writeHead(302, { location: `/app-login.html?c=${challenge}`, 'cache-control': 'no-store' });
+      return res.end();
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/device/handover') {
+      const { challenge } = await readBody(req);
+      const verified = gateVerifiedEmail(req);
+      if (!devicePasses.enabled) return json(res, 503, { error: 'device passes are not configured' });
+      if (!verified || !verified.includes('@')) return json(res, 401, { error: 'login required' });
+      // this content type makes a browser ask first before another site may send this
+      if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return json(res, 415, { error: 'json required' });
+      if (typeof challenge !== 'string' || !CHALLENGE.test(challenge)) return json(res, 400, { error: 'bad challenge' });
+      if (deviceHandoverRateLimited(verified)) return json(res, 429, { error: 'too many requests -- try again in a moment' });
+      return json(res, 200, { code: devicePasses.handover(verified, challenge) });
+    }
+
+    // Outside the gate (Caddyfile): the app has no login yet, the code and its secret are the proof.
+    if (req.method === 'POST' && url.pathname === '/api/device/redeem') {
+      const { code, verifier } = await readBody(req);
+      const cookie = devicePasses.redeem(code, verifier, req);
+      if (!cookie) return json(res, 403, { error: 'this sign-in has expired -- please start again' });
+      const previous = devicePasses.of(req);
+      if (previous) revokeDevicePasses((p) => p.id === previous.id);
+      res.setHeader('set-cookie', cookie);
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/device/list') {
+      const verified = gateVerifiedEmail(req);
+      if (!verified) return json(res, 401, { error: 'login required' });
+      return json(res, 200, { devices: devicePasses.list().filter((p) => p.email === verified || ADMIN_EMAILS.has(verified)) });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/device/revoke') {
+      const { id } = await readBody(req);
+      const verified = gateVerifiedEmail(req);
+      if (!verified) return json(res, 401, { error: 'login required' });
+      const gone = revokeDevicePasses((p) => p.id === id && (p.email === verified || ADMIN_EMAILS.has(verified)));
+      if (!gone) return json(res, 500, { error: 'locked for now, but it could not be saved -- check the bridge\'s storage' });
+      return gone.length ? json(res, 200, { ok: true }) : json(res, 404, { error: 'no such device' });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/device/sign-out') {
+      await readBody(req);
+      const pass = devicePasses.of(req);
+      if (pass) revokeDevicePasses((p) => p.id === pass.id);
+      res.setHeader('set-cookie', devicePasses.clearedCookie);
+      return json(res, 200, { ok: true });
     }
 
     // Automatic WebRTC -> direct-channel switch (client: ice-watchdog.js).
@@ -1447,6 +1553,30 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
 
+    // The family app's web client hands over where its device can be woken. Unlike /api/register these two require a
+    // gate-verified identity: whoever registers a device here is told who calls that account.
+    if (req.method === 'POST' && (url.pathname === '/api/push/register' || url.pathname === '/api/push/unregister')) {
+      const { email, token, key, holderPub } = await readBody(req);
+      const verified = gateVerifiedEmail(req);
+      if (!verified) return json(res, 401, { error: 'login required' });
+      if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
+      if (typeof token !== 'string' || !/^[\w:.-]{20,4096}$/.test(token)) return json(res, 400, { error: 'bad token' });
+      if (url.pathname === '/api/push/unregister') {
+        push.unregister(verified, token);
+        return json(res, 200, { ok: true });
+      }
+      if (!push.enabled) return json(res, 503, { error: 'push is not configured' });
+      if (pushRegisterRateLimited(verified)) return json(res, 429, { error: 'too many registrations -- try again in a moment' });
+      if (!HEX64.test(holderPub) || typeof key !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(key)) {
+        return json(res, 400, { error: 'holderPub must be 64 hex characters, key 32 bytes in base64' });
+      }
+      const pass = devicePasses.of(req);
+      push.register(verified, { token, key, holderPub, passId: pass?.email === verified ? pass.id : undefined });
+      const renewed = devicePasses.renewedCookie(req);
+      if (renewed) res.setHeader('set-cookie', renewed);
+      return json(res, 200, { ok: true });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/heartbeat') {
       const { email } = await readBody(req);
       // CADS-webconference-demo#73: no check here let a gate-verified
@@ -1482,7 +1612,8 @@ const server = http.createServer(async (req, res) => {
         .map((e) => e.trim().toLowerCase())
         .filter(Boolean);
       const contacts = requested
-        .map((email) => ({ email, online: isOnline(directory.get(email), email) }))
+        // reachable: not here right now, but a call would ring on their phone
+        .map((email) => ({ email, online: isOnline(directory.get(email), email), reachable: !!push.holderPubOf(email) }))
         .sort((a, b) => a.email.localeCompare(b.email));
       return json(res, 200, { contacts });
     }
@@ -1501,7 +1632,8 @@ const server = http.createServer(async (req, res) => {
     // isAdmin is unconditionally false rather than trusting a guess.
     if (req.method === 'GET' && url.pathname === '/api/is-admin') {
       const email = (req.headers['x-gate-email'] || '').trim().toLowerCase();
-      return json(res, 200, { isAdmin: !!email && ADMIN_EMAILS.size > 0 && ADMIN_EMAILS.has(email) });
+      // never through a device pass: administration needs a real login
+      return json(res, 200, { isAdmin: !devicePasses.of(req) && !!email && ADMIN_EMAILS.size > 0 && ADMIN_EMAILS.has(email) });
     }
 
     // Add/remove an email on the tunnel's login allow-list (who's permitted
@@ -1596,6 +1728,8 @@ const server = http.createServer(async (req, res) => {
       if (!requireAdmin(req, res)) return;
       const err = await allowlistRemove(email);
       if (err) return json(res, 502, err);
+      const gone = String(email).trim().toLowerCase();
+      if (!revokeDevicePasses((p) => p.email === gone)) return json(res, 500, { error: 'login removed, but locking the account\'s devices could not be saved' });
       return json(res, 200, { ok: true });
     }
 
@@ -1704,10 +1838,14 @@ const server = http.createServer(async (req, res) => {
       // failed" instead of the honest 'offline' this caller actually needs
       // (prompting their own re-register, see the heartbeat-retry fix
       // alongside this one).
-      if (!callee || !isOnline(callee, to)) return json(res, 200, { status: 'offline' });
+      const requestedKind = kind === 'chat-delivery' ? 'chat-delivery' : 'call';
+      const online = !!callee && isOnline(callee, to);
+      // Not here, but the family app on their phone can be woken for a call (never for a silent chat delivery).
+      const calleeHolderPub = online ? callee.holderPub : requestedKind === 'call' && push.holderPubOf(to);
+      if (!calleeHolderPub) return json(res, 200, { status: 'offline' });
       let minted;
       try {
-        minted = await mintGrants(caller.holderPub, callee.holderPub);
+        minted = await mintGrants(caller.holderPub, calleeHolderPub);
       } catch (e) {
         // CADS-webconference-demo#31: e.message here can be raw execFile
         // internals (stderr from the grant binary, an ENOENT-shaped path
@@ -1715,7 +1853,6 @@ const server = http.createServer(async (req, res) => {
         console.error('bridge: grant minting failed:', e);
         return json(res, 500, { error: 'grant minting failed' });
       }
-      const requestedKind = kind === 'chat-delivery' ? 'chat-delivery' : 'call';
       // CADS-webconference-demo#158: the channel id is deterministic per
       // holder-pubkey pair (channel_id_for_link(operator, holder_a,
       // holder_b)), so a silent chat-delivery call (sent right after
@@ -1747,6 +1884,9 @@ const server = http.createServer(async (req, res) => {
         operatorPub: minted.operatorPub,
         callerEmail: from,
         calleeEmail: to,
+        calleeHolderPub,
+        // The channel id is the same for every call between two people, so a push needs its own id per attempt.
+        callId: crypto.randomUUID(),
         grantForCaller: minted.grantA,
         grantForCallee: minted.grantB,
         // 'webrtc' (default) or 'channel' -- caller's choice, both sides use
@@ -1764,10 +1904,22 @@ const server = http.createServer(async (req, res) => {
         status: { state: 'ringing' },
       };
       pendingCalls.set(call.channel, call);
-      incomingByEmail.set(to, call.channel);
+      // A silent chat delivery must not hide a call that is ringing: everybody's queued messages arrive the moment a
+      // woken phone comes online, which is exactly when that phone looks up the call it was woken for.
+      const ringing = pendingCalls.get(incomingByEmail.get(to));
+      if (call.kind === 'call' || ringing?.kind !== 'call' || ringing.status.state !== 'ringing') incomingByEmail.set(to, call.channel);
       // Push immediately if the callee has a live WS connection -- falls back
       // to their own /api/incoming poll (still running regardless) if not.
       wsPush(to, { type: 'incoming', channel: call.channel, fromEmail: call.callerEmail, grant: call.grantForCallee, ws: WS_URL, transport: call.transport, kind: call.kind });
+      if (call.kind === 'call') {
+        // Also when the callee counts as online: a phone that was just locked still does for up to a minute.
+        const woken = push.send(to, calleeHolderPub, { type: 'call', callId: call.callId, channel: call.channel, from }, PUSH_CALL_TTL_S);
+        if (!online && !(await woken)) {
+          if (pendingCalls.get(call.channel) === call) pendingCalls.delete(call.channel);
+          if (incomingByEmail.get(to) === call.channel && !pendingCalls.has(call.channel)) incomingByEmail.delete(to);
+          return json(res, 200, { status: 'offline' });
+        }
+      }
       return json(res, 200, { status: 'ringing', channel: call.channel, grant: call.grantForCaller, ws: WS_URL, transport: call.transport });
     }
 
@@ -1821,6 +1973,7 @@ const server = http.createServer(async (req, res) => {
       call.status = { state: 'cancelled' };
       if (incomingByEmail.get(call.calleeEmail) === channel) incomingByEmail.delete(call.calleeEmail);
       wsPush(call.calleeEmail, { type: 'cancelled', channel });
+      pushRingingOver(call);
       return json(res, 200, { ok: true });
     }
 
@@ -1857,6 +2010,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, ignored: true, reason: 'call already accepted' });
       }
       call.status = { state: 'declined' };
+      pushRingingOver(call);
       if (incomingByEmail.get(call.calleeEmail) === channel) incomingByEmail.delete(call.calleeEmail);
       return json(res, 200, { ok: true });
     }
@@ -2167,6 +2321,7 @@ server.on('upgrade', (req, socket, head) => {
       'Connection: Upgrade\r\n' +
       `Sec-WebSocket-Accept: ${wsAcceptKey(key)}\r\n\r\n`
   );
+  socket.devicePassId = devicePasses.of(req)?.id;
   wsClients.set(email, socket);
   wsAttachReader(socket, () => {
     if (wsClients.get(email) === socket) wsClients.delete(email);

@@ -16,11 +16,13 @@
 
 import {
   callNote, contactsList, contactsEmpty, requestsList, requestsEmpty, requestsBadge,
-  dialForm, dialEmailInput, convStatus, log,
+  dialForm, dialEmailInput, convName, convStatus, msgSearchInput, showConfirmOverlay, log,
   simpleTiles, simpleTilesEmpty,
 } from './ui-dom.js';
-import { formatMsgTime, openConversation, closeConversation, currentConversationEmail } from './messenger-ui.js';
+import { formatMsgTime, openConversation, closeConversation, currentConversationEmail, renderBlockedList } from './messenger-ui.js';
+import { showActions } from './touch.js';
 import { dialerChatStore } from './chat-glue.js';
+import { shareContacts } from './native-app.js';
 
 function setCallNote(kind, text) {
   callNote.className = kind ? `call-note ${kind}` : '';
@@ -416,7 +418,8 @@ async function doRefreshContacts() {
   // total user count.
   const resp = mine.length ? await api(`/contacts?emails=${encodeURIComponent(mine.join(','))}`) : { contacts: [] };
   const presence = new Map((resp.error ? [] : resp.contacts || []).map((c) => [c.email, c.online]));
-  const contacts = mine.map((email) => ({ email, online: presence.get(email) || false }));
+  const reachable = new Set((resp.contacts || []).filter((c) => c.reachable).map((c) => c.email));
+  const contacts = mine.map((email) => ({ email, online: presence.get(email) || false, reachable: reachable.has(email) }));
   await renderContacts(contacts);
   // Reuses this SAME already-scoped presence fetch, same "no second poll"
   // reasoning as the open-conversation-header reuse just below -- simple
@@ -424,6 +427,11 @@ async function doRefreshContacts() {
   // data, at zero extra request cost.
   renderSimpleScreen(contacts);
   renderRequests();
+  shareContacts({
+    contacts: mine.map((email) => ({ email, name: myNames?.get(email) || '' })),
+    blocked: blockedEmails ? blockedEmails.all() : [],
+    onlyContacts: onlyAcceptFromContacts,
+  });
   // The open conversation's own header used to be set once, in
   // openConversation(), and never touched again -- if the peer's presence
   // changed while you kept that conversation open, the header just sat
@@ -446,16 +454,36 @@ async function doRefreshContacts() {
 // chatStore (if one exists yet) so a contact you've actually talked to
 // shows a preview, same as any real messenger; a contact with no history
 // yet just shows online/offline.
+let lastRendered = '';
 async function renderContacts(contacts) {
-  contactsList.querySelectorAll('li:not(#contacts-empty)').forEach((li) => li.remove());
-  contactsEmpty.hidden = contacts.length > 0;
-  for (const { email, online } of contacts) {
+  const rows = await Promise.all(contacts.map(async ({ email, online }) => ({
+    email, online, name: myNames?.get(email) || email, last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
+  })));
+  if (myEmail) {
+    const marks = readMarks();
+    for (const row of rows) {
+      if (!marks.isUnread(row.last)) continue;
+      if (row.email === currentConversationEmail && document.visibilityState === 'visible') marks.markRead(row.last);
+      else row.unread = true;
+    }
+  }
+  rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
+  // Redrawing under a finger loses the tap, and this runs every 5 s.
+  const state = JSON.stringify([rows, currentConversationEmail, new Date().toDateString()]);
+  if (state === lastRendered) return;
+  lastRendered = state;
+  contactsEmpty.hidden = rows.length > 0;
+  const rendered = [];
+  for (const { email, online, name, last, unread } of rows) {
     const li = document.createElement('li');
+    li.dataset.email = email;
+    li.dataset.name = name;
     li.dataset.online = online ? '1' : '0';
     if (email === currentConversationEmail) li.classList.add('active');
+    if (unread) li.classList.add('unread');
     const avatar = document.createElement('div');
     avatar.className = 'contact-avatar';
-    avatar.textContent = (email[0] || '?').toUpperCase();
+    avatar.textContent = (name[0] || '?').toUpperCase();
     const body = document.createElement('div');
     body.className = 'msg-row-body';
     const top = document.createElement('div');
@@ -465,90 +493,115 @@ async function renderContacts(contacts) {
     // CADS-webconference-demo#54: shows the display name if one's been set
     // (myNames, local-only -- see nameMapFor's own comment), the raw email
     // otherwise -- exactly the same fallback openConversation's header uses.
-    nameEl.textContent = myNames?.get(email) || email;
+    nameEl.textContent = name;
     top.appendChild(nameEl);
     const preview = document.createElement('div');
     preview.className = 'msg-row-preview';
     preview.textContent = 'No messages yet';
-    if (dialerChatStore) {
-      // CADS-webconference-demo#159: lastMessage() reads (and for a file row,
-      // decrypts nothing at all) exactly one row instead of history()'s full
-      // decrypt of every row in the conversation -- see that method's own
-      // comment. This runs for every contact on a 5s poll.
-      const last = await dialerChatStore.lastMessage(email);
-      if (last) {
-        const time = document.createElement('span');
-        time.className = 'msg-row-time';
-        time.textContent = formatMsgTime(last.ts);
-        top.appendChild(time);
-        // CADS-webconference-demo#50: a file record has no .text at all.
-        const lastSummary = last.kind === 'file' ? `📎 ${last.fileName || 'file'}` : last.text;
-        preview.textContent = last.from === 'me' ? `You: ${lastSummary}` : lastSummary;
-      }
+    // CADS-webconference-demo#159: lastMessage() reads one row, not the whole conversation; this runs on a 5s poll.
+    if (last) {
+      const time = document.createElement('span');
+      time.className = 'msg-row-time';
+      time.textContent = formatMsgTime(last.ts);
+      top.appendChild(time);
+      const summary = last.kind === 'file' ? `📎 ${last.fileName || 'file'}` : last.text; // #50: a file has no text
+      preview.textContent = last.from === 'me' ? `${last.pending ? '🕓' : '✓'} ${summary}` : summary;
     }
     body.append(top, preview);
 
     const actions = document.createElement('div');
     actions.className = 'msg-row-actions';
-    const chatBtn = document.createElement('button');
-    chatBtn.type = 'button';
-    chatBtn.setAttribute('aria-label', `Chat with ${email}`);
-    chatBtn.textContent = '💬';
-    chatBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openConversation(email);
-    });
     const callBtn = document.createElement('button');
     callBtn.type = 'button';
-    callBtn.setAttribute('aria-label', `Call ${email}`);
-    callBtn.textContent = '📞';
+    callBtn.setAttribute('aria-label', `Call ${name}`);
+    callBtn.textContent = '📹';
     callBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      openConversation(email).then(() => dialForm.requestSubmit());
+      callContact(email);
     });
-    // Live-requested: pin this contact as a large tile in simple mode
-    // (dialer.js's renderSimpleScreen reads simplePins.all()) -- reflects
-    // current pinned state via aria-pressed, same pattern as #97/#98's
-    // mic/cam toggle buttons.
-    const pinned = simplePins?.has(email) ?? false;
-    const pinBtn = document.createElement('button');
-    pinBtn.type = 'button';
-    pinBtn.setAttribute('aria-label', pinned ? `Unpin ${email} from simple mode` : `Pin ${email} for simple mode`);
-    pinBtn.setAttribute('aria-pressed', String(pinned));
-    pinBtn.textContent = pinned ? '📌' : '📍';
-    pinBtn.title = pinned ? 'Unpin from simple mode' : 'Pin for simple mode';
-    pinBtn.addEventListener('click', (ev) => {
+    // for a mouse; a finger holds the row instead (app.js)
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'more';
+    moreBtn.setAttribute('aria-label', `More for ${name}`);
+    moreBtn.textContent = '⋯';
+    moreBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      if (!simplePins) return;
-      if (pinned) simplePins.remove(email); else simplePins.add(email);
-      // Real bug found live 2026-08-24: called the raw renderContacts()
-      // with no argument -- it requires a contacts array (contacts.length
-      // is read immediately), so this threw TypeError on every click and
-      // never actually re-rendered the pin state (it only self-corrected
-      // on the next 5s poll). Every other mutating handler in this file
-      // (see removeBtn just below) correctly calls refreshContacts(),
-      // which re-fetches presence and calls renderContacts(contacts) with
-      // real data -- also updates the simple-mode pinned tiles, which the
-      // raw renderContacts() call never touched at all.
-      refreshContacts();
+      showContactActions(email);
     });
-    const removeBtn = document.createElement('button');
-    removeBtn.type = 'button';
-    removeBtn.className = 'danger';
-    removeBtn.setAttribute('aria-label', `Remove ${email} from contacts`);
-    removeBtn.textContent = '✕';
-    removeBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      myContacts.remove(email);
-      if (currentConversationEmail === email) closeConversation();
-      refreshContacts();
-    });
-    actions.append(chatBtn, callBtn, pinBtn, removeBtn);
+    actions.append(callBtn, moreBtn);
 
     li.append(avatar, body, actions);
     li.addEventListener('click', () => openConversation(email));
-    contactsList.appendChild(li);
+    rendered.push(li);
   }
+  contactsList.replaceChildren(contactsEmpty, ...rendered);
+  filterContacts();
+}
+
+function callContact(email) {
+  openConversation(email).then(() => dialForm.requestSubmit());
+}
+
+function filterContacts() {
+  const wanted = msgSearchInput.value.trim().toLowerCase();
+  for (const li of contactsList.querySelectorAll('li[data-email]')) {
+    li.classList.toggle('filtered', !`${li.dataset.email} ${li.dataset.name}`.toLowerCase().includes(wanted));
+  }
+}
+
+function showContactActions(email) {
+  const name = myNames?.get(email) || email;
+  const pinned = simplePins?.has(email) ?? false;
+  const known = myContacts.has(email);
+  showActions(name, [
+    currentConversationEmail !== email && { icon: '💬', label: 'Open chat', run: () => openConversation(email) },
+    { icon: '📹', label: 'Video call', run: () => callContact(email) },
+    myNames && {
+      icon: '✎', label: 'Rename', run: () => { // the name stays on this device (see nameMapFor)
+        const next = prompt(`Name for ${email}:`, myNames.get(email) || '');
+        if (next === null) return;
+        myNames.set(email, next);
+        if (currentConversationEmail === email) convName.textContent = myNames.get(email) || email;
+        refreshContacts();
+      },
+    },
+    simplePins && {
+      icon: '📌', label: pinned ? 'Remove from the simple view' : 'Show in the simple view',
+      run: () => { if (pinned) simplePins.remove(email); else simplePins.add(email); refreshContacts(); },
+    },
+    {
+      icon: '🚫', label: 'Block', danger: true, run: async () => {
+        if (!await showConfirmOverlay({ title: `Block ${name}?`, body: 'They can no longer call or write to you. You can undo this in the settings.', confirmLabel: 'Block' })) return;
+        blockedEmails.add(email);
+        myContacts.remove(email);
+        renderBlockedList();
+        if (currentConversationEmail === email) closeConversation();
+        refreshContacts();
+      },
+    },
+    known && {
+      icon: '🗑', label: 'Remove contact', danger: true, run: async () => {
+        if (!await showConfirmOverlay({ title: `Remove ${name}?`, body: 'They disappear from your list. Your chat is kept and comes back if you add them again.', confirmLabel: 'Remove' })) return;
+        myContacts.remove(email);
+        if (currentConversationEmail === email) closeConversation();
+        refreshContacts();
+      },
+    },
+  ]);
+}
+
+// Until when each chat has been read, on this device. Chats from before this existed count as read.
+function readMarks() {
+  const key = `ct-webconference-read:${myEmail.toLowerCase()}`;
+  let marks = null;
+  try { marks = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+  const save = () => localStorage.setItem(key, JSON.stringify(marks));
+  if (!marks) { marks = { since: Date.now(), peers: {} }; save(); }
+  return {
+    isUnread: (last) => last?.from === 'peer' && last.ts > (marks.peers[last.peerEmail] || marks.since),
+    markRead: (last) => { marks.peers[last.peerEmail] = last.ts; save(); },
+  };
 }
 
 // ============ Simple mode (large-button tiles for pinned contacts) =======
@@ -566,7 +619,8 @@ function renderSimpleScreen(contacts) {
   // contact tiles, safe to fully clear every render.
   simpleTiles.textContent = '';
   const pinned = simplePins ? simplePins.all() : [];
-  const byEmail = new Map(contacts.map((c) => [c.email, c.online]));
+  // The dot answers "can I call them now?", which a phone that can be woken also satisfies.
+  const byEmail = new Map(contacts.map((c) => [c.email, c.online || c.reachable]));
   simpleTilesEmpty.hidden = pinned.length > 0;
   for (const email of pinned) {
     const tile = document.createElement('button');
@@ -673,6 +727,8 @@ export {
   refreshContacts,
   doRefreshContacts,
   renderContacts,
+  showContactActions,
+  filterContacts,
   renderRequests,
   outgoingChannel,
   apiConsecutiveFailures,

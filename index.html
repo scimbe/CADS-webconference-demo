@@ -343,26 +343,32 @@
  .msg-icon-btn{font-family:inherit;background:transparent;border:none;color:var(--muted2);font-size:1.15rem;cursor:pointer;
   width:2.3rem;height:2.3rem;border-radius:50%;display:flex;align-items:center;justify-content:center;transition:background .12s}
  .msg-icon-btn:hover{background:var(--panel2);color:var(--text)}
- /* CADS-webconference-demo#48: Block (destructive) and Video call sat only
-    the header's own uniform .7rem flex gap apart -- easy to hit the wrong
-    one. margin-RIGHT specifically (not left -- caught live: margin-left
-    here only pushed the block/call pair rightward as a unit, since the
-    gap between two flex siblings comes from the space AFTER the earlier
-    one, not before it -- a real bounding-box measurement after the first
-    attempt still showed the identical 11.2px gap, which is what caught
-    it) widens the gap actually BETWEEN the two buttons. A distinct
-    danger-tinted hover (matching the --danger treatment used for other
-    destructive actions in this app) adds a second, non-spatial cue. */
- #msg-block-btn{margin-right:.9rem}
- #msg-block-btn:hover{background:rgba(226,104,95,.14);color:var(--danger)}
-
  .msg-menu{position:absolute;top:3.5rem;right:1rem;z-index:5;background:var(--panel);border:1px solid var(--line);
-  border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.35);padding:1rem;min-width:16rem;font-size:.85rem}
- .msg-menu-email{font-family:var(--mono);font-size:.78rem;color:var(--muted2);word-break:break-all;margin-bottom:.7rem;
-  padding-bottom:.7rem;border-bottom:1px solid var(--line-soft)}
- .msg-menu a.logout{display:block;margin-top:.8rem;color:var(--danger);text-decoration:none;font-weight:600}
- .msg-menu label.transport-toggle{display:flex;align-items:flex-start;gap:.5rem;margin-top:.8rem;padding-top:.8rem;
-  border-top:1px solid var(--line-soft);font-size:.78rem;color:var(--muted)}
+  border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.35);padding:1rem;width:22rem;max-height:calc(100% - 4.5rem);overflow-y:auto;font-size:.9rem}
+ .msg-menu[hidden]{display:none}
+ .msg-menu-header{display:none}
+ .msg-menu-email{font-size:.82rem;color:var(--muted2);word-break:break-all;padding-bottom:.7rem}
+ .msg-menu a.logout{display:block;padding:.9rem 0;border-top:1px solid var(--line-soft);color:var(--danger);text-decoration:none;font-weight:600}
+ .msg-menu .transport-toggle{display:flex;align-items:center;gap:.7rem;padding:.8rem 0;border-top:1px solid var(--line-soft);color:var(--muted2)}
+ .msg-menu .transport-toggle input{width:1.15rem;height:1.15rem;flex-shrink:0}
+ .msg-menu details{margin:0;max-width:none;font-size:inherit;border-top:1px solid var(--line-soft)}
+ .msg-menu summary{padding:.85rem 0;color:var(--text)}
+ .msg-menu details[open]{padding-bottom:.8rem}
+ .msg-text-btn{background:none;border:none;font:inherit;font-weight:600;cursor:pointer;padding:.5rem 0;color:var(--accent2)}
+ .msg-text-btn.danger{color:var(--danger)}
+
+ .sheet-scrim{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;justify-content:center}
+ .sheet-scrim[hidden]{display:none}
+ .sheet{background:var(--panel);width:100%;max-width:30rem;border-radius:18px 18px 0 0;padding:.6rem 0 calc(.6rem + env(safe-area-inset-bottom));animation:sheet-in .18s ease-out}
+ .sheet-title{padding:.7rem 1.3rem;color:var(--muted);font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .sheet button{width:100%;min-height:3.2rem;display:flex;align-items:center;gap:1.1rem;padding:0 1.3rem;background:none;border:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
+ .sheet button span{width:1.5rem;text-align:center;flex-shrink:0}
+ .sheet button:hover,.sheet button:focus-visible{background:var(--panel2)}
+ .sheet button.danger{color:var(--danger)}
+ @keyframes sheet-in{from{transform:translateY(100%)}}
+ @keyframes page-in{from{transform:translateX(30%);opacity:0}}
+ @media (min-width:860px){.sheet-scrim{align-items:center}.sheet{border-radius:14px;max-width:22rem;animation:none}}
+ @media (prefers-reduced-motion: reduce){.sheet,.msg-menu,.msg-conversation-pane{animation:none !important}}
 
  .msg-body{flex:1;display:flex;min-height:0}
  .msg-list-pane{width:100%;display:flex;flex-direction:column;border-right:1px solid var(--line)}
@@ -401,7 +407,17 @@
  .msg-row-actions button{font-family:inherit;background:transparent;border:none;color:var(--muted2);font-size:1rem;
   cursor:pointer;width:2rem;height:2rem;border-radius:50%;display:flex;align-items:center;justify-content:center}
  .msg-row-actions button:hover{background:var(--panel);color:var(--accent2)}
- .msg-row-actions button.danger:hover{color:var(--danger)}
+ .msg-row-actions button{width:2.8rem;height:2.8rem;font-size:1.25rem}
+ .msg-row-actions .more{display:none}
+ @media (hover:hover){.msg-row-actions .more{display:flex}}
+ #contacts-list li,.chat-msg{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+ @media (hover:hover){.chat-msg{-webkit-user-select:text;user-select:text}}
+ #contacts-list li.filtered{display:none}
+ li.unread .msg-row-name,li.unread .msg-row-preview{color:var(--text);font-weight:700}
+ li.unread .msg-row-time{color:var(--accent2)}
+ li.unread .msg-row-time::after{content:"";display:inline-block;width:.6rem;height:.6rem;border-radius:50%;background:var(--accent2);margin-left:.4rem}
+ .msg-day{align-self:center;background:var(--panel2);color:var(--muted);font-size:.72rem;border-radius:99px;padding:.2rem .7rem;margin:.3rem 0}
+ .msg-conv-messages .chat-msg .meta{text-align:right}
 
  .msg-request-actions{display:flex;gap:.4rem;flex-shrink:0}
  .msg-request-actions button{font-family:inherit;border-radius:99px;padding:.35rem .8rem;font-size:.78rem;font-weight:600;cursor:pointer}
@@ -415,15 +431,12 @@
  .msg-conversation{flex:1;display:flex;flex-direction:column;min-height:0}
  .msg-conv-header{flex-shrink:0;display:flex;align-items:center;gap:.7rem;padding:.7rem .9rem;border-bottom:1px solid var(--line);background:var(--panel)}
  .msg-back-btn{display:none}
- .msg-conv-title{flex:1;min-width:0}
- .msg-conv-title #conv-name{font-size:.92rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- /* CADS-webconference-demo#54 */
- .msg-conv-name-row{display:flex;align-items:center;gap:.35rem;min-width:0}
- .msg-rename-btn{flex-shrink:0;background:transparent;border:none;color:var(--muted);cursor:pointer;font-size:.8rem;padding:.1rem .2rem;border-radius:4px;line-height:1}
- .msg-rename-btn:hover{color:var(--text);background:var(--panel2)}
+ .msg-conv-title{flex:1;min-width:0;display:flex;align-items:center;gap:.7rem;background:none;border:none;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer}
+ .msg-conv-title-text{min-width:0;display:flex;flex-direction:column}
+ #conv-name{font-size:1rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .msg-conv-status{font-size:.74rem;font-family:var(--mono);color:var(--muted)}
  .msg-conv-status[data-online="1"]{color:var(--accent2)}
- .msg-conv-messages{flex:1;overflow-y:auto;padding:1rem;display:flex;flex-direction:column;gap:.5rem}
+ .msg-conv-messages{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:1rem;display:flex;flex-direction:column;gap:.5rem}
  .msg-conv-note{padding:0 1rem;font-size:.8rem;color:var(--muted);text-align:center}
  .msg-conv-input{flex-shrink:0;padding:.8rem .9rem calc(.8rem + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
  .msg-start-call-btn{width:100%;font-family:inherit;background:var(--accent2);color:#08211d;border:none;border-radius:99px;
@@ -434,14 +447,18 @@
  #msg-compose-input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:99px;color:var(--text);
   padding:.6rem 1rem;font:inherit;font-size:.92rem}
  #msg-compose-input:focus{outline:none;border-color:var(--accent2)}
+ #msg-compose-form #msg-attach-btn{background:none}
  #msg-compose-form .msg-start-call-btn{width:auto;flex-shrink:0;padding:.6rem .9rem;font-size:1.05rem;aspect-ratio:1;border-radius:50%}
- .chat-msg.pending{opacity:.6}
  .chat-msg .pending-mark{font-size:.7rem;margin-left:.35rem}
 
  @media (max-width:859px){
   #messenger-shell[data-conversation-open="1"] .msg-list-pane{display:none}
-  #messenger-shell[data-conversation-open="1"] .msg-conversation-pane{display:flex}
-  #messenger-shell[data-conversation-open="1"] .msg-back-btn{display:flex}
+  #messenger-shell[data-conversation-open="1"] .msg-conversation-pane{display:flex;animation:page-in .16s ease-out}
+  #messenger-shell[data-conversation-open="1"] .msg-topbar{display:none}
+  .msg-menu{inset:0;width:auto;max-height:none;border:none;border-radius:0;box-shadow:none;padding:0 1.1rem 1.5rem;animation:page-in .16s ease-out}
+  .msg-menu-header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:.5rem;margin:0 -1.1rem .6rem;padding:.7rem .6rem;background:var(--panel);border-bottom:1px solid var(--line)}
+  .msg-menu-header h2{font-size:1.1rem;margin:0}
+  #messenger-shell[data-conversation-open="1"] .msg-back-btn{display:flex;width:2.8rem;height:2.8rem;font-size:1.4rem}
  }
 
  /* ---- boot-loading overlay: live-reported -- after a call ends (hangup
@@ -584,23 +601,22 @@
     <button type="button" id="identity-mismatch-reload-btn" class="reconnect-btn">Reload now</button>
   </div>
 
-  <div class="msg-menu" id="msg-menu" hidden>
-    <div class="msg-menu-email">Online as <b id="my-email"></b></div>
-    <label class="transport-toggle">
-      <input type="checkbox" id="transport-channel" style="accent-color:var(--accent2)" />
-      Use direct-channel media (experimental) — tunnels audio/video/chat through the same
-      Noise_IK-encrypted Agent-Fabric channel instead of WebRTC/ICE; no STUN/TURN needed, higher latency.
-    </label>
-    <label class="transport-toggle">
-      <input type="checkbox" id="only-contacts-toggle" style="accent-color:var(--accent2)" />
-      Only take calls/chats from contacts — anyone else lands in Requests instead of ringing right away.
-    </label>
+  <div class="msg-menu" id="msg-menu" role="dialog" aria-label="Settings" hidden>
+    <div class="msg-menu-header">
+      <button class="msg-icon-btn" id="msg-menu-back" type="button" aria-label="Back">←</button>
+      <h2>Settings</h2>
+    </div>
+    <div class="msg-menu-email">Signed in as <b id="my-email"></b></div>
     <!-- Live-requested: a large-button call screen for kids/grandparents --
          pin contacts for it via the 📍/📌 button on each contact row below.
          See dialer.js's renderSimpleScreen/enterSimpleMode. -->
     <button type="button" id="simple-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
       👵 Einfache Ansicht (große Tasten)
     </button>
+    <label class="transport-toggle">
+      <input type="checkbox" id="only-contacts-toggle" style="accent-color:var(--accent2)" />
+      Only contacts can reach me — everyone else lands in Requests and does not ring.
+    </label>
     <details class="manage-access">
       <summary>Blocked</summary>
       <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Blocked emails are silently
@@ -609,6 +625,26 @@
       <ul class="msg-chat-list" id="blocked-list" style="border-radius:8px">
         <li class="msg-empty" id="blocked-empty">No one blocked.</li>
       </ul>
+    </details>
+    <details class="manage-access" id="devices-details">
+      <summary>Phones and tablets</summary>
+      <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Devices that stay signed in with the
+        family app. Lock one that was lost: it can no longer call, chat or ring. The password stays the same.</p>
+      <ul class="msg-chat-list" id="devices-list" style="border-radius:8px"></ul>
+    </details>
+    <!-- CADS-webconference-demo#87: live-pairs a NEW device onto this same
+         identity, and (separately) reconciles chat history/contacts
+         between already-paired devices in the background -- see #87 for
+         the full design. Both devices need to be online within a few
+         minutes of each other for the pairing step; the code exchange
+         itself never leaves this browser's own encryption -- the bridge
+         relays it opaquely, same as it relays any other end-to-end
+         encrypted content. -->
+    <details class="manage-access">
+      <summary>Add another device</summary>
+      <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Takes your contacts and chats along. Open
+        this app on the new device, choose "pair from another device" there, then enter its code here.</p>
+      <button type="button" class="msg-text-btn" id="pair-device-btn">Enter the code</button>
     </details>
     <details class="manage-access" id="access-requests-details" hidden>
       <summary>Access requests (admin)<span class="msg-tab-badge" id="access-requests-badge" style="margin-left:.4rem" hidden>0</span></summary>
@@ -632,7 +668,14 @@
       <div id="access-note"></div>
       <p style="margin:.6rem 0 0;font-size:.78rem"><a id="access-remove-console-link" href="#" target="_blank" rel="noopener" style="color:var(--accent2)" hidden>Open their Keycloak account console ↗</a></p>
     </details>
-    <details class="manual-fallback">
+    <details class="manage-access">
+      <summary>Advanced</summary>
+    <label class="transport-toggle">
+      <input type="checkbox" id="transport-channel" style="accent-color:var(--accent2)" />
+      Use direct-channel media (experimental) — tunnels audio/video/chat through the same
+      Noise_IK-encrypted Agent-Fabric channel instead of WebRTC/ICE; no STUN/TURN needed, higher latency.
+    </label>
+      <details class="manual-fallback">
       <summary>Have a manual call link instead?</summary>
       <p>Someone can also mint a call offline with <code>ct-video-call-grant &lt;your_holder_pub&gt;
         &lt;their_holder_pub&gt;</code> (pure local signing, keys never leave their machine) and hand you
@@ -646,23 +689,10 @@
          identity's keys (and its local chat history, which becomes
          permanently undecryptable once the keys are gone) without also
          signing out of the account entirely. -->
-    <!-- CADS-webconference-demo#87: live-pairs a NEW device onto this same
-         identity, and (separately) reconciles chat history/contacts
-         between already-paired devices in the background -- see #87 for
-         the full design. Both devices need to be online within a few
-         minutes of each other for the pairing step; the code exchange
-         itself never leaves this browser's own encryption -- the bridge
-         relays it opaquely, same as it relays any other end-to-end
-         encrypted content. -->
-    <p style="margin:.8rem 0 .3rem;font-size:.72rem;color:var(--muted)">Pair a new device to this
-      same identity (so it gets your contacts and chat history too, instead of starting empty) --
-      open this app on the new device, choose "pair from another device" there, then enter the
-      code it shows you here.</p>
-    <button type="button" class="logout" id="pair-device-btn" style="background:none;border:none;font:inherit;cursor:pointer;text-align:left;padding:0;color:var(--accent2)">Pair a new device</button>
-    <p style="margin:.8rem 0 .3rem;font-size:.72rem;color:var(--muted)">Forgetting removes this
-      identity's keys from this browser -- its chat history becomes permanently unreadable here.
-      You stay signed in and can create or switch to a different identity.</p>
-    <button type="button" class="logout" id="forget-identity-btn" style="background:none;border:none;font:inherit;cursor:pointer;text-align:left;padding:0">Forget this identity</button>
+      <p style="margin:.8rem 0 .3rem;font-size:.78rem;color:var(--muted)">Forgetting removes this
+        identity's keys from this device. Its chats become permanently unreadable here. You stay signed in.</p>
+      <button type="button" class="msg-text-btn danger" id="forget-identity-btn">Forget this identity</button>
+    </details>
     <a class="logout" id="logout-link" href="https://bunsenbrenner.org/portal/logout" hidden>Log out</a>
   </div>
 
@@ -693,7 +723,7 @@
            in) and adds the email to the local contacts set (client-side,
            so it's *my* curated list, not raw presence). -->
       <form class="msg-search-row" id="msg-search-form">
-        <input id="msg-search" type="email" placeholder="Add a contact by email" autocomplete="off" />
+        <input id="msg-search" type="email" placeholder="Search, or add by email" aria-label="Search, or add by email" autocomplete="off" />
       </form>
       <div class="msg-tabs">
         <button class="msg-tab active" id="tab-chats" type="button">Chats</button>
@@ -712,15 +742,13 @@
       <div class="msg-conversation" id="msg-conversation" hidden>
         <div class="msg-conv-header">
           <button class="msg-icon-btn msg-back-btn" id="msg-back-btn" type="button" aria-label="Back">←</button>
-          <div class="contact-avatar" id="conv-avatar"></div>
-          <div class="msg-conv-title">
-            <div class="msg-conv-name-row">
-              <div id="conv-name"></div>
-              <button type="button" id="conv-rename-btn" class="msg-rename-btn" aria-label="Rename this contact" title="Rename">✎</button>
-            </div>
-            <div class="msg-conv-status" id="conv-status">offline</div>
-          </div>
-          <button class="msg-icon-btn" id="msg-block-btn" type="button" aria-label="Block this contact">🚫</button>
+          <button class="msg-conv-title" id="conv-title" type="button" title="Contact">
+            <span class="contact-avatar" id="conv-avatar"></span>
+            <span class="msg-conv-title-text">
+              <span id="conv-name"></span>
+              <span class="msg-conv-status" id="conv-status">offline</span>
+            </span>
+          </button>
           <button class="msg-icon-btn msg-call-btn" id="msg-call-btn" type="button" aria-label="Video call">📹</button>
         </div>
         <div class="msg-conv-messages" id="conv-messages"></div>
@@ -739,12 +767,13 @@
         <form class="msg-conv-input" id="msg-compose-form">
           <button type="button" class="msg-start-call-btn" id="msg-attach-btn" aria-label="Attach a file">📎</button>
           <input id="msg-attach-input" type="file" hidden />
-          <input id="msg-compose-input" type="text" placeholder="Message… (sends once you're both connected)" autocomplete="off" />
+          <input id="msg-compose-input" type="text" placeholder="Message" aria-label="Message" enterkeyhint="send" autocomplete="off" />
           <button type="submit" class="msg-start-call-btn" aria-label="Send">➤</button>
         </form>
-        <form class="msg-conv-input" id="dial-form">
+        <!-- Not visible: every call button submits it. -->
+        <form id="dial-form" hidden>
           <input id="dial-email" type="hidden" />
-          <button type="submit" class="msg-start-call-btn">📹 Start a call to chat live</button>
+          <button type="submit">Call</button>
         </form>
       </div>
     </div>
@@ -930,6 +959,13 @@
      ui-dom.js's showConfirmOverlay/showAlertOverlay -- top-level body
      child (not nested in #setup-screen or #messenger-shell) so it works
      from either screen. -->
+<!-- Actions for a contact or a message, opened by holding it (touch.js). -->
+<div class="sheet-scrim" id="action-sheet" role="dialog" aria-modal="true" aria-labelledby="action-sheet-title" hidden>
+  <div class="sheet">
+    <div class="sheet-title" id="action-sheet-title"></div>
+    <div id="action-sheet-items"></div>
+  </div>
+</div>
 <div class="overlay-scrim" id="confirm-overlay" hidden>
   <div class="overlay-panel">
     <h3 id="confirm-overlay-title"></h3>

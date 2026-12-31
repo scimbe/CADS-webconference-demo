@@ -100,6 +100,9 @@ services:
       # sync message was silently lost on every container recreate
       # (start-webconference-on-boot.sh's own force-recreate-on-every-boot).
       - WEBCONFERENCE_SYNC_STORE_FILE=/srv/data/sync-store.json
+      # Lets calls ring in the Android family app while it is closed (bridge/push.js). Without the file it stays off.
+      - WEBCONFERENCE_PUSH_DEVICES_FILE=/srv/data/push-devices.json
+      - WEBCONFERENCE_FCM_SERVICE_ACCOUNT_FILE=/run/secrets/fcm-service-account.json
       - CT_AGENT_CP_URL=${WEBCONFERENCE_AGENT_CP_URL:?control-plane URL for onboarding}
       - CT_AGENT_HOSTNAME=webconference.bunsenbrenner.org
       - WEBCONFERENCE_TUNNEL_ID=${WEBCONFERENCE_TUNNEL_ID:-}
@@ -116,6 +119,7 @@ services:
       - CT_PORTAL_SESSION_COOKIE=${WEBCONFERENCE_PORTAL_SESSION_COOKIE:-}
     volumes:
       - webconference_demo_access_requests:/srv/data
+      - ${WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH:-/dev/null}:/run/secrets/fcm-service-account.json:ro
     depends_on:
       webconference-demo-bridge-init:
         condition: service_completed_successfully

@@ -1,0 +1,63 @@
+// "Back" as in any messenger: the phone's back gesture closes the topmost open thing (dialog, menu, chat) and only
+// leaves the app when nothing is open. What is open is read from the page itself, so whoever opens or closes something
+// does not have to tell this module.
+// Android app: it asks here on every back gesture (native-app.js). Browser: one extra history entry while something is
+// open, which the back gesture then uses up instead of leaving the page.
+import {
+  messengerShell, msgMenu, msgBackBtn, tabChats, tabRequests, practiceScreen, practiceDoneBtn, callScreen,
+  incomingCard, filterMenu,
+} from './ui-dom.js';
+import { inFamilyApp, setBackAvailable } from './native-app.js';
+
+const confirmOverlay = document.getElementById('confirm-overlay');
+const confirmCancel = document.getElementById('confirm-overlay-cancel');
+const confirmOk = document.getElementById('confirm-overlay-ok');
+const actionSheet = document.getElementById('action-sheet');
+const phoneLayout = matchMedia('(max-width:859px)');
+
+const messenger = () => !messengerShell.hidden && callScreen.hidden;
+// topmost first
+const LAYERS = [
+  { open: () => !confirmOverlay.hidden, close: () => (confirmCancel.hidden ? confirmOk : confirmCancel).click() },
+  { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
+  { open: () => !practiceScreen.hidden, close: () => practiceDoneBtn.click() },
+  { open: () => !callScreen.hidden && !filterMenu.hidden, close: () => { filterMenu.hidden = true; } },
+  { open: () => messenger() && !msgMenu.hidden, close: () => { msgMenu.hidden = true; } },
+  { open: () => messenger() && phoneLayout.matches && messengerShell.dataset.conversationOpen === '1', close: () => msgBackBtn.click() },
+  { open: () => messenger() && tabRequests.classList.contains('active'), close: () => tabChats.click() },
+];
+// A ringing call is answered or declined on purpose, never by a back gesture.
+const topLayer = () => (incomingCard.hidden ? LAYERS.find((l) => l.open()) : undefined);
+
+function goBack() {
+  topLayer()?.close();
+}
+
+let entry = !inFamilyApp && !!history.state?.wcLayer; // left over from before a reload
+let leaving = false;
+function sync() {
+  const open = !!topLayer();
+  if (inFamilyApp) { setBackAvailable(open); return; }
+  if (leaving || open === entry) return;
+  entry = open;
+  if (open) history.pushState({ wcLayer: true }, '');
+  else { leaving = true; history.back(); }
+}
+
+function setupNavigation() {
+  if (!inFamilyApp) {
+    window.addEventListener('popstate', () => {
+      if (leaving) leaving = false; // our own history.back()
+      else if (entry) { entry = false; goBack(); }
+      sync();
+    });
+  }
+  const watch = new MutationObserver(sync);
+  for (const el of [confirmOverlay, actionSheet, practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
+    watch.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'data-conversation-open'] });
+  }
+  phoneLayout.addEventListener('change', sync);
+  sync();
+}
+
+export { setupNavigation, goBack };

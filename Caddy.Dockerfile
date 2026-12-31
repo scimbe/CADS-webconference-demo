@@ -30,6 +30,12 @@ COPY call-channel.js /srv/call-channel.js
 COPY call-webrtc.js /srv/call-webrtc.js
 COPY ice-watchdog.js /srv/ice-watchdog.js
 COPY practice-mode.js /srv/practice-mode.js
+COPY native-app.js /srv/native-app.js
+COPY navigation.js /srv/navigation.js
+COPY touch.js /srv/touch.js
+COPY devices.js /srv/devices.js
+COPY app-login.html /srv/app-login.html
+COPY app-login.js /srv/app-login.js
 COPY chatStore.js /srv/chatStore.js
 COPY request-access.html /srv/request-access.html
 COPY request-access.js /srv/request-access.js

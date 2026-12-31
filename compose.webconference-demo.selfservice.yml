@@ -69,6 +69,11 @@ services:
       # mounted volume as WEBCONFERENCE_ACCESS_REQUESTS_FILE above, no new
       # volume needed.
       - WEBCONFERENCE_SYNC_STORE_FILE=/srv/data/sync-store.json
+      # Lets calls ring in the Android family app while it is closed (bridge/push.js). Without the file it stays off.
+      - WEBCONFERENCE_PUSH_DEVICES_FILE=/srv/data/push-devices.json
+      # Keeps the family app signed in after one login (bridge/device-passes.js, checked by Caddyfile.selfservice).
+      - WEBCONFERENCE_DEVICE_PASSES_FILE=/srv/data/device-passes.json
+      - WEBCONFERENCE_FCM_SERVICE_ACCOUNT_FILE=/run/secrets/fcm-service-account.json
       - CT_AGENT_CP_URL=${CT_AGENT_CP_URL:?control-plane URL}
       # Same var + same value as webconference-demo-agent's CT_AGENT_HOSTNAME
       # below, both sourced from this one top-level ${CT_AGENT_HOSTNAME} --
@@ -154,6 +159,7 @@ services:
       - PLAY_TURN_PER_HOUR=${PLAY_TURN_PER_HOUR:-200}
     volumes:
       - webconference_demo_access_requests:/srv/data
+      - ${WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH:-/dev/null}:/run/secrets/fcm-service-account.json:ro
     depends_on:
       webconference-demo-bridge-init:
         condition: service_completed_successfully

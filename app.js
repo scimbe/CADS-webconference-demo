@@ -33,8 +33,8 @@ import {
   accessRemoveForm, accessRemoveEmail, accessNote, accessRemoveConsoleLink,
   videoGrid, localTile, msgMenuToggle,
   msgMenu, msgSearchForm, msgSearchInput, msgBackBtn,
-  msgCallBtn, msgBlockBtn, msgComposeForm, msgComposeInput, msgAttachBtn, msgAttachInput,
-  convName, convRenameBtn, onlyContactsToggle,
+  msgCallBtn, msgComposeForm, msgComposeInput, msgAttachBtn, msgAttachInput,
+  convTitle, convMessages, onlyContactsToggle,
   tabChats, tabRequests, requestsList,
   sanitizeErrorMessage, isValidEmail,
   log, setStatus, showConnecting,
@@ -73,6 +73,10 @@ import {
   dialerChatStore,
 } from './chat-glue.js';
 import { runIdentityScreen } from './dialer.js';
+import { setupNavigation } from './navigation.js';
+import { showActions, onHold, onSwipe } from './touch.js';
+import { inFamilyApp, signOutFamilyApp } from './native-app.js';
+import { setupDeviceList } from './devices.js';
 import { returnToDialerAfterHangup } from './call-controls.js';
 import { runChannelMediaCall } from './call-channel.js';
 import { runWebrtcMediaCall } from './call-webrtc.js';
@@ -81,13 +85,13 @@ import {
   api,
   startCallFromIdentity,
   myContacts,
-  myNames,
   blockedEmails,
   onlyAcceptFromContacts,
   myEmail,
   myIdentity,
   refreshContacts,
   setOnlyAcceptFromContacts,
+  showContactActions, filterContacts,
 } from './contacts.js';
 
 // CADS-webconference-demo#38 (finding 6): a closed tab/navigation away from
@@ -176,6 +180,8 @@ window.addEventListener('pageshow', (ev) => {
 // whoever else's identity happened to be sitting in this browser -- their
 // encrypted IndexedDB history survives, but its keying material
 // (holderPriv) doesn't, so it becomes permanently undecryptable.
+setupDeviceList();
+
 logoutLink.addEventListener('click', async (ev) => {
   ev.preventDefault();
   // A third piece, found by testing the full flow end-to-end: even once
@@ -203,6 +209,11 @@ logoutLink.addEventListener('click', async (ev) => {
   // auto-pick entirely and show the real entry form, however many other
   // identities remain cached.
   sessionStorage.setItem(SUPPRESS_AUTO_IDENTITY_KEY, '1');
+  if (inFamilyApp) { // signed in by its device pass alone, there is no gate or Keycloak session to end
+    await signOutFamilyApp(myEmail, api);
+    location.href = '/';
+    return;
+  }
   // Host-bound gate sessions: the cookie belongs to THIS host, so only a request to this host can end it.
   // A gated path carrying ct_gate_logout=1 makes the gate's /gate/check (reached via forward_auth) answer 302 with
   // a Set-Cookie that clears it; redirect:'manual' keeps that answer from being followed, the cookie is applied
@@ -321,6 +332,8 @@ accessRemoveForm.addEventListener('submit', async (ev) => {
 localTile.addEventListener('click', () => videoGrid.classList.toggle('swapped'));
 
 msgMenuToggle.addEventListener('click', () => { msgMenu.hidden = !msgMenu.hidden; });
+document.getElementById('msg-menu-back').addEventListener('click', () => { msgMenu.hidden = true; });
+setupNavigation();
 document.addEventListener('click', (ev) => {
   if (!msgMenu.hidden && !msgMenu.contains(ev.target) && ev.target !== msgMenuToggle) msgMenu.hidden = true;
 });
@@ -344,6 +357,7 @@ msgSearchForm.addEventListener('submit', async (ev) => {
     return;
   }
   msgSearchInput.value = '';
+  filterContacts();
   myContacts.add(email);
   const resp = await api('/allowlist/add', { body: { email } });
   if (resp.error) log(`allowlist/add for ${email} failed (added as a local contact anyway): ${resp.error}`);
@@ -356,21 +370,14 @@ msgSearchForm.addEventListener('submit', async (ev) => {
 });
 msgBackBtn.addEventListener('click', closeConversation);
 msgCallBtn.addEventListener('click', () => dialForm.requestSubmit());
-// CADS-webconference-demo#54: a real display name, editable per contact --
-// local-only (see nameMapFor's own comment), never sent anywhere. prompt()
-// is a deliberately minimal editor (pre-filled with the current label or
-// the email itself) rather than a custom inline-edit UI, matching this
-// app's existing pattern for simple one-off text entry (see the identity
-// screen's own free-text form).
-convRenameBtn.addEventListener('click', () => {
-  if (!currentConversationEmail || !myNames) return;
-  const current = myNames.get(currentConversationEmail) || '';
-  const next = prompt(`Display name for ${currentConversationEmail}:`, current);
-  if (next === null) return; // cancelled
-  myNames.set(currentConversationEmail, next);
-  convName.textContent = myNames.get(currentConversationEmail) || currentConversationEmail;
-  refreshContacts(); // updates the list-pane row's own name
+convTitle.addEventListener('click', () => { if (currentConversationEmail) showContactActions(currentConversationEmail); });
+onHold(contactsList, 'li[data-email]', (li) => showContactActions(li.dataset.email));
+onHold(convMessages, '.chat-msg', (bubble) => {
+  const text = bubble.querySelector('.text')?.textContent;
+  if (text) showActions(text, [{ icon: '📋', label: 'Copy', run: () => navigator.clipboard.writeText(text).catch((e) => log(`copy failed: ${e.message || e}`)) }]);
 });
+onSwipe(document.querySelector('.msg-list-pane'), { left: () => tabRequests.click(), right: () => tabChats.click() });
+msgSearchInput.addEventListener('input', filterContacts);
 msgComposeForm.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const text = msgComposeInput.value.trim();
@@ -407,16 +414,6 @@ msgAttachInput.addEventListener('change', async () => {
   refreshContacts();
   if (myIdentity) tryBackgroundDeliver(myIdentity, currentConversationEmail);
 });
-msgBlockBtn.addEventListener('click', () => {
-  if (!currentConversationEmail) return;
-  const email = currentConversationEmail;
-  blockedEmails.add(email);
-  myContacts.remove(email);
-  renderBlockedList();
-  closeConversation();
-  refreshContacts();
-});
-
 tabChats.addEventListener('click', () => {
   tabChats.classList.add('active');
   tabRequests.classList.remove('active');

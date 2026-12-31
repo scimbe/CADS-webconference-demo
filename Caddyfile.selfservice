@@ -42,6 +42,17 @@
 		path /api/access-requests
 	}
 
+	# The family app trades the code from /app-login.html for its device pass before it has any login. POST and the exact
+	# path only, same reasoning as above; the bridge accepts nothing but a fresh code plus the app's own secret.
+	@device-redeem {
+		method POST
+		path /api/device/redeem
+	}
+	handle @device-redeem {
+		request_header -X-Gate-Email
+		reverse_proxy /api/device/redeem {$WEBCONFERENCE_BRIDGE_ADDR}
+	}
+
 	handle @exempt-page {
 		root * /srv
 		file_server
@@ -151,6 +162,22 @@
 		# does, so it stays stripped through both the gate-check probe and
 		# the final copy_headers set.
 		request_header -X-Gate-Email
+
+		# A phone or tablet of the family app that signed in once carries a device pass (bridge/device-passes.js). The
+		# bridge answers with X-Gate-Email if it is valid AND this path is one a pass may open; otherwise without it,
+		# and the login gate below decides as for everybody else. X-Gate-Email was stripped just above, so here it can
+		# only come from the bridge.
+		@maybe-pass header_regexp Cookie __Host-wc_device=
+		forward_auth @maybe-pass {$WEBCONFERENCE_BRIDGE_ADDR} {
+			uri /internal/device-pass
+			copy_headers X-Gate-Email
+			header_up -Connection
+			header_up -Upgrade
+		}
+
+		@no-pass not header X-Gate-Email *
+		# route, not handle: its two steps must run in the order written, see above
+		route @no-pass {
 		# CADS-webconference-demo#65: ROOT CAUSE of the "/api/ws upgrade gets
 		# redirected right after login" bug, found by building a real local
 		# repro (caddy:2 + a Node mock backend logging every header it
@@ -219,6 +246,7 @@
 			copy_headers X-Gate-Email
 			header_up -Connection
 			header_up -Upgrade
+		}
 		}
 	}
 

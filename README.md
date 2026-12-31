@@ -167,7 +167,8 @@ Merging to `main` deploys nothing; an update is done by hand on the host, in thi
    silently keeps minting grants with the old binary. Build it with the version pinned in `video-call-grant/Cargo.toml`
    (`ct-common`, tag `v0.5.3`; `Cargo.lock` is committed):
    `cargo build --release --manifest-path video-call-grant/Cargo.toml`, or without a local toolchain
-   `docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim cargo build --release`.
+   `docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim-bookworm cargo build --release`
+   (bookworm like the bridge image: a binary built on a newer Debian does not start there, "GLIBC_2.38 not found").
    v0.5.3 renamed `channel::verify` to `verify_stateless` (only used by the CLI's own tests); minting is
    byte-identical to the previous v0.4.13 build for the same keys, so grants and the edge are unaffected.
 4. `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d`
@@ -183,6 +184,31 @@ there, they are build outputs and not in git), or, if the images were kept, `doc
 `docker compose ... up -d --no-build`. Nothing needs undoing in the data: the volume stays owned by uid 1000, which
 the previous root-running bridge image can still write, and the sync store and access-request files keep their format.
 Clients that were loaded after the update only need a page reload once the old version is back.
+
+### Ringing in the Android family app while it is closed
+
+Optional. The app (`CADS-webconference-android`, module `android/family`) hands the bridge a Firebase device token; on a
+call the bridge wakes that device through Firebase Cloud Messaging. Google relays the message but cannot read who calls:
+the content is encrypted with a key generated on the device.
+
+1. In the Firebase console, project settings, service accounts: generate a private key. The JSON file is a secret, keep
+   it out of git. It must be readable by uid 1000 (the bridge runs as `node`).
+2. Set `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH=<absolute path of that file>` in the deployment's `.env`.
+3. Rebuild and recreate the bridge and the origin (the web client changed as well).
+
+Without the file the bridge behaves as before: somebody whose app is closed is reported as offline.
+
+**Staying signed in.** A gate login lasts 8 hours and always asks for the password again, so nobody could answer a call
+the next day. After one login the app therefore holds a *device pass* (`bridge/device-passes.js`, switched on by
+`WEBCONFERENCE_DEVICE_PASSES_FILE` in the self-service compose file). It opens calls and chats only; administration,
+handing an account's keys to another device and managing passes still need a login. It ends after 90 days without use, on
+signing out, when an admin revokes the account's access through this app, or when the device is locked under **Menu,
+Phones and tablets** in a normal browser (everybody their own, admins all). Neither a changed password nor an account
+disabled in Keycloak or removed in the portal ends it: lock the device as well.
+
+The app signs in through the phone's browser, because Google and others refuse logins inside an app. The Caddyfile, the
+bridge and the web client belong together here: deploy them in one go, before handing out an app of version 0.3.0 or
+later. `CADDY_TEST=1 node --test test/caddy-device-pass.test.mjs` checks the Caddyfile's part (needs Docker).
 
 ## Self-hosting: running your own instance (not on the operator's host)
 

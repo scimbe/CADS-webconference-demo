@@ -7,6 +7,8 @@ FROM node:20-bookworm-slim
 WORKDIR /srv
 COPY server.js ./
 COPY media-fallback.js ./
+COPY push.js ./
+COPY device-passes.js ./
 COPY --from=grant-bin ct-video-call-grant /usr/local/bin/ct-video-call-grant
 RUN chmod +x /usr/local/bin/ct-video-call-grant
 # CADS-webconference-demo#177: this held the channel operator private key and

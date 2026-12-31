@@ -116,7 +116,7 @@ async function openConversation(email) {
   msgConvPlaceholder.hidden = true;
   msgConversation.hidden = false;
   messengerShell.dataset.conversationOpen = '1';
-  convAvatar.textContent = (email[0] || '?').toUpperCase();
+  convAvatar.textContent = ((myNames?.get(email) || email)[0] || '?').toUpperCase();
   convName.textContent = myNames?.get(email) || email; // CADS-webconference-demo#54
   const presence = await api(`/presence?email=${encodeURIComponent(email)}`);
   if (myGeneration !== conversationGeneration) return; // superseded by a newer openConversation call while this one was in flight
@@ -165,7 +165,29 @@ function formatFileSize(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-function appendConvMessage({ from, text, pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob }) {
+const MARKS = { pending: ['🕓', 'waiting to be delivered'], delivered: ['✓', 'delivered'] };
+function setMeta(meta, time, state) {
+  meta.dataset.time = time;
+  meta.textContent = time;
+  if (!state) return;
+  const mark = document.createElement('span');
+  [mark.textContent, mark.title] = MARKS[state];
+  mark.setAttribute('role', 'img');
+  mark.setAttribute('aria-label', mark.title);
+  meta.append(' ', mark);
+}
+function appendDayLine(ts) {
+  const day = new Date(ts).toDateString();
+  const lines = convMessages.querySelectorAll('.msg-day');
+  if (lines.length && lines[lines.length - 1].dataset.day === day) return;
+  const line = document.createElement('div');
+  line.className = 'msg-day';
+  line.dataset.day = day;
+  line.textContent = day === new Date().toDateString() ? 'Today'
+    : new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+  convMessages.appendChild(line);
+}
+function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob }) {
   // Robustness audit finding (round 3 spot-check, not yet live-reproduced --
   // needs a message to arrive via background chat delivery (chat-glue.js's
   // backgroundChatSession, the only caller of this function outside this
@@ -228,12 +250,14 @@ function appendConvMessage({ from, text, pending, corrupted, seq, kind, fileName
       body.append(link, size);
     }
   } else {
+    body.className = 'text';
     body.textContent = text;
   }
   const meta = document.createElement('div');
   meta.className = 'meta';
-  meta.textContent = from === 'me' ? (pending ? 'sending…' : 'you') : 'peer';
+  setMeta(meta, new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), from === 'me' ? (pending ? 'pending' : 'delivered') : null);
   div.append(body, meta);
+  appendDayLine(ts);
   convMessages.appendChild(div);
   convMessages.scrollTop = convMessages.scrollHeight;
 }
@@ -250,7 +274,7 @@ function markConvMessageDelivered(seq) {
   if (!bubble) return;
   bubble.classList.remove('pending');
   const meta = bubble.querySelector('.meta');
-  if (meta) meta.textContent = 'you';
+  if (meta) setMeta(meta, meta.dataset.time, 'delivered');
 }
 
 function closeConversation() {

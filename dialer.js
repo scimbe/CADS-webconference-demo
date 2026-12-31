@@ -33,12 +33,15 @@ import { refreshAccessRequests } from './access-requests.js';
 import { renderBlockedList } from './messenger-ui.js';
 import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore } from './chat-glue.js';
 import { enterPracticeMode } from './practice-mode.js';
+import { inFamilyApp, connectFamilyApp, reportCallGone } from './native-app.js';
 import {
   setCallNote, pollEvery, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
   myContacts, blockedEmails, onlyAcceptFromContacts, pendingRequests, renderRequests,
   outgoingChannel, setOutgoingChannel, setMyEmail, setMyIdentity, setMyContacts, setSimplePins,
   setMyNames, setBlockedEmails, setOnlyAcceptFromContacts, identityMismatchDetected, refreshContacts,
 } from './contacts.js';
+
+import { goBack } from './navigation.js';
 
 // Live-requested large-button call screen for kids/grandparents -- a
 // per-identity localStorage preference (like every other per-identity
@@ -158,6 +161,7 @@ async function runDialer(identity, { verified = false } = {}) {
       log('bridge heartbeat says this identity is not registered -- re-registering');
       await registerWithBridge();
     }
+    if (inFamilyApp && hb.error) await reloadIfSignedOut();
   }, 15000);
   ensureNotificationPermission(); // CADS-webconference-demo#55
 
@@ -247,6 +251,10 @@ async function runDialer(identity, { verified = false } = {}) {
 
   let currentIncoming = null;
   let currentIncomingTimer = null;
+  // Answered on the family app's own call screen before the card could show here: {channel, until}
+  let answeredInApp = null;
+  const wasAnsweredInApp = (incoming) => !!answeredInApp && Date.now() < answeredInApp.until
+    && (!answeredInApp.channel || answeredInApp.channel === incoming.channel);
   // Matches the bridge's own CALL_TTL_MS (60s) minus a safety margin -- a
   // caller who never proceeds (closed their tab, lost connection, or was
   // just a stray test call) otherwise leaves this card showing forever with
@@ -364,6 +372,7 @@ async function runDialer(identity, { verified = false } = {}) {
       clearIncoming();
       setCallNote('warn', `${incoming.fromEmail}'s call is no longer available (it expired).`);
     }, INCOMING_CARD_TIMEOUT_MS);
+    if (wasAnsweredInApp(incoming)) btnAccept.click();
   }
 
   // Primary path: a push over a WebSocket to the bridge, so the incoming-call
@@ -576,6 +585,7 @@ async function runDialer(identity, { verified = false } = {}) {
   btnAccept.addEventListener('click', async () => {
     const incoming = currentIncoming;
     if (!incoming) return;
+    answeredInApp = null;
     // Clear immediately -- not just hiding the card -- so a failed or expired
     // accept doesn't leave currentIncoming permanently set, which would
     // otherwise silently swallow every subsequent incoming call forever
@@ -588,6 +598,7 @@ async function runDialer(identity, { verified = false } = {}) {
     });
     if (attestResp.error) {
       setCallNote('warn', `Couldn't accept ${incoming.fromEmail}'s call: ${attestResp.error}`);
+      reportCallGone();
       return;
     }
     await pollCallStatus(incoming.channel, {
@@ -599,9 +610,31 @@ async function runDialer(identity, { verified = false } = {}) {
           setCallNote('warn', status.state === 'pending_core_credential'
             ? `Couldn't complete channel registration: ${status.detail || 'unknown reason'}`
             : 'The call could not be established.');
+          reportCallGone();
         }
       },
     });
+  });
+
+  connectFamilyApp({
+    identity,
+    api,
+    log,
+    onAccept: async (channel) => {
+      answeredInApp = { channel, until: Date.now() + 60000 };
+      if (currentIncoming && wasAnsweredInApp(currentIncoming)) { btnAccept.click(); return; }
+      const resp = await api(`/incoming?email=${encodeURIComponent(identity.email)}`);
+      if (resp.error) { await reloadIfSignedOut(); return; } // otherwise the 3s poll above picks the call up
+      if (answeredInApp && !(resp.incoming && wasAnsweredInApp(resp.incoming))) {
+        answeredInApp = null;
+        reportCallGone();
+      }
+      if (resp.incoming) showIncoming(resp.incoming);
+    },
+    onBack: goBack,
+    onDismiss: (channel) => {
+      if (currentIncoming && (!channel || currentIncoming.channel === channel)) clearIncoming();
+    },
   });
 
   // Property assignment (.onclick), not addEventListener -- same
@@ -672,6 +705,12 @@ async function checkGateIdentity() {
   }
 }
 
+// The family app's device pass ends when somebody locks the device or it lay unused for 90 days. Reloading leads to the
+// login prompt in runIdentityScreen instead of a dialer nobody can reach.
+async function reloadIfSignedOut() {
+  if ((await checkGateIdentity()).gateDenied) location.reload();
+}
+
 async function runIdentityScreen() {
   // Live-reported: see WASM_INIT_TIMEOUT_MS's own comment in
   // call-transport-shared.js -- a stalled (not errored) fetch here used to
@@ -722,6 +761,7 @@ async function runIdentityScreen() {
   if (whoamiResp.gateDenied) {
     idEntry.hidden = true;
     idGateRequired.hidden = false;
+    reportCallGone(); // a call answered in the family app cannot go on without a login: show this page instead
     idGateLoginBtn.onclick = () => {
       // Return to a GATED path (Caddyfile: /login-return, redirects to /): a host-bound gate hands the login over as
       // ?ct_gate_code=..., which only a request that passes forward_auth redeems; the ungated page `/` never would.
