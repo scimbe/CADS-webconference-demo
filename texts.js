@@ -37,7 +37,7 @@ export const GERMAN = {
   'Signed in as': 'Angemeldet als',
   '🔄 Check for updates': '🔄 Nach Updates suchen',
   '⬇ Get the new version': '⬇ Neue Version holen',
-  '⚠ Notifications are switched off for this app, so calls and messages stay silent. Android settings → Apps → Familienruf → Notifications.': '⚠ Benachrichtigungen sind für diese App ausgeschaltet. Anrufe und Nachrichten bleiben deshalb stumm. Android-Einstellungen → Apps → Familienruf → Benachrichtigungen.',
+  '⚠ Calls do not ring. Please switch everything on in the Android settings → Apps → Familienruf → Notifications.': '⚠ Anrufe klingeln nicht. Bitte in den Android-Einstellungen → Apps → Familienruf → Benachrichtigungen alles einschalten.',
   "Save received photos and videos to this phone's gallery.": 'Empfangene Fotos und Videos in der Galerie speichern.',
   '👵 Simple view (large buttons)': '👵 Einfache Ansicht (große Tasten)',
   "🧒 Kids' mode (a child's tablet)": '🧒 Kinder-Modus (Kindertablet)',

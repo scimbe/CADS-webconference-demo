@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { ROOT, withBridge } from './helpers/with-bridge.mjs';
@@ -23,7 +24,7 @@ function decrypt(blob, key = KEY) {
 }
 
 async function withPush(fn, extraEnv = {}) {
-  const google = { sent: [], tokenRequests: 0, answer: { status: 200, body: { name: 'ok' } } };
+  const google = { sent: [], tokenRequests: 0, once: [], answer: { status: 200, body: { name: 'ok' } } };
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const c of req) body += c;
@@ -37,7 +38,8 @@ async function withPush(fn, extraEnv = {}) {
     assert.equal(req.url, '/v1/projects/family/messages:send');
     assert.equal(req.headers.authorization, 'Bearer access');
     google.sent.push(JSON.parse(body).message);
-    res.writeHead(google.answer.status).end(JSON.stringify(google.answer.body));
+    const answer = google.once.shift() || google.answer; // once: for the next attempts only
+    res.writeHead(answer.status, answer.headers).end(JSON.stringify(answer.body));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -93,7 +95,7 @@ test('a call wakes a closed app, also after a bridge restart, and Google cannot 
       const { at, ...end } = decrypt(google.sent[1].data.e);
       assert.deepEqual(end, { type: 'end', callId, missed: true, from: 'mama@x.com' });
       assert.ok(Math.abs(Date.now() - at) < 60000);
-      assert.equal(google.sent[1].android.ttl, `${3 * 24 * 3600}s`, 'a phone that is off learns it later');
+      assert.deepEqual(google.sent[1].android, { priority: 'HIGH', ttl: `${3 * 24 * 3600}s` }, 'a phone that is off learns it later');
       assert.equal(google.tokenRequests, 1, 'the access token is reused');
     });
   });
@@ -109,8 +111,133 @@ test('declining stops the ringing on the other devices', async () => {
       await until(() => google.sent.length === 2);
       assert.equal(decrypt(google.sent[1].data.e).type, 'end');
       assert.equal(decrypt(google.sent[1].data.e).missed, undefined, 'turned down is not missed');
+      assert.deepEqual(google.sent[1].android, { priority: 'NORMAL', ttl: '45s' }, 'shows nothing, so it is not urgent');
     });
   });
+});
+
+test('answering stops the ringing elsewhere without being urgent', async () => {
+  const controlPlane = http.createServer((req, res) => { req.resume(); res.end('{}'); });
+  await new Promise((r) => controlPlane.listen(0, '127.0.0.1', r));
+  try {
+    await withPush(async ({ env, google }) => {
+      await withBridge({ ...env, CT_AGENT_CP_URL: `http://127.0.0.1:${controlPlane.address().port}`, CT_OIDC_TOKEN: 'x' }, async (b) => {
+        await registerMama(b);
+        await registerDevice(b);
+        const { body: { channel } } = await call(b);
+        for (const [role, key, as] of [['caller', MAMA, 'mama@x.com'], ['callee', OMA, 'oma@x.com']]) {
+          await post(b, '/api/attest', { channel, role, holderPub: key, noisePub: key, attestation: '0'.repeat(128) }, as);
+        }
+        await until(() => google.sent.length === 2);
+        assert.equal(decrypt(google.sent[1].data.e).type, 'end');
+        assert.equal(google.sent[1].android.priority, 'NORMAL');
+      });
+    });
+  } finally { controlPlane.close(); controlPlane.closeAllConnections(); }
+});
+
+const BUSY = { status: 503, body: { error: { status: 'UNAVAILABLE' } } };
+test('a call survives a short failure at Google, once', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerMama(b);
+      await registerDevice(b);
+      google.once = [BUSY];
+      assert.equal((await call(b)).body.status, 'ringing');
+      assert.equal(google.sent.length, 2);
+      assert.deepEqual(google.sent.map((m) => m.android), [{ priority: 'HIGH', ttl: '45s' }, { priority: 'HIGH', ttl: '44s' }]);
+      assert.equal(decrypt(google.sent[0].data.e).callId, decrypt(google.sent[1].data.e).callId, 'the app knows it is the same call');
+
+      google.sent.length = 0;
+      google.answer = BUSY;
+      assert.equal((await call(b)).body.status, 'offline');
+      assert.equal(google.sent.length, 2);
+
+      google.sent.length = 0;
+      google.answer = { status: 401, body: {} };
+      google.once = [google.answer, { status: 200, body: {} }];
+      assert.equal((await call(b)).body.status, 'ringing');
+      assert.equal(google.tokenRequests, 2, 'with a new access token');
+    });
+  });
+});
+
+test('a call is not tried again when that is hopeless or not wanted', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerMama(b);
+      await registerDevice(b);
+      for (const answer of [{ status: 429, body: {} }, { ...BUSY, headers: { 'retry-after': '30' } }, { status: 400, body: {} }]) {
+        google.sent.length = 0;
+        google.answer = answer;
+        assert.equal((await call(b)).body.status, 'offline');
+        assert.equal(google.sent.length, 1, JSON.stringify(answer));
+      }
+      // hung up before the second try: only the news about the missed call goes out
+      google.answer = { status: 200, body: {} };
+      google.once = [BUSY];
+      google.sent.length = 0;
+      await post(b, '/api/register', { email: 'oma@x.com', holderPub: OMA, noisePub: OMA }, 'oma@x.com');
+      const { body: { channel } } = await call(b); // online, so nobody waits for the push
+      await until(() => google.sent.length === 1);
+      await post(b, '/api/cancel', { channel }, 'mama@x.com');
+      await new Promise((r) => setTimeout(r, 1500));
+      assert.deepEqual(google.sent.map((m) => decrypt(m.data.e).type), ['call', 'end']);
+    });
+  });
+});
+
+test('a missed call is told to every device of the account, whatever its key', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerMama(b);
+      const other = 'device-token-of-grandma-0002';
+      await registerDevice(b, { token: other, holderPub: 'd'.repeat(64) });
+      await registerDevice(b);
+      const { body } = await call(b);
+      await post(b, '/api/cancel', { channel: body.channel }, 'mama@x.com');
+      await until(() => google.sent.length === 3);
+      assert.deepEqual(google.sent.slice(1).map((m) => m.token).sort(), [TOKEN, other]);
+      assert.ok(google.sent.slice(1).every((m) => decrypt(m.data.e).missed));
+    });
+  });
+});
+
+test('a message is tried again for minutes, until the device is locked', async (t) => {
+  const { createPush } = createRequire(import.meta.url)('../bridge/push.js');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  t.mock.method(console, 'error', () => {});
+  let answers = [], sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    if (url.endsWith('/token')) return Response.json({ access_token: 'access', expires_in: 3600 });
+    sent.push(JSON.parse(body).message.android);
+    const { status, headers } = answers.shift() || { status: 200 };
+    return new Response('{}', { status, headers });
+  });
+  const push = createPush({
+    serviceAccount: JSON.stringify({ project_id: 'family', client_email: 'bridge@family', token_uri: 'http://x/token', private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) }),
+    file: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wc-push-')), 'push-devices.json'),
+  });
+  const register = () => push.register('oma@x.com', { token: TOKEN, key: KEY, holderPub: OMA, passId: 'p1' });
+  const after = async (seconds) => {
+    t.mock.timers.tick(seconds * 1000);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    return sent.length;
+  };
+  const start = (list) => { answers = list; sent = []; register(); return push.send('oma@x.com', OMA, { type: 'mail' }, 3 * 24 * 3600); };
+
+  assert.equal(await start([BUSY, BUSY, BUSY, BUSY, BUSY]), false, 'nobody waits for the later tries');
+  assert.deepEqual([await after(9), await after(1), await after(59), await after(1), await after(299), await after(1), await after(3600)], [1, 2, 2, 3, 3, 4, 4]);
+  assert.ok(sent.every((a) => a.priority === 'HIGH'));
+
+  await start([{ status: 429 }]);
+  assert.deepEqual([await after(59), await after(1), await after(3600)], [1, 2, 2]);
+  await start([{ ...BUSY, headers: { 'retry-after': '120' } }]);
+  assert.deepEqual([await after(119), await after(1)], [1, 2]);
+
+  await start([BUSY]);
+  push.dropPass('p1');
+  assert.equal(await after(10), 1, 'a locked device stays silent');
 });
 
 test('somebody who is online is pushed as well, their phone may just have been locked', async () => {
@@ -257,6 +384,7 @@ test('a group message carries its tag to the app, a quiet change wakes nobody', 
       await until(() => google.sent.length === 2);
       const got = google.sent.map((m) => decrypt(m.data.e)).sort((a, z) => (z.tag ? 1 : 0) - (a.tag ? 1 : 0));
       assert.deepEqual(got, [{ type: 'mail', from: 'mama@x.com', tag }, { type: 'mail', from: 'mama@x.com' }]);
+      assert.ok(google.sent.every((m) => m.android.priority === 'HIGH'));
     });
   });
 });

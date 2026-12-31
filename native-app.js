@@ -45,6 +45,7 @@ const app = globalThis.familyApp || null;
 const inFamilyApp = !!app;
 
 let device = null;
+let registered = false;     // the bridge can wake this device with a push
 let lastShared = '';
 let appInfo = null;         // {version, save}; stays null with an app from before 0.6.3
 let gotAppInfo = null;
@@ -79,6 +80,7 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
     else if (msg.type === 'device') {
       device = { token: msg.token, key: msg.key };
       const resp = await api('/push/register', { body: { email: identity.email, holderPub: identity.holderPub, app: appInfo?.version, ...device } });
+      registered = !resp.error;
       if (resp.error) log(`push registration failed (${resp.error}) -- calls only ring while the app is open`);
     }
   };
@@ -147,6 +149,7 @@ function saveToDevice(blob, name) {
   return (saving = saving.then(run).catch(() => false));
 }
 
+const wakesByPush = () => registered;
 const reportShareTaken = () => post({ type: 'share-taken' });
 const goToHomePage = () => post({ type: 'kid-leave', home: true });
 
@@ -167,6 +170,7 @@ async function signOutFamilyApp(email, api) {
   if (device) await ask('/push/unregister', { email, token: device.token });
   const resp = await ask('/device/sign-out', {});
   device = null;
+  registered = false;
   lastShared = '';
   post({ type: 'signed-out' });
   // The pass is an HttpOnly cookie: only the bridge or, from 0.7.0, the app can take it away.
@@ -176,4 +180,4 @@ async function signOutFamilyApp(email, api) {
   });
 }
 
-export { reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };
+export { wakesByPush, reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };

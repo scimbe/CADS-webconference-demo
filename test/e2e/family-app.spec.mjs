@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ROOT, withBridge } from '../helpers/with-bridge.mjs';
 
-test.use({ launchOptions: { executablePath: process.env.E2E_CHROMIUM || undefined, args: ['--mute-audio'] } });
+test.use({ launchOptions: { executablePath: process.env.E2E_CHROMIUM || undefined, args: ['--mute-audio', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] } });
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' };
 const OMA = 'oma@x.com';
@@ -35,7 +35,8 @@ async function withFamilyApp(page, fn, { native = true } = {}) {
     CT_AGENT_CP_URL: cpUrl, CT_OIDC_TOKEN: 'x',
     WEBCONFERENCE_DEVICE_PASSES_FILE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wc-pass-')), 'passes.json'),
   };
-  await withBridge(env, async (bridge) => {
+  await withBridge(env, async (first) => {
+    let bridge = first;
     const post = async (route, body, as) => (await fetch(bridge + route, {
       method: 'POST', headers: { 'content-type': 'application/json', ...(as && { 'x-gate-email': as }) }, body: JSON.stringify(body),
     })).json();
@@ -83,6 +84,11 @@ async function withFamilyApp(page, fn, { native = true } = {}) {
       await post('/api/register', { email: MAMA, holderPub: HEX('a'), noisePub: HEX('a') }, MAMA);
       await fn({
         state, url, post,
+        // A bridge that has just started knows nobody.
+        restarted: (then) => withBridge(env, async (second) => {
+          bridge = second;
+          try { await then(); } finally { bridge = first; }
+        }),
         // what a woken phone needs in the directory, normally its push registration
         ring: async () => {
           await post('/api/register', { email: OMA, holderPub: HEX('b'), noisePub: HEX('c') }, OMA);
@@ -440,6 +446,100 @@ test('a new version of the website: the button loads it, and an unused app does 
   });
 });
 
+// ---- A page nobody sees
+
+const look = (page, hidden) => page.evaluate((h) => {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+  document.dispatchEvent(new Event('visibilitychange'));
+}, hidden);
+const pushWorks = (page, works = true) => page.route('**/api/push/register', (r) => r.fulfill(works ? { json: { ok: true } } : { status: 503, json: { error: 'push is not configured' } }));
+// The paths asked for while `ms` go by on the page's clock.
+async function asked(page, ms) {
+  const paths = [];
+  const note = (r) => { const { pathname } = new URL(r.url()); if (pathname.startsWith('/api/')) paths.push(pathname); };
+  page.on('request', note);
+  await page.clock.runFor(ms);
+  page.off('request', note);
+  return paths;
+}
+
+for (const [who, options, works, rests] of [['in the app', {}, true, true], ['in the app without push', {}, false, false], ['in a browser', { native: false }, true, false]]) {
+  test(`hidden for a minute ${who}: ${rests ? 'it stops asking until it is seen again' : 'it goes on asking'}`, async ({ page }) => {
+    await pushWorks(page, works);
+    await page.clock.install();
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await asked(page, 5000);
+      await look(page, true);
+      expect((await asked(page, 55_000)).length).toBeGreaterThan(30); // a short look at something else changes nothing
+      await asked(page, 10_000);
+      const hidden = await asked(page, 180_000);
+      if (!rests) { expect(hidden.length).toBeGreaterThan(100); return; }
+      expect(hidden).toEqual([]);
+      const now = [];
+      const note = (r) => now.push(new URL(r.url()).pathname);
+      page.on('request', note);
+      await look(page, false); // sooner than any timer
+      const once = ['/api/incoming', '/api/heartbeat', '/api/contact-requests'];
+      await expect.poll(() => once.filter((path) => now.includes(path)), { intervals: [20] }).toEqual(once);
+      page.off('request', note);
+      for (const path of once) expect(now.filter((p) => p === path)).toHaveLength(1);
+      const incoming = (await asked(page, 30_000)).filter((p) => p === '/api/incoming').length;
+      expect(incoming).toBeGreaterThan(7);
+      expect(incoming).toBeLessThan(12); // one timer, not two
+    }, options);
+  });
+}
+
+test('answered in the app while the page rests: it connects, also if the first question fails', async ({ page }) => {
+  await pushWorks(page);
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url, ring }) => {
+    await setUpDevice(page, url);
+    await look(page, true);
+    await asked(page, 70_000);
+    expect(await asked(page, 30_000)).toEqual([]);
+    const channel = await ring();
+    let failed = 0;
+    await page.route('**/api/incoming*', (r) => (failed++ ? r.fallback() : r.abort()));
+    await message(page, { type: 'accept', channel });
+    await expect.poll(() => failed).toBe(1);
+    const joined = joinedAsCallee(page);
+    await page.clock.runFor(4000).catch(() => {}); // the page may already be on its way into the call
+    await page.clock.resume().catch(() => {});
+    await joined;
+    expect(failed).toBeGreaterThan(1);
+  });
+});
+
+// The question that would sign this page in again hangs, as if the call had overtaken it.
+const noHeartbeat = (page) => page.route('**/api/heartbeat', () => {});
+const statuses = (page, path) => {
+  const seen = [];
+  page.on('response', (r) => { if (new URL(r.url()).pathname === path) seen.push(r.status()); });
+  return seen;
+};
+
+test('the bridge restarted while the page rested: calling back rings at once', async ({ page }) => {
+  await pushWorks(page);
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url, post, restarted }) => {
+    await setUpDevice(page, url);
+    await addContact(page, MAMA);
+    await look(page, true);
+    await asked(page, 70_000);
+    await restarted(async () => {
+      await post('/api/register', { email: MAMA, holderPub: HEX('a'), noisePub: HEX('a') }, MAMA);
+      await noHeartbeat(page);
+      const calls = statuses(page, '/api/call');
+      await look(page, false);
+      await message(page, { type: 'open', what: 'callback', from: MAMA });
+      await expect(page.locator('#btn-cancel-call')).not.toHaveAttribute('hidden', '');
+      expect(calls).toEqual([400, 200]);
+    });
+  });
+});
+
 // ---- Kids' mode on the tablet
 
 test.describe('kids\' mode', () => {
@@ -542,6 +642,40 @@ test.describe('kids\' mode', () => {
     });
   });
 
+  test('the bridge restarted: the picture still calls, and hanging up before that calls nobody', async ({ page }) => {
+    await withTablet(page, async ({ post, restarted }) => {
+      await noHeartbeat(page);
+      const calls = statuses(page, '/api/call');
+      for (const hangUp of [true, false]) {
+        await restarted(async () => {
+          await post('/api/register', { email: MAMA, holderPub: HEX('a'), noisePub: HEX('a') }, MAMA);
+          let goOn;
+          const asking = new Promise((seen) => page.route('**/api/register', async (r) => {
+            seen();
+            await new Promise((go) => { goOn = go; });
+            await r.fallback();
+          }, { times: 1 }));
+          calls.length = 0;
+          await toPage(page, { type: 'open', what: 'call', contact: CODE });
+          await asking;
+          if (hangUp) await stage(page).getByRole('button', { name: 'Hang up' }).click();
+          const registered = page.waitForResponse('**/api/register');
+          goOn();
+          await registered;
+          if (hangUp) {
+            await page.waitForTimeout(500);
+            await expect(stage(page)).toBeHidden();
+            expect(calls).toEqual([400]);
+          } else {
+            await expect(page.locator('#btn-cancel-call')).not.toHaveAttribute('hidden', '');
+            await expect(stage(page)).toHaveAttribute('aria-label', 'Calling Mama');
+            expect(calls).toEqual([400, 200]);
+          }
+        });
+      }
+    });
+  });
+
   test('who called in vain has a mark on the picture; calling back removes it', async ({ page }) => {
     await withTablet(page, async ({ state }) => {
       await toPage(page, { type: 'missed', calls: [{ from: MAMA, at: Date.now() }] });
@@ -594,6 +728,38 @@ test.describe('kids\' mode', () => {
       await expect.poll(() => liveTracks(page)).toBe(0);
       await expect(stage(page)).toBeHidden();
       expect(last(state, 'kid-state').state).toBe('idle');
+    });
+  });
+
+  test('a forgotten mirror closes after ten minutes, a touch gives it ten more', async ({ page }) => {
+    await page.clock.install();
+    await withTablet(page, async ({ state }) => {
+      await toPage(page, { type: 'open', what: 'mirror' });
+      await expect.poll(() => liveTracks(page)).toBe(1);
+      state.sent.length = 0;
+      await page.clock.fastForward(9 * 60_000);
+      await page.locator('.kid-glass video').dispatchEvent('pointerdown');
+      await page.clock.fastForward(9 * 60_000);
+      expect(await liveTracks(page)).toBe(1);
+      await page.clock.fastForward(61_000);
+      await expect(stage(page)).toBeHidden();
+      await expect.poll(() => liveTracks(page)).toBe(0);
+      await expect.poll(() => state.sent.some((m) => m.type === 'kid-leave')).toBe(true);
+    });
+  });
+
+  test('a forgotten mirror stays while somebody calls', async ({ page }) => {
+    await page.clock.install();
+    await withTablet(page, async ({ state, ring: callOma }) => {
+      await toPage(page, { type: 'open', what: 'mirror' });
+      await expect.poll(() => liveTracks(page)).toBe(1);
+      await page.clock.fastForward(10 * 60_000 - 5000);
+      await callOma();
+      await expect(ring(page)).toBeVisible();
+      state.sent.length = 0;
+      await page.clock.runFor(6000);
+      await expect(ring(page)).toBeVisible();
+      expect(state.sent.some((m) => m.type === 'kid-leave')).toBe(false);
     });
   });
 
@@ -751,6 +917,40 @@ test.describe('kids\' mode', () => {
       expect(last(state, 'kid-leave')).toBeTruthy();
       await expect.poll(() => liveTracks(page)).toBe(0);
     });
+  });
+});
+
+test('a forgotten preview closes after ten minutes, a touch gives it ten more, a recording goes on', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.tracks = [];
+    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (want) => { const s = await real(want); window.tracks.push(...s.getTracks()); return s; };
+  });
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url }) => {
+    await setUpDevice(page, url);
+    const camera = page.locator('#chat-camera');
+    const live = () => page.evaluate(() => window.tracks.filter((t) => t.readyState === 'live').length);
+    const open = async () => {
+      await page.evaluate(async () => (await import('/chat-camera.js')).openChatCamera(() => {}));
+      await expect(camera.getByRole('button', { name: 'Take a photo' })).toBeEnabled();
+    };
+    await open();
+    await page.clock.fastForward(9 * 60_000);
+    await camera.dispatchEvent('pointerdown');
+    await page.clock.fastForward(9 * 60_000);
+    expect(await live()).toBe(1);
+    await page.clock.fastForward(61_000);
+    await expect(camera).toBeHidden();
+    expect(await live()).toBe(0);
+
+    await open();
+    await page.clock.fastForward(9.5 * 60_000);
+    await camera.getByRole('button', { name: 'Record a video' }).click();
+    await expect(camera.locator('.chat-camera-time')).toBeVisible();
+    await page.clock.fastForward(11 * 60_000);
+    await expect(camera.getByRole('button', { name: 'Stop recording' })).toBeVisible();
+    expect(await live()).toBe(2);
   });
 });
 

@@ -9,6 +9,11 @@ const { loadJson, saveJson, isObject } = require('./state-file.js');
 const SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const MAX_DEVICES_PER_EMAIL = 5;
 const REQUEST_TIMEOUT_MS = 5000;
+// Waits before trying again, in seconds. What is only good for a short time, like a call, gets one more try at once.
+const SHORT_TTL_S = 60;
+const RETRY_SOON_S = [1];
+const RETRY_LATER_S = [10, 60, 300]; // Google asks for at least 10 s; a call cannot wait that long
+const QUOTA_WAIT_S = 60; // Google asks for at least a minute after a 429
 
 function encryptFor(key, message) {
   const iv = crypto.randomBytes(12);
@@ -99,7 +104,8 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
     return access.token;
   }
 
-  async function sendOne(device, message, ttlSeconds) {
+  // retryIn: the least number of seconds to wait before another try; missing if another try cannot help.
+  async function sendOne(device, message, ttlSeconds, priority) {
     const resp = await fetch(`${apiBase}/v1/projects/${account.project_id}/messages:send`, {
       method: 'POST',
       headers: { authorization: `Bearer ${await accessToken()}`, 'content-type': 'application/json' },
@@ -107,34 +113,59 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
         message: {
           token: device.token,
           data: { e: encryptFor(device.key, message) },
-          android: { priority: 'HIGH', ttl: `${ttlSeconds}s` },
+          android: { priority, ttl: `${ttlSeconds}s` },
         },
       }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (resp.ok) return true;
+    if (resp.ok) return { ok: true };
     const text = await resp.text();
     if (resp.status === 401) access = null;
     if (text.includes('UNREGISTERED')) { // app uninstalled or token replaced
       if (drop(device.token)) persist();
     } else {
       console.error(`bridge: push failed: ${resp.status} ${text.slice(0, 200)}`);
+      const asked = Number(resp.headers.get('retry-after')) || 0;
+      if (resp.status === 429) return { ok: false, retryIn: Math.max(QUOTA_WAIT_S, asked) };
+      if (resp.status === 401 || resp.status >= 500) return { ok: false, retryIn: asked };
     }
-    return false;
+    return { ok: false };
+  }
+
+  // Tries again after a short failure at Google or on the way there. A call waits for the outcome, because the caller is
+  // told "offline" otherwise; everything else goes on in the background.
+  function deliver(email, token, message, ttlSeconds, priority, wanted) {
+    const until = Date.now() + ttlSeconds * 1000;
+    const soon = ttlSeconds < SHORT_TTL_S;
+    const waits = soon ? RETRY_SOON_S : RETRY_LATER_S;
+    const attempt = async (n) => {
+      const device = (devices.get(email) || []).find((d) => d.token === token); // locked or signed out meanwhile?
+      const ttl = Math.ceil((until - Date.now()) / 1000);
+      if (!device || ttl <= 0 || !wanted()) return false;
+      const { ok, retryIn } = await sendOne(device, message, ttl, priority).catch((e) => {
+        console.error(`bridge: push failed: ${e.message}`);
+        return { ok: false, retryIn: 0 };
+      });
+      if (ok || retryIn === undefined || n === waits.length) return ok;
+      if (soon && retryIn > waits[n]) return false;
+      const ms = Math.max(waits[n], retryIn) * 1000;
+      if (Date.now() + ms >= until) return false;
+      const next = new Promise((r) => { setTimeout(r, ms).unref(); }).then(() => attempt(n + 1));
+      return soon ? next : false;
+    };
+    return attempt(0);
   }
 
   // Resolves to whether FCM accepted the message for at least one device. Accepted is not the same as delivered.
   // Only devices holding `holderPub` are addressed: the grant is minted for that key, no other device can use it.
-  const send = (email, holderPub, message, ttlSeconds) => sendTo(email, (d) => d.holderPub === holderPub, message, ttlSeconds);
+  // wanted: asked before every try, false if the message has become pointless.
+  const send = (email, holderPub, message, ttlSeconds, options) => sendTo(email, (d) => d.holderPub === holderPub, message, ttlSeconds, options);
   // For what is not tied to a key: every device of this account.
   const sendAll = (email, message, ttlSeconds) => sendTo(email, () => true, message, ttlSeconds);
-  async function sendTo(email, match, message, ttlSeconds) {
+  async function sendTo(email, match, message, ttlSeconds, { priority = 'HIGH', wanted = () => true } = {}) {
     if (!account) return false;
     const targets = (devices.get(email) || []).filter(match);
-    const results = await Promise.all(targets.map((d) => sendOne(d, message, ttlSeconds).catch((e) => {
-      console.error(`bridge: push failed: ${e.message}`);
-      return false;
-    })));
+    const results = await Promise.all(targets.map((d) => deliver(email, d.token, message, ttlSeconds, priority, wanted)));
     return results.includes(true);
   }
 
