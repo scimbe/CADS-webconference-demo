@@ -70,7 +70,11 @@ async function family(browser, fn, kidContacts = { [PAPA]: 'Papa' }, papaHasApp 
     try {
       const papa = await person(browser, PAPA, sites[1].url, { contacts: { [KID]: 'Mia' }, app: papaHasApp });
       const kid = await person(browser, KID, sites[0].url, { contacts: kidContacts, kid: true, app: true });
-      await fn({ kid, papa, shared, wire, waiting: () => fs.readdirSync(dir).filter((f) => f.endsWith('.bin')) });
+      const join = async (email) => {
+        sites.push(await siteFor(email, bridge, shared, wire));
+        return person(browser, email, sites.at(-1).url, { contacts: {}, app: true });
+      };
+      await fn({ kid, papa, join, shared, wire, waiting: () => fs.readdirSync(dir).filter((f) => f.endsWith('.bin')) });
     } finally { sites.forEach((s) => s.close()); }
   });
 }
@@ -81,7 +85,7 @@ test('a photo and a long video from the camera reach Papa, who was not there', a
   await family(browser, async ({ kid, papa, shared, wire, waiting }) => {
     const film = Buffer.alloc(9 * 1024 * 1024, 'GEHEIMER-FILM ');
     shared['/shared-by-app/1'] = { type: 'image/png', body: PNG };
-    shared['/shared-by-app/2'] = { type: 'video/mp4', body: film };
+    shared['/shared-by-app/2'] = { type: 'video/avc', body: film }; // what the children's camera really says
     const tablet = await kid.open();
     await expect(tablet.locator('#simple-screen')).toBeVisible();
     for (const [url, name, size] of [['/shared-by-app/1', 'Foto.png', PNG.length], ['/shared-by-app/2', 'Film.mp4', film.length]]) {
@@ -99,7 +103,7 @@ test('a photo and a long video from the camera reach Papa, who was not there', a
     await expect(phone.locator('#conv-messages img.chat-file-image')).toBeVisible();
     expect(await phone.locator('#conv-messages img.chat-file-image').evaluate((i) => i.naturalWidth)).toBe(1);
     const loading = phone.evaluate(() => new Promise((r) => { const was = URL.createObjectURL; URL.createObjectURL = (b) => { r(b.arrayBuffer().then((a) => [a.byteLength])); return was.call(URL, b); }; }));
-    await phone.getByRole('button', { name: /Film\.mp4/ }).click();
+    await phone.getByRole('button', { name: /^Play video Film\.mp4/ }).click();
     await expect(phone.locator('#media-viewer')).toContainText('cannot play'); // it is no real film, and that is said
     const same = await loading;
     expect(same[0]).toBe(film.length);
@@ -141,6 +145,30 @@ test('stickers both ways, and the child sees its post', async ({ browser }, info
     await tablet.screenshot({ path: info.outputPath('start.png') });
     expect(tablet.errors.concat(phone.errors)).toEqual([]);
   }, { [PAPA]: 'Papa', [OMA]: 'Oma' });
+});
+
+test('grandma writes to the child first: a request, and her message once a grown-up has added her', async ({ browser }) => {
+  await family(browser, async ({ kid, join, waiting }) => {
+    const oma = await (await join(OMA)).open();
+    await oma.locator('#msg-search').fill(KID);
+    await oma.locator('#msg-search').press('Enter');
+    await oma.locator('#msg-compose-input').fill('Hallo, hier ist Oma!');
+    await oma.locator('#msg-compose-input').press('Enter');
+    await expect.poll(() => waiting().length, { timeout: 20000 }).toBe(1);
+
+    const tablet = await kid.open();
+    await expect.poll(() => waiting().length, { timeout: 20000 }).toBe(0);
+    await tablet.locator('#simple-post-btn').click();
+    await expect(tablet.locator('#kid-post')).toContainText('Noch keine Post'); // the child sees nothing of a stranger
+    await tablet.getByRole('button', { name: 'Zurück' }).last().click();
+    await tablet.locator('#simple-exit-btn').click(); // no PIN set in this test
+    await tablet.locator('#tab-requests').click();
+    await tablet.locator('#requests-list li', { hasText: OMA }).getByRole('button', { name: 'Add' }).click();
+    await tablet.locator('#tab-chats').click();
+    await tablet.locator(`#contacts-list li[data-email="${OMA}"]`).click();
+    await expect(tablet.locator('.chat-msg.peer')).toContainText('Hallo, hier ist Oma!');
+    expect(tablet.errors.concat(oma.errors)).toEqual([]);
+  });
 });
 
 test('somebody who never opened the app: it waits on this device and says so', async ({ browser }) => {

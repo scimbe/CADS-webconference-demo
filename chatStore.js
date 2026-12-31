@@ -52,6 +52,17 @@ const STORE = 'messages';
 const BIG_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGES_PER_CONVERSATION = 2000;
 
+// Some cameras name the codec instead of the container ("video/avc" for an .mp4), or nothing at all. The name then says
+// what it is. Only ever yields a film type, never one that could run as a page. Rows keep the type they came with: it is
+// part of what their encryption vouches for.
+const FILM_TYPES = { mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp' };
+export function fileType(mime, name) {
+  const said = String(mime || '').toLowerCase().split(';')[0].trim();
+  if (Object.values(FILM_TYPES).includes(said)) return said;
+  if (said && said !== 'application/octet-stream' && !said.startsWith('video/')) return mime;
+  return FILM_TYPES[/\.(\w+)$/.exec(name || '')?.[1].toLowerCase()] || mime;
+}
+
 // Deliberately NOT sorted. IndexedDB (DB_NAME below) is one shared,
 // origin-wide database -- it's how a browser that has EVER held more than
 // one local identity (loadOrCreateIdentity supports switching between
@@ -405,7 +416,7 @@ export class ChatStore {
     // placeholder instead of silently trusting the now-mismatched metadata.
     if (r.kind === 'file') {
       const bytes = await this._decryptBytes(r.iv, r.ciphertext, r);
-      return { ...base, fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, blob: new Blob([bytes], { type: r.fileMimeType || 'application/octet-stream' }) };
+      return { ...base, fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, blob: new Blob([bytes], { type: fileType(r.fileMimeType, r.fileName) || 'application/octet-stream' }) };
     }
     return { ...base, text: await this._decrypt(r.iv, r.ciphertext, r) };
   }
@@ -530,7 +541,7 @@ export class ChatStore {
     // own cap, neither of which this exemption weakens in practice.
     await this._pruneConversation(db, conversation);
     const decoded = kind === 'file'
-      ? { peerEmail: record.peerEmail, seq, from, ts: record.ts, pending, kind, fileName, fileMimeType, fileSize, blob: new Blob([fileBytes], { type: fileMimeType || 'application/octet-stream' }) }
+      ? { peerEmail: record.peerEmail, seq, from, ts: record.ts, pending, kind, fileName, fileMimeType: fileType(fileMimeType, fileName), fileSize, blob: new Blob([fileBytes], { type: fileType(fileMimeType, fileName) || 'application/octet-stream' }) }
       : { peerEmail: record.peerEmail, seq, from, text, ts: record.ts, pending, kind };
     // Blob is part of the structured-clone algorithm BroadcastChannel uses,
     // same as every other field here -- no special-casing needed for the
@@ -611,7 +622,7 @@ export class ChatStore {
           if (r.kind === 'file' && r.fileSize > BIG_FILE_BYTES) {
             return {
               peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: !!r.pending, kind: 'file',
-              fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, load: async () => (await this._decodeRecord(r)).blob,
+              fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, load: async () => (await this._decodeRecord(r)).blob,
             };
           }
           return await this._decodeRecord(r);
@@ -679,7 +690,7 @@ export class ChatStore {
         // stuck pending forever instead of surfacing why). Passing `r` now,
         // same as _decodeRecord already does.
         if (r.kind === 'file') {
-          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'file', fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, load: () => this._decryptBytes(r.iv, r.ciphertext, r) });
+          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'file', fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, load: () => this._decryptBytes(r.iv, r.ciphertext, r) });
         } else {
           out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'text', text: await this._decrypt(r.iv, r.ciphertext, r) });
         }

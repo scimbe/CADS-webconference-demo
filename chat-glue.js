@@ -22,7 +22,7 @@ import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAc
 import { kidMode } from './kid-store.js';
 import { inFamilyApp, saveToDevice } from './native-app.js';
 import { postArrived } from './kid-post.js';
-import { isValidSeq } from './chatStore.js';
+import { isValidSeq, fileType } from './chatStore.js';
 import { sendMail, receiveMail } from './mailbox.js';
 
 // CADS-webconference-demo#21: markDelivered() used to run immediately after
@@ -427,7 +427,8 @@ async function sendMessage(identity, peerEmail, { text, blob, name }) {
 
 // Received pictures and videos also go into the phone's gallery, unless switched off in the settings. Never on a child's tablet.
 const GALLERY_OFF_KEY = 'ct-webconference-gallery-off';
-function keepInGallery(name, mime, bytes) {
+function keepInGallery(name, said, bytes) {
+  const mime = fileType(said, name);
   if (!inFamilyApp || kidMode() || localStorage.getItem(GALLERY_OFF_KEY) === '1') return;
   if (/^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime || '')) void saveToDevice(new Blob([bytes], { type: mime }), name);
 }
@@ -448,14 +449,17 @@ function pickUpMail(identity) {
 }
 async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
   if (blockedEmails.has(from)) return;
-  if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) { // same rule as for calls (dialer.js showIncoming)
-    if (!pendingRequests.some((r) => r.email === from)) { pendingRequests.push({ email: from }); renderRequests(); }
-    return;
-  }
-  const recorded = await dialerChatStore.record({
+  const message = {
     peerEmail: from, from: 'peer', seq, ts, received: true,
     ...(bytes ? { kind: 'file', fileName: name, fileMimeType: mime, fileSize: bytes.length, fileBytes: bytes } : { text }),
-  });
+  };
+  if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) { // same rule as for calls (dialer.js showIncoming)
+    if (!pendingRequests.some((r) => r.email === from)) { pendingRequests.push({ email: from }); renderRequests(); }
+    // Kept without a word: chats and the child's post show contacts only, so it appears once somebody has added them.
+    await dialerChatStore.record(message);
+    return;
+  }
+  const recorded = await dialerChatStore.record(message);
   if (currentConversationEmail === from) appendConvMessage(recorded);
   refreshContacts();
   postArrived();
