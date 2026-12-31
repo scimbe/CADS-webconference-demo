@@ -18,14 +18,13 @@
 // hidden ancestor while practice mode (a different top-level screen) is
 // showing (same class of bug #offline-banner had before this session's own
 // robustness pass moved its listener registration out of setupControls).
-// Simpler and equally correct: this screen's own inline filter-button row
-// (index.html) calls selectFilterStyle directly, no popup needed.
+// This screen has its own copy of the picker (attachPicker), always open.
 
 import { getLocalMedia } from './camera.js';
-import { selectFilterStyle, stopVideoFilterCompositor } from './video-filters.js';
+import { attachPicker, stopVideoFilterCompositor } from './video-filters.js';
 import {
   practiceScreen, practiceVideo, practiceFilterRow, practiceDoneBtn, practiceEmpty,
-  showPracticeScreen, log,
+  showPracticeScreen,
 } from './ui-dom.js';
 
 let practiceMedia = null;
@@ -46,7 +45,7 @@ async function enterPracticeMode(exitCallback) {
   onExit = exitCallback;
   showPracticeScreen();
   practiceEmpty.hidden = true;
-  practiceFilterRow.hidden = false;
+  practiceFilterRow.hidden = true;
   const myGeneration = ++practiceGeneration;
   const media = await getLocalMedia();
   if (myGeneration !== practiceGeneration) {
@@ -64,17 +63,11 @@ async function enterPracticeMode(exitCallback) {
     // already logged why; tell the kid plainly instead of showing a dead
     // black video box with filter buttons that would silently do nothing.
     practiceEmpty.hidden = false;
-    practiceFilterRow.hidden = true;
     return;
   }
   practiceVideo.srcObject = practiceMedia.stream;
-  practiceFilterRow.onclick = (ev) => {
-    const item = ev.target.closest('[data-style]');
-    if (!item) return;
-    selectFilterStyle(practiceMedia, item.dataset.style || null).catch((e) => {
-      log(`practice mode: filter selection failed: ${e.message || e}`);
-    });
-  };
+  practiceFilterRow.hidden = false;
+  attachPicker(practiceFilterRow, practiceMedia).open();
 }
 
 function exitPracticeMode() {
@@ -91,5 +84,10 @@ function exitPracticeMode() {
 }
 
 practiceDoneBtn.onclick = exitPracticeMode;
+// The box takes the shape of the camera picture: hats and ears must not be cut off where they are tried out.
+practiceVideo.addEventListener('resize', () => {
+  const { videoWidth: w, videoHeight: h } = practiceVideo;
+  if (w && h) practiceVideo.parentElement.style.setProperty('--ratio', String(w / h));
+});
 
 export { enterPracticeMode, exitPracticeMode };

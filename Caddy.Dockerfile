@@ -24,6 +24,7 @@ COPY chat-glue.js /srv/chat-glue.js
 COPY dialer.js /srv/dialer.js
 COPY camera.js /srv/camera.js
 COPY video-filters.js /srv/video-filters.js
+COPY filters /srv/filters
 COPY call-session.js /srv/call-session.js
 COPY call-controls.js /srv/call-controls.js
 COPY call-channel.js /srv/call-channel.js
@@ -45,7 +46,6 @@ COPY theme.js /srv/theme.js
 COPY theme-daily.css /srv/theme-daily.css
 COPY fonts /srv/fonts
 COPY pkg /srv/pkg
-# Vendored (not built) -- see vendor/face-api/README.md for provenance/license/
-# pin. Optional video-filter feature, lazy-loaded by app.js only when a user
-# enables it.
+# Vendored (not built) -- see the README.md in each folder of vendor/ for provenance/license/
+# pin. Optional video-filter feature, lazy-loaded only when a user enables it.
 COPY vendor /srv/vendor

@@ -33,11 +33,14 @@ primitives, plus a handful of on-call video filters.
   encrypted file attachments (chunked so large files don't blow past a single
   sync-push request), a contacts/blocked list, and cross-tab live updates via
   `BroadcastChannel` so a second open tab sees new messages without a reload.
-- **Video filters** (`video-filters.js`): seven on-call overlay styles — `bunny`,
-  `sparkle`, `princess`, `ice-princess`, `snowman`, `mouse-ears`, `pup` — a live
-  face-tracking compositor layered on the local video element. Not available on
-  the direct-channel transport (switching filters there would freeze the video;
-  the UI disables the filter menu and says so).
+- **Video filters** (`video-filters.js`, `filters/`): 46 filters in four groups —
+  animals, expression-driven costumes, backgrounds, art and funny shapes
+  (`test/filters/overview.png`). Face mesh, expressions and person mask come from
+  MediaPipe, which runs entirely in the browser; code and models are served from
+  this origin (`vendor/mediapipe/README.md`) and load only when a filter is
+  chosen. Not available on the direct-channel transport (switching filters there
+  would freeze the video; the picker says so). Writing a filter and testing it:
+  `filters/CONTRACT.md`. Tried on synthetic faces in Chromium only so far.
 
 ## Known limitations — verified, not assumed
 

@@ -1,0 +1,32 @@
+// How the real Caddy delivers the video filters: types, compression, revalidation. Needs Docker, only on request:
+//   CADDY_TEST=1 node --test test/caddy-filters.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+test('filter files behind the real Caddy', { skip: !process.env.CADDY_TEST }, async () => {
+  const name = `wc-caddy-filters-${process.pid}`;
+  const mount = (from, to) => ['-v', `${path.join(ROOT, from)}:${to}:ro`];
+  execFileSync('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::80', ...mount('Caddyfile.selfservice', '/etc/caddy/Caddyfile'),
+    ...mount('filters', '/srv/filters'), ...mount('vendor', '/srv/vendor'), '-e', 'WEBCONFERENCE_BRIDGE_ADDR=127.0.0.1:9', '-e', 'WEBCONFERENCE_EDGE_WS=127.0.0.1:9', 'caddy:2']);
+  try {
+    const port = execFileSync('docker', ['port', name, '80']).toString().trim().split(':').pop();
+    const get = (route, headers = {}) => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port, path: route, headers }, (res) => { res.resume(); res.on('end', () => resolve(res)); }).on('error', reject));
+    for (let i = 0; i < 50; i++) if (await get('/filters/picker.css').catch(() => null)) break; else await new Promise((r) => setTimeout(r, 100));
+    const M = '/vendor/mediapipe/';
+    for (const [file, type, gzip] of [['/filters/engine.js', 'text/javascript', true], ['/filters/picker.css', 'text/css', true], [`${M}vision_bundle.mjs`, 'text/javascript', true],
+      [`${M}vision_wasm_internal.wasm`, 'application/wasm', true], [`${M}face_landmarker.task`, 'application/octet-stream', false], [`${M}selfie_segmenter.tflite`, 'application/octet-stream', false]]) {
+      const r = await get(file, { 'accept-encoding': 'gzip' });
+      assert.equal(r.statusCode, 200, file);
+      assert.equal(r.headers['content-type']?.split(';')[0], type, file);
+      assert.equal(r.headers['content-encoding'] === 'gzip', gzip, `${file} gzip`);
+      assert.equal(r.headers['cache-control'], 'no-cache', file);
+      assert.equal((await get(file, { 'accept-encoding': 'gzip', 'if-none-match': r.headers.etag })).statusCode, 304, `${file} is not sent twice`);
+    }
+  } finally { execFileSync('docker', ['stop', '-t', '1', name], { stdio: 'ignore' }); }
+});

@@ -8,6 +8,7 @@ import {
   incomingCard, filterMenu,
 } from './ui-dom.js';
 import { inFamilyApp, setBackAvailable } from './native-app.js';
+import { closeFilterMenu } from './video-filters.js';
 
 const confirmOverlay = document.getElementById('confirm-overlay');
 const confirmCancel = document.getElementById('confirm-overlay-cancel');
@@ -21,7 +22,7 @@ const LAYERS = [
   { open: () => !confirmOverlay.hidden, close: () => (confirmCancel.hidden ? confirmOk : confirmCancel).click() },
   { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
   { open: () => !practiceScreen.hidden, close: () => practiceDoneBtn.click() },
-  { open: () => !callScreen.hidden && !filterMenu.hidden, close: () => { filterMenu.hidden = true; } },
+  { open: () => !callScreen.hidden && !filterMenu.hidden, close: closeFilterMenu },
   { open: () => messenger() && !msgMenu.hidden, close: () => { msgMenu.hidden = true; } },
   { open: () => messenger() && phoneLayout.matches && messengerShell.dataset.conversationOpen === '1', close: () => msgBackBtn.click() },
   { open: () => messenger() && tabRequests.classList.contains('active'), close: () => tabChats.click() },

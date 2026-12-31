@@ -19,7 +19,7 @@ import {
   callScreen, offlineBanner, setCtlLabel, setStatus,
 } from './ui-dom.js';
 import { switchCamera } from './camera.js';
-import { selectFilterStyle, toggleFilterMenu, closeFilterMenu, stopVideoFilterCompositor } from './video-filters.js';
+import { toggleFilterMenu, closeFilterMenu, stopVideoFilterCompositor } from './video-filters.js';
 
 // Set when either transport's call setup completes, cleared at the single
 // choke point every termination path already funnels through
@@ -132,17 +132,11 @@ function setupControls(media, onHangup) {
   };
   btnSwitchCamera.onclick = () => switchCamera(media);
   // CADS-webconference-demo#95: opens the filter-picker menu instead of
-  // cycling styles directly -- filterMenu.onclick (item selection) and
-  // document.onclick (outside-click-to-close) are both property
-  // assignments too, same "setupControls may run twice" reasoning as
-  // every other handler here.
+  // cycling styles directly -- document.onclick (outside-click-to-close) is
+  // a property assignment too, same "setupControls may run twice" reasoning
+  // as every other handler here. The picker stays open after a choice, so
+  // that the next filter is one tap away.
   btnVideoFilters.onclick = () => toggleFilterMenu(media);
-  filterMenu.onclick = (ev) => {
-    const item = ev.target.closest('.filter-menu-item');
-    if (!item || item.disabled) return;
-    selectFilterStyle(media, item.dataset.style || null);
-    closeFilterMenu();
-  };
   document.onclick = (ev) => {
     if (!filterMenu.hidden && !filterMenu.contains(ev.target) && !btnVideoFilters.contains(ev.target)) {
       closeFilterMenu();

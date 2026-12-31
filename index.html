@@ -130,31 +130,6 @@
  button.ctl.hangup:hover{filter:brightness(1.08)}
  button.ctl[hidden]{display:none}
 
- /* CADS-webconference-demo#95: the video-filter picker -- a small popup
-    anchored above its button (works the same in both the desktop
-    below-the-grid .controls row and the mobile bottom-docked one, since
-    "above" always points back toward the video area either way). The wrap
-    is the actual flex item in .controls; the button inside it renders
-    exactly as before. */
- .ctl-menu-wrap{position:relative;display:flex}
- .filter-menu{position:absolute;bottom:calc(100% + .6rem);left:50%;transform:translateX(-50%);z-index:6;
-  background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 8px 28px rgba(0,0,0,.35);
-  padding:.55rem;display:flex;flex-direction:column;gap:.4rem;align-items:stretch}
- .filter-menu[hidden]{display:none} /* author display:flex above otherwise beats the UA stylesheet's [hidden] rule -- live-reported: the menu stayed visible on load and toggleFilterMenu's own hidden toggle appeared to do nothing; same pattern already fixed elsewhere in this file (#messenger-shell, .connecting-banner, .contacts-list li) */
- .filter-menu-note{font-size:.72rem;color:var(--muted);max-width:12rem}
- .filter-menu-items{display:flex;flex-direction:row;gap:.5rem}
- /* Live-requested: each filter as its own round "bubble" showing just the
-    pictogram (🚫/🐰/✨) instead of a text list row -- the descriptive label
-    moves to aria-label/title (still announced to assistive tech / shown as
-    a native tooltip on hover), same click/aria-checked wiring as before. */
- .filter-menu-item{font-family:inherit;font-size:1.3rem;line-height:1;display:flex;align-items:center;
-  justify-content:center;width:2.7rem;height:2.7rem;flex-shrink:0;background:var(--panel2);
-  border:2px solid transparent;border-radius:50%;color:var(--text);cursor:pointer}
- .filter-menu-item:hover{background:var(--line-soft)}
- .filter-menu-item[aria-checked="true"]{border-color:var(--accent2);background:rgba(95,184,171,.14)}
- .filter-menu-item:disabled{opacity:.45;cursor:not-allowed}
- .filter-menu-item:disabled:hover{background:var(--panel2)}
-
  /* ---- simple mode (large-button call screen) + practice mode (local filter
     try-on) -- both new, independent screens, deliberately large touch
     targets/text (kids/grandparents, per the live request) rather than a
@@ -178,23 +153,31 @@
    border-radius:50%;background:var(--muted);border:2px solid var(--panel)}
  .simple-tile-online-dot[data-online="1"]{background:var(--accent2)}
  .simple-tile-practice{border-style:dashed;border-color:var(--accent2);width:100%;grid-column:1/-1;min-height:110px}
- .practice-video-wrap{width:100%;max-width:380px;margin:0 auto 1.2rem;border-radius:18px;
-   overflow:hidden;background:#000;aspect-ratio:4/3}
+ /* --ratio is the camera's own shape (practice-mode.js): nothing is cut off, and the picker below stays on the screen */
+ .practice-video-wrap{--ratio:1.3333;width:min(100%,380px,calc(46vh*var(--ratio)));margin:0 auto 1.2rem;border-radius:18px;
+   overflow:hidden;background:#000;aspect-ratio:var(--ratio)}
  #practice-video{width:100%;height:100%;object-fit:cover}
- .practice-filter-row{display:flex;flex-wrap:wrap;justify-content:center;gap:.7rem}
- .practice-filter-row .filter-menu-item{width:3.2rem;height:3.2rem;font-size:1.5rem}
  @media (max-width:640px){
   .simple-tiles{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
   .simple-tile{min-height:130px}
   .simple-tile-icon{font-size:2.4rem}
  }
+ /* a phone held sideways: picture and picker side by side */
+ @media (max-height:500px) and (orientation:landscape){
+  #practice-screen .simple-wrap{max-width:none;padding:.6rem .9rem;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:.6rem .9rem;align-items:start}
+  #practice-screen .simple-header,#practice-screen .simple-empty{grid-column:1/-1;margin:0}
+  #practice-screen .practice-video-wrap{margin:0 auto;width:min(100%,calc((100vh - 6rem)*var(--ratio)))}
+ }
 
  /* ---- mobile call view: full-screen remote + small tappable self PiP, ----
     ---- floating overlay controls, WhatsApp-style. Only kicks in once      ----
     ---- #call-screen is actually showing AND the viewport is narrow -- the ----
-    ---- desktop side-by-side .video-grid above is untouched otherwise.     ---- */
- @media (max-width:640px){
+    ---- desktop side-by-side .video-grid above is untouched otherwise.     ----
+    ---- Phones held sideways are wide but low: same view (the condition is ----
+    ---- repeated in filters/picker.css).                                    ---- */
+ @media (max-width:640px), (max-height:500px) and (orientation:landscape){
   body:has(#call-screen:not([hidden])){overflow:hidden}
+  body:has(#call-screen:not([hidden])) footer{visibility:hidden} /* covered by the call: also out of the tab order */
   #call-screen:not([hidden]){position:fixed;inset:0;z-index:20;background:#000;padding:0;display:flex;flex-direction:column}
   #call-screen .call-header{position:absolute;top:0;left:0;right:0;z-index:2;margin:0;padding:.9rem 1rem;
    background:linear-gradient(rgba(0,0,0,.65),transparent);color:#fff}
@@ -232,7 +215,7 @@
   #call-screen button.ctl{width:3.1rem;height:3.1rem;padding:0;border-radius:50%;font-size:1.25rem;justify-content:center;
    background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.25);color:#fff;backdrop-filter:blur(4px)}
   #call-screen button.ctl span.ctl-label{display:none} /* icon-only on mobile; full label kept for desktop/screen readers via aria-label */
-  #call-screen button.ctl.hangup{width:3.6rem;height:3.6rem;font-size:1.4rem}
+  #call-screen button.ctl.hangup{width:3.6rem;height:3.6rem;font-size:1.4rem;background:var(--danger);border-color:var(--danger)}
  }
 
  .chat-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;height:100%;min-height:22rem}
@@ -288,7 +271,7 @@
     ancestor that could establish its own containing block. ---- */
  .overlay-scrim{position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.6);
   display:flex;align-items:center;justify-content:center;padding:1.2rem}
- .overlay-scrim[hidden]{display:none} /* same [hidden]-vs-display:flex pattern as .filter-menu/#messenger-shell above */
+ .overlay-scrim[hidden]{display:none} /* same [hidden]-vs-display:flex pattern as #messenger-shell above */
  .overlay-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
   padding:1.6rem 1.5rem;max-width:26rem;width:100%;box-shadow:0 24px 70px rgba(0,0,0,.5)}
  .overlay-panel h3{font-size:1.1rem;margin:0 0 .7rem}
@@ -485,6 +468,7 @@
  @media (prefers-reduced-motion: reduce){#boot-loading .spinner{animation:none}}
 </style>
 <link rel="stylesheet" href="./theme-daily.css" />
+<link rel="stylesheet" href="./filters/picker.css" />
 </head>
 <body>
 <div id="boot-loading"><div class="spinner"></div><span>Loading…</span></div>
@@ -839,35 +823,11 @@
           <button class="ctl" id="btn-mic" type="button" aria-label="Mute" aria-pressed="false"><span class="ctl-icon">🎤</span><span class="ctl-label">Mute</span></button>
           <button class="ctl" id="btn-cam" type="button" aria-label="Camera off" aria-pressed="false"><span class="ctl-icon">📷</span><span class="ctl-label">Camera off</span></button>
           <button class="ctl" id="btn-switch-camera" type="button" aria-label="Switch camera" hidden><span class="ctl-icon">🔄</span><span class="ctl-label">Switch camera</span></button>
-          <!-- Live-requested video filters, especially for kids -- see the
-               matching video-filters.js comment for the design (face-api.js
-               tiny models, vendored under /vendor/face-api, lazy-loaded only
-               on first open). Off by default. CADS-webconference-demo#95:
-               opens a context menu listing every style directly (including
-               "None") instead of cycling through styles one click at a
-               time -- .ctl-menu-wrap gives the popup a position:relative
-               anchor without affecting the .controls flex row (the wrap
-               itself is the flex item; the button inside it is unaffected). -->
-          <div class="ctl-menu-wrap">
-            <button class="ctl" id="btn-video-filters" type="button" aria-label="Video filters: off" aria-haspopup="true" aria-expanded="false"><span class="ctl-icon">🎭</span><span class="ctl-label">Filters</span></button>
-            <div class="filter-menu" id="filter-menu" hidden role="menu" aria-label="Video filter">
-              <div class="filter-menu-note" id="filter-menu-note" hidden>Not available on the direct-channel connection -- switching filters here would freeze the video.</div>
-              <div class="filter-menu-items">
-                <button type="button" class="filter-menu-item" data-style="" role="menuitemradio" aria-label="No filter" title="No filter">🚫</button>
-                <button type="button" class="filter-menu-item" data-style="bunny" role="menuitemradio" aria-label="Bunny ears filter" title="Bunny ears">🐰</button>
-                <button type="button" class="filter-menu-item" data-style="sparkle" role="menuitemradio" aria-label="Sparkle filter" title="Sparkle">✨</button>
-                <button type="button" class="filter-menu-item" data-style="princess" role="menuitemradio" aria-label="Princess filter" title="Princess">👸</button>
-                <button type="button" class="filter-menu-item" data-style="ice-princess" role="menuitemradio" aria-label="Ice princess filter" title="Ice princess">❄️</button>
-                <button type="button" class="filter-menu-item" data-style="snowman" role="menuitemradio" aria-label="Snowman filter" title="Snowman">⛄</button>
-                <button type="button" class="filter-menu-item" data-style="mouse-ears" role="menuitemradio" aria-label="Mouse ears filter" title="Mouse ears">🐭</button>
-                <button type="button" class="filter-menu-item" data-style="pup" role="menuitemradio" aria-label="Puppy filter" title="Puppy">🐶</button>
-                <button type="button" class="filter-menu-item" data-style="braid" role="menuitemradio" aria-label="Braid filter" title="Braid">🪢</button>
-                <button type="button" class="filter-menu-item" data-style="ladybug" role="menuitemradio" aria-label="Ladybug filter" title="Ladybug">🐞</button>
-              </div>
-            </div>
-          </div>
+          <button class="ctl" id="btn-video-filters" type="button" aria-label="Video filters: off" aria-haspopup="dialog" aria-expanded="false" aria-controls="filter-menu"><span class="ctl-icon">🎭</span><span class="ctl-label">Filters</span></button>
           <button class="ctl hangup" id="btn-hangup" type="button" aria-label="Hang up"><span class="ctl-icon">📞</span><span class="ctl-label">Hang up</span></button>
         </div>
+        <!-- Built by filters/picker.js from filters/registry.js, see video-filters.js. -->
+        <div id="filter-menu" role="dialog" aria-label="Video filters" hidden></div>
 
         <details class="tech">
           <summary>Technical readout</summary>
@@ -937,18 +897,7 @@
     <div class="practice-video-wrap">
       <video id="practice-video" autoplay muted playsinline></video>
     </div>
-    <div class="practice-filter-row" id="practice-filter-row">
-      <button type="button" class="filter-menu-item" data-style="" aria-label="No filter" title="No filter">🚫</button>
-      <button type="button" class="filter-menu-item" data-style="bunny" aria-label="Bunny ears filter" title="Bunny ears">🐰</button>
-      <button type="button" class="filter-menu-item" data-style="sparkle" aria-label="Sparkle filter" title="Sparkle">✨</button>
-      <button type="button" class="filter-menu-item" data-style="princess" aria-label="Princess filter" title="Princess">👸</button>
-      <button type="button" class="filter-menu-item" data-style="ice-princess" aria-label="Ice princess filter" title="Ice princess">❄️</button>
-      <button type="button" class="filter-menu-item" data-style="snowman" aria-label="Snowman filter" title="Snowman">⛄</button>
-      <button type="button" class="filter-menu-item" data-style="mouse-ears" aria-label="Mouse ears filter" title="Mouse ears">🐭</button>
-      <button type="button" class="filter-menu-item" data-style="pup" aria-label="Puppy filter" title="Puppy">🐶</button>
-      <button type="button" class="filter-menu-item" data-style="braid" aria-label="Braid filter" title="Braid">🪢</button>
-      <button type="button" class="filter-menu-item" data-style="ladybug" aria-label="Ladybug filter" title="Ladybug">🐞</button>
-    </div>
+    <div id="practice-filter-row" role="region" aria-label="Video filters"></div>
   </div>
 </section>
 

@@ -69,8 +69,6 @@ const localTile = document.getElementById('local-tile');
 const btnSwitchCamera = document.getElementById('btn-switch-camera');
 const btnVideoFilters = document.getElementById('btn-video-filters');
 const filterMenu = document.getElementById('filter-menu');
-const filterMenuNote = document.getElementById('filter-menu-note');
-const filterMenuItems = document.querySelectorAll('.filter-menu-item');
 const messengerShell = document.getElementById('messenger-shell');
 // Live-requested: a large-button call screen for kids/grandparents
 // (dialer.js's renderSimpleScreen/enterSimpleMode/exitSimpleMode) and a
@@ -419,7 +417,7 @@ export {
   btnCancelCall, logoutLink, transportChannelCheckbox, contactsList, contactsEmpty,
   accessRemoveForm, accessRemoveEmail, accessNote, revokeAccessDetails, accessRemoveConsoleLink,
   accessRequestsDetails, accessRequestsBadge, accessRequestsList, accessRequestsEmpty,
-  videoGrid, localTile, btnSwitchCamera, btnVideoFilters, filterMenu, filterMenuNote, filterMenuItems, messengerShell, msgMenuToggle,
+  videoGrid, localTile, btnSwitchCamera, btnVideoFilters, filterMenu, messengerShell, msgMenuToggle,
   simpleModeEnterBtn, simpleScreen, simpleExitBtn, simpleTiles, simpleTilesEmpty, simplePracticeBtn,
   practiceScreen, practiceVideo, practiceFilterRow, practiceDoneBtn, practiceEmpty,
   showSimpleScreen, showMessengerShell, showPracticeScreen,

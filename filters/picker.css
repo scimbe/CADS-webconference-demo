@@ -1,0 +1,52 @@
+/* The filter picker (filters/picker.js), in the call and in practice mode. Colours come from the page's own variables. */
+/* width 0 plus min-width 100%: the long strip must not widen the page's grid, only fill what is there */
+.filter-picker{width:0;min-width:100%;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:16px;
+  padding:.5rem 0 .55rem;text-align:left}
+.filter-picker[hidden]{display:none}
+.filter-status{display:flex;align-items:center;gap:.6rem;min-height:1.5rem;padding:0 .9rem;font-size:.82rem;line-height:1.35;color:var(--muted2)}
+.filter-picker[data-problem] .filter-status{color:var(--text);font-weight:600}
+.filter-picker[data-problem] .filter-message::before{content:"⚠️ "}
+.filter-retry{font:inherit;min-height:48px;padding:0 1rem;border-radius:99px;border:1px solid var(--line);background:var(--panel2);color:var(--text);cursor:pointer}
+.filter-retry[hidden]{display:none}
+
+.filter-tabs,.filter-strip{position:relative;display:flex;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.filter-tabs::-webkit-scrollbar,.filter-strip::-webkit-scrollbar{display:none}
+.filter-tabs{gap:.2rem;padding:0 .5rem}
+.filter-tab{font:inherit;font-size:.85rem;flex:none;min-height:48px;padding:0 .75rem;border:0;background:none;color:var(--muted2);cursor:pointer;
+  border-radius:12px;white-space:nowrap}
+.filter-tab[aria-current]{color:var(--text);font-weight:700;box-shadow:inset 0 -3px 0 var(--accent2);border-radius:12px 12px 0 0}
+
+/* the vertical padding leaves room for focus rings, which the scroll box would cut off */
+.filter-strip{align-items:flex-start;gap:.25rem;padding:.35rem .5rem .2rem 0;touch-action:pan-x}
+.filter-group{display:flex;gap:.25rem;flex:none}
+.filter-group+.filter-group{padding-left:.5rem;border-left:1px solid var(--line)}
+.filter-menu-item{font:inherit;flex:none;width:76px;min-height:88px;display:flex;flex-direction:column;align-items:center;gap:.25rem;padding:.2rem .1rem;
+  border:0;background:none;color:var(--text);border-radius:12px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.filter-off{position:sticky;left:0;z-index:1;background:var(--panel);border-radius:0 12px 12px 0;box-shadow:6px 0 8px -6px rgba(0,0,0,.45)}
+.filter-icon{position:relative;flex:none;width:54px;height:54px;display:grid;place-items:center;font-size:1.75rem;line-height:1;border-radius:50%;
+  background:var(--panel2);border:3px solid transparent}
+.filter-name{max-width:100%;font-size:.72rem;line-height:1.15;text-align:center;overflow-wrap:break-word;hyphens:auto}
+.filter-menu-item[aria-selected="true"] .filter-icon{border-color:var(--accent2)}
+.filter-menu-item[aria-selected="true"] .filter-name{font-weight:700}
+.filter-menu-item[aria-selected="true"]:not([data-loading]) .filter-icon::after{content:"✓";position:absolute;right:-6px;bottom:-4px;width:21px;height:21px;
+  display:grid;place-items:center;font-size:.8rem;font-weight:800;border-radius:50%;background:var(--text);color:var(--panel)}
+.filter-menu-item[data-loading] .filter-icon{border-color:var(--line)}
+.filter-menu-item[data-loading] .filter-icon::before{content:"";position:absolute;inset:-3px;border-radius:50%;border:3px solid transparent;
+  border-top-color:var(--accent2);border-right-color:var(--accent2);animation:filter-spin .9s linear infinite}
+.filter-menu-item[data-failed] .filter-icon{border:3px dashed var(--danger)}
+.filter-menu-item[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
+.filter-picker button:focus-visible{outline:3px solid var(--accent);outline-offset:-2px}
+@media (hover:hover){.filter-menu-item:hover .filter-icon,.filter-tab:hover{background:var(--line-soft)}}
+@keyframes filter-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.filter-menu-item[data-loading] .filter-icon::before{animation:none}}
+
+/* In the call: below the buttons on wide screens. On phones the buttons float at the bottom of the full-screen call, and
+   the picker right above them; 5.8rem is the height of that bar. */
+#filter-menu{margin-top:.8rem}
+@media (max-width:640px), (max-height:500px) and (orientation:landscape){
+  #filter-menu{position:absolute;z-index:2;left:.7rem;right:.7rem;bottom:calc(5.8rem + env(safe-area-inset-bottom));width:auto;min-width:0;margin:0}
+}
+/* Sideways there is no room above it: leave the column of the small self view free. */
+@media (max-height:500px) and (orientation:landscape){
+  #filter-menu{right:calc(min(28vw,9.5rem) + 1.6rem)}
+}

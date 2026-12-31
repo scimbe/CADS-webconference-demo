@@ -88,6 +88,7 @@ import {
 } from './ui-dom.js';
 import { setupChatChannel } from './chat-glue.js';
 import { getLocalMedia } from './camera.js';
+import { stopVideoFilterCompositor } from './video-filters.js';
 import { runChannelMediaCall, establishChannelSession } from './call-channel.js';
 import { createWebrtcCallSession, setActiveSession } from './call-session.js';
 import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './call-controls.js';
@@ -357,6 +358,9 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // Release the pc-bound camera/mic tracks -- runChannelMediaCall acquires
     // its own via a fresh getLocalMedia() call, and holding both open at
     // once would leave a dangling capture session for no reason.
+    // A running filter first: it owns the real camera track, the stream only carries the drawn one. Left alone, the
+    // camera, the engine and the detectors would go on unseen for the rest of the call.
+    stopVideoFilterCompositor();
     if (capturedMedia) capturedMedia.stream.getTracks().forEach((t) => t.stop());
     document.getElementById('transport-badge').textContent = auto || peerInitiated ? 'direct-channel (auto)' : 'direct-channel (fallback)';
     document.getElementById('chat-transport-note').textContent =
