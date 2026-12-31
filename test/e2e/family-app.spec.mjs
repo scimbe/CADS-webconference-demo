@@ -48,7 +48,8 @@ async function withFamilyApp(page, fn, { native = true } = {}) {
         const r = await fetch(bridge + req.url, {
           method: req.method, headers: { 'content-type': 'application/json', 'x-gate-email': OMA }, body: body || undefined,
           redirect: 'manual',
-        });
+        }).catch((e) => { if (state.over) return null; throw e; }); // the page still asks while the bridge is being stopped
+        if (!r) return res.destroy();
         if (r.status === 302) return res.writeHead(302, { location: r.headers.get('location') }).end();
         return res.writeHead(r.status, { 'content-type': 'application/json' }).end(await r.text());
       }
@@ -92,6 +93,7 @@ async function withFamilyApp(page, fn, { native = true } = {}) {
         },
       });
     } finally {
+      state.over = true;
       site.close(); site.closeAllConnections();
       controlPlane.close(); controlPlane.closeAllConnections();
     }
@@ -148,6 +150,7 @@ test('signing out in the app ends on the login page, not on the portal', async (
   await withFamilyApp(page, async ({ state, url }) => {
     await setUpDevice(page, url);
     await page.evaluate(() => document.getElementById('logout-link').click());
+    await page.click('#confirm-overlay-ok');
     await expect.poll(() => state.sent.some((m) => m.type === 'signed-out')).toBe(true);
     await page.waitForLoadState();
     expect(new URL(page.url()).origin).toBe(url);
@@ -386,10 +389,61 @@ test.describe('on a phone', () => {
   });
 });
 
+test('a new version of the website: the button loads it, and an unused app does so by itself', async ({ page }) => {
+  let version = 'a'.repeat(32);
+  await page.route('**/web-version.txt', (r) => r.fulfill({ body: version }));
+  await page.clock.install();
+  await withFamilyApp(page, async ({ state, url }) => {
+    await setUpDevice(page, url);
+    const asked = () => page.waitForResponse('**/web-version.txt');
+    let first = asked();
+    await page.reload();
+    await first;
+    const mark = () => page.evaluate(() => { window.sameLoad = true; });
+    const same = () => page.evaluate(() => window.sameLoad === true);
+    const look = (hidden) => page.evaluate((h) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await expect(page.locator('#msg-search')).toBeVisible();
+    await mark();
+
+    // the button: nothing new, so the app is asked; something new, so the page is loaded
+    await page.locator('#msg-menu-toggle').click();
+    await page.evaluate(() => { document.getElementById('app-section').hidden = false; });
+    await page.locator('#app-update-btn').click();
+    await expect.poll(() => state.sent.some((m) => m.type === 'check-update')).toBe(true);
+    expect(await same()).toBe(true);
+    version = 'b'.repeat(32);
+    await page.locator('#app-update-btn').click();
+    await expect.poll(same).toBe(false);
+
+    // a short absence changes nothing, a long one does
+    await expect(page.locator('#msg-search')).toBeVisible();
+    await page.waitForLoadState('networkidle');
+    await mark();
+    version = 'c'.repeat(32);
+    await look(true); await page.clock.fastForward(60_000); await look(false); await page.clock.fastForward(3000);
+    expect(await same()).toBe(true);
+    await look(true); await page.clock.fastForward(6 * 60_000);
+    const answer = asked(); await look(false); await answer;
+    await expect.poll(async () => { await page.clock.fastForward(500).catch(() => {}); return same().catch(() => false); }).toBe(false);
+
+    // but never while something is half written
+    await expect(page.locator('#msg-search')).toBeVisible();
+    await page.waitForLoadState('networkidle');
+    await mark();
+    version = 'd'.repeat(32);
+    await page.locator('#msg-search').fill('om');
+    await look(true); await page.clock.fastForward(21 * 60_000); await look(false); await page.clock.fastForward(5000);
+    expect(await same()).toBe(true);
+  });
+});
+
 // ---- Kids' mode on the tablet
 
 test.describe('kids\' mode', () => {
-  test.use({ viewport: { width: 1280, height: 800 }, hasTouch: true, actionTimeout: 5000, locale: 'de-DE' });
+  test.use({ viewport: { width: 1280, height: 800 }, hasTouch: true, actionTimeout: 5000 });
   const PHOTO = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect width="9" height="9" fill="#e4a72e"/><circle cx="4.5" cy="4.5" r="2.5" fill="#fff"/></svg>');
   const CODE = 'c0de'.repeat(8);
   const shot = (page, name) => process.env.SHOTS && page.screenshot({ path: path.join(process.env.SHOTS, `kid-${name}.png`) });
@@ -425,7 +479,7 @@ test.describe('kids\' mode', () => {
       }, { OMA, MAMA, PHOTO, CODE });
       await page.reload();
       await expect(page.locator('#simple-screen')).toBeVisible();
-      await expect(page.locator('.simple-tile[aria-label="Mama anrufen"]')).toBeVisible();
+      await expect(page.locator('.simple-tile[aria-label="Call Mama"]')).toBeVisible();
       await fn(app);
     });
   }
@@ -443,7 +497,7 @@ test.describe('kids\' mode', () => {
 
   test('the list of people has a way back, if the app knows it', async ({ page }) => {
     await withTablet(page, async ({ state }) => {
-      const home = page.getByRole('button', { name: 'Zurück zur Startseite' });
+      const home = page.locator('#kid-home-btn');
       await expect(home).toBeHidden();
       await toPage(page, { type: 'can-go-home' });
       await shot(page, 'kacheln-zurueck');
@@ -458,11 +512,11 @@ test.describe('kids\' mode', () => {
     await withTablet(page, async ({ state }) => {
       await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
       await toPage(page, { type: 'open', what: 'call', contact: CODE });
-      await expect(stage(page)).toHaveAttribute('aria-label', 'Mama kann gerade nicht');
+      await expect(stage(page)).toHaveAttribute('aria-label', 'Mama cannot talk right now');
       await shot(page, 'niemand');
       expect(state.sent.some((m) => m.type === 'opened')).toBe(true);
       expect(state.sent.some((m) => m.type === 'kid-state' && m.state === 'calling')).toBe(true);
-      await stage(page).getByRole('button', { name: 'Zurück' }).click();
+      await stage(page).getByRole('button', { name: 'Back' }).click();
       expect(last(state, 'kid-leave').result).toBe('unanswered');
       await expect(stage(page)).toBeHidden();
     });
@@ -473,12 +527,12 @@ test.describe('kids\' mode', () => {
       for (const byGesture of [false, true]) {
         await post('/api/register', { email: MAMA, holderPub: HEX('a'), noisePub: HEX('a') }, MAMA);
         await toPage(page, { type: 'open', what: 'call', contact: CODE });
-        await expect(stage(page)).toHaveAttribute('aria-label', 'Ich rufe Mama an');
+        await expect(stage(page)).toHaveAttribute('aria-label', 'Calling Mama');
         await expect(page.locator('#btn-cancel-call')).not.toHaveAttribute('hidden', '');
         await shot(page, 'ruft-an');
         const cancelled = page.waitForRequest('**/api/cancel');
         if (byGesture) await toPage(page, { type: 'back' });
-        else await stage(page).getByRole('button', { name: 'Auflegen' }).click();
+        else await stage(page).getByRole('button', { name: 'Hang up' }).click();
         await cancelled;
         await expect(stage(page)).toBeHidden();
         expect(last(state, 'kid-leave').result).toBeUndefined();
@@ -491,7 +545,7 @@ test.describe('kids\' mode', () => {
   test('who called in vain has a mark on the picture; calling back removes it', async ({ page }) => {
     await withTablet(page, async ({ state }) => {
       await toPage(page, { type: 'missed', calls: [{ from: MAMA, at: Date.now() }] });
-      const tile = page.locator('.simple-tile[aria-label="Mama anrufen, hat angerufen"]');
+      const tile = page.locator('.simple-tile[aria-label="Call Mama, has called"]');
       await expect(tile.locator('.simple-tile-missed')).toHaveText('📞');
       await shot(page, 'verpasst');
       await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
@@ -530,7 +584,7 @@ test.describe('kids\' mode', () => {
       expect(await page.locator('.kid-glass video').evaluate((v) => getComputedStyle(v).transform)).toBe('matrix(-1, 0, 0, 1, 0, 0)');
       await expect(stage(page).locator('.kid-filter')).toHaveCount(10);
       await shot(page, 'spiegel');
-      await stage(page).getByRole('button', { name: 'Zurück' }).click();
+      await stage(page).getByRole('button', { name: 'Back' }).click();
       await expect.poll(() => liveTracks(page)).toBe(0);
       expect(last(state, 'kid-leave')).toBeTruthy();
 
@@ -548,7 +602,7 @@ test.describe('kids\' mode', () => {
       await toPage(page, { type: 'open', what: 'mirror' });
       await expect.poll(() => liveTracks(page)).toBe(1);
       await callOma();
-      await expect(ring(page)).toHaveAttribute('aria-label', 'Mama ruft an');
+      await expect(ring(page)).toHaveAttribute('aria-label', 'Mama is calling');
       await shot(page, 'klingelt');
       const joined = joinedAsCallee(page);
       const freed = page.evaluate(() => { document.querySelector('#kid-ring .green').click(); return window.tracks.filter((t) => t.readyState === 'live').length; });
@@ -562,7 +616,7 @@ test.describe('kids\' mode', () => {
       await toPage(page, { type: 'open', what: 'mirror' });
       await expect.poll(() => liveTracks(page)).toBe(1);
       await callOma();
-      await ring(page).getByRole('button', { name: 'Ablehnen' }).click();
+      await ring(page).getByRole('button', { name: 'Decline' }).click();
       await expect(ring(page)).toBeHidden();
       await expect(page.locator('.kid-glass video')).toBeVisible();
     });
@@ -616,7 +670,188 @@ test('in the simple view a call can be seen and answered', async ({ page }) => {
     await page.reload();
     await expect(page.locator('#simple-screen')).toBeVisible();
     await ring();
+    await expect(page.locator('#incoming-who')).toContainText(MAMA); // no name known
     await page.locator('#btn-accept').click();
     await joinedAsCallee(page);
+  });
+});
+
+// ---- The view for grandparents
+
+const store = (page, values) => page.evaluate(({ OMA, values }) => {
+  for (const [kind, v] of Object.entries(values)) localStorage.setItem(`ct-webconference-${kind}:${OMA}`, typeof v === 'string' ? v : JSON.stringify(v));
+}, { OMA, values });
+const present = (yes = true) => ({ entries: { [MAMA]: { present: yes, ts: 1 } } });
+const simpleView = { contacts: present(), 'simple-pins': present(), names: { [MAMA]: 'Mama' }, 'simple-mode': '1' };
+const mamaTile = (page) => page.locator('.simple-tile[aria-label="Call Mama"]');
+
+test.describe('simple view', () => {
+  test.use({ viewport: { width: 393, height: 780 }, hasTouch: true, actionTimeout: 5000 });
+
+  test('a call shows whom it rings, can be cancelled and made again at once, and says when nobody is there', async ({ page }) => {
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.reload();
+      const stage = page.locator('#kid-stage');
+      for (let i = 0; i < 2; i++) { // without a pause: the second tap is a call too
+        const call = page.waitForResponse('**/api/call');
+        await mamaTile(page).click();
+        await expect(stage).toHaveAttribute('aria-label', 'Calling Mama');
+        await expect(stage.locator('h1')).toBeVisible();
+        await call;
+        await expect(page.locator('#btn-cancel-call')).not.toHaveAttribute('hidden', '');
+        const cancelled = page.waitForRequest('**/api/cancel');
+        await stage.getByRole('button', { name: 'Hang up' }).click();
+        await cancelled;
+        await expect(stage).toBeHidden();
+      }
+      await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
+      await mamaTile(page).click();
+      await expect(stage).toHaveAttribute('aria-label', 'Mama cannot talk right now');
+      await stage.getByRole('button', { name: 'Back' }).click();
+      await expect(mamaTile(page)).toBeVisible();
+    });
+  });
+
+  test('the ringing card has the name and two big buttons, the app still finds the address', async ({ page }) => {
+    await withFamilyApp(page, async ({ url, ring }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.reload();
+      await expect(mamaTile(page)).toBeVisible();
+      await ring();
+      await expect(page.locator('#incoming-who')).toContainText('Mama');
+      expect(await page.locator('#incoming-from').evaluate((e) => e.textContent)).toBe(MAMA);
+      if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'oma-klingelt.png') });
+      const yes = await page.locator('#btn-accept').boundingBox(), no = await page.locator('#btn-decline').boundingBox();
+      for (const b of [yes, no]) { expect(b.height).toBeGreaterThanOrEqual(72); expect(b.width).toBeCloseTo(yes.width, 0); }
+      expect(Math.abs(no.x - yes.x) - yes.width).toBeGreaterThanOrEqual(20);
+    });
+  });
+
+  test('somebody blocked or removed on another device has no picture to tap, and a call adds nobody blocked', async ({ page }) => {
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await store(page, { ...simpleView, blocked: present() });
+      await page.reload();
+      await expect(page.locator('#simple-tiles-empty')).toBeVisible();
+      await expect(mamaTile(page)).toHaveCount(0);
+      await store(page, { blocked: present(false), contacts: present(false) });
+      await page.waitForTimeout(6000); // the next look at the contacts
+      await expect(mamaTile(page)).toHaveCount(0);
+      await store(page, { contacts: present() });
+      await expect(mamaTile(page)).toBeVisible({ timeout: 10000 });
+      await store(page, { contacts: present(false), blocked: present() });
+      await page.evaluate(async ([OMA, MAMA]) => (await import('/contacts.js')).startCallFromIdentity({ email: OMA }, { role: 'caller', channel: 'x', grant: 'x', ws: 'x', peerEmail: MAMA }), [OMA, MAMA]);
+      await page.waitForURL(/grant=x/);
+      expect(await page.evaluate((OMA) => localStorage.getItem(`ct-webconference-contacts:${OMA}`), OMA)).toBe(JSON.stringify(present(false)));
+    });
+  });
+
+  test('the settings stay out of reach while the bridge does not answer', async ({ page }) => {
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.route('**/api/register', () => {});
+      await page.reload();
+      await expect(page.locator('#simple-screen')).toBeVisible();
+      await expect(page.locator('#messenger-shell')).toBeHidden();
+      await expect(mamaTile(page)).toBeVisible({ timeout: 9000 });
+    });
+  });
+
+  test('notifications off: a banner leads to the setting, in words if the app cannot open it', async ({ page }) => {
+    await withFamilyApp(page, async ({ state, url }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.reload();
+      await expect(mamaTile(page)).toBeVisible();
+      const banner = page.locator('#simple-screen .silent-banner');
+      await message(page, { type: 'app', version: '0.6.5', notify: false });
+      await banner.click();
+      expect(state.sent).toContainEqual({ type: 'open-settings', what: 'notifications' });
+      await expect(page.locator('#confirm-overlay-body')).toContainText('Notifications');
+      if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'oma-stumm.png') });
+      await page.click('#confirm-overlay-ok');
+      await message(page, { type: 'app', version: '0.7.0', notify: false, settings: true });
+      await banner.click();
+      await expect(page.locator('#confirm-overlay')).toBeHidden();
+      await page.evaluate(() => document.documentElement.classList.add('kid'));
+      await expect(banner).toBeHidden(); // nothing a child can do about it
+      await page.evaluate(() => document.documentElement.classList.remove('kid'));
+      await message(page, { type: 'app', version: '0.7.0', notify: true, settings: true });
+      await expect(banner).toBeHidden();
+      await page.reload(); // the call page hears nothing from the app, but still knows that it opens the settings itself
+      await page.evaluate(async () => (await import('/native-app.js')).openAppSettings('app'));
+      expect(state.sent.at(-1)).toEqual({ type: 'open-settings', what: 'app' });
+      await expect(page.locator('#confirm-overlay')).toBeHidden();
+    });
+  });
+});
+
+test('blocking somebody also takes the picture out of the simple view', async ({ page }) => {
+  await withFamilyApp(page, async ({ url }) => {
+    await setUpDevice(page, url);
+    await store(page, { ...simpleView, 'simple-mode': '0' });
+    await page.reload();
+    await row(page, MAMA).click();
+    await page.click('#conv-title');
+    await page.getByRole('button', { name: 'Block' }).click();
+    await page.click('#confirm-overlay-ok');
+    await expect(row(page, MAMA)).toHaveCount(0);
+    expect(await page.evaluate((OMA) => JSON.parse(localStorage.getItem(`ct-webconference-simple-pins:${OMA}`)).entries, OMA)).toMatchObject({ [MAMA]: { present: false } });
+  });
+});
+
+test('the chat says whether a call would reach somebody, and nothing about a call to somebody else', async ({ page }) => {
+  await withFamilyApp(page, async ({ url }) => {
+    await page.route('**/api/contacts?**', (r) => r.fulfill({ json: { contacts: [{ email: MAMA, online: false, reachable: true }, { email: 'opa@x.com', online: false, reachable: false }] } }));
+    await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
+    await setUpDevice(page, url);
+    await store(page, { contacts: { entries: { [MAMA]: { present: true, ts: 1 }, 'opa@x.com': { present: true, ts: 1 } } }, names: { 'opa@x.com': 'Opa' } });
+    await page.reload();
+    await row(page, 'opa@x.com').click();
+    await expect(page.locator('#conv-status')).toHaveText('not reachable right now');
+    await page.click('#msg-call-btn');
+    await expect(page.locator('#call-note')).toHaveText("Opa isn't online right now.");
+    await row(page, MAMA).click();
+    await expect(page.locator('#conv-status')).toHaveText('reachable');
+    await expect(page.locator('#call-note')).toHaveText('');
+    await expect(row(page, MAMA)).toHaveAttribute('data-online', '1');
+  });
+});
+
+test('a start that failed goes on by itself, but not in the background', async ({ page }) => {
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url }) => {
+    await setUpDevice(page, url);
+    await page.route('**/api/whoami', (r) => r.fulfill({ status: 502, body: '' }));
+    await page.reload();
+    await expect(page.locator('#id-verify-error')).toBeVisible();
+    const hide = (hidden) => page.evaluate((h) => Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }), hidden);
+    let asked = 0;
+    page.on('request', (r) => { if (r.url().endsWith('/api/whoami')) asked++; });
+    await hide(true);
+    await page.clock.fastForward(16000);
+    expect(asked).toBe(0);
+    await hide(false);
+    await page.clock.fastForward(16000);
+    await expect.poll(() => asked).toBe(1);
+    await expect(page.locator('#id-verify-error')).toBeVisible(); // still no answer: stays instead of loading in vain
+    await page.unroute('**/api/whoami');
+    await page.clock.fastForward(16000);
+    await expect(page.locator('#messenger-shell')).toBeVisible();
+  });
+});
+
+test('signing out without a network tells the app and the person', async ({ page }) => {
+  await withFamilyApp(page, async ({ state, url }) => {
+    await setUpDevice(page, url);
+    await page.route('**/api/device/sign-out', (r) => r.abort());
+    await page.evaluate(() => document.getElementById('logout-link').click());
+    await page.click('#confirm-overlay-ok');
+    await expect(page.locator('#confirm-overlay-title')).toHaveText('No connection');
+    expect(state.sent.some((m) => m.type === 'signed-out')).toBe(true);
   });
 });

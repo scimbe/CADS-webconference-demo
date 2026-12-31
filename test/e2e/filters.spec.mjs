@@ -74,7 +74,7 @@ test('in a call: pick, switch and turn off with the picker, which stays open', a
   await expect(menu.getByRole('status')).toHaveText('Hase wird geladen…');
   await running(app, 'bunny');
   await expect(menu.getByRole('status')).toHaveText('Hase ist an');
-  await expect(button).toHaveAttribute('aria-label', 'Video filters: Bunny');
+  await expect(button).toHaveAttribute('aria-label', 'Videofilter: Hase');
   await menu.getByRole('button', { name: 'Hintergründe' }).click();
   await expect(option(menu, 'Weltall')).toBeInViewport();
   await option(menu, 'Weltall').click();

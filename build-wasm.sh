@@ -28,15 +28,19 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # raises it to 45s. See Agent.Dockerfile's comment for the full story.
 CT_AGENT_REF="${CT_AGENT_REF:-09ac2eefb9500ee0122d7afb7ff7321bd8b4c3a6}"
 OUT_DIR="$REPO_ROOT/pkg"
+WASM_BINDGEN_VERSION=0.2.126
+mkdir -p "$OUT_DIR"
 
+# The container runs downloaded build scripts as root, so it sees pkg/ and nothing else: .env.selfservice with the
+# production secrets lies in this directory. No volume over /usr/local/rustup, it would hide the pinned toolchain.
 docker run --rm -m 2g --cpus 2 \
-  -v "$REPO_ROOT":/work -w /work \
+  -e CT_AGENT_REF="$CT_AGENT_REF" -e WASM_BINDGEN_VERSION="$WASM_BINDGEN_VERSION" \
+  -v "$OUT_DIR":/out \
   -v ct-webconference-agent-src:/agent-src \
   -v ct-webconference-target:/cargo-target \
   -v ct-webconference-cargo-registry:/usr/local/cargo/registry \
-  -v ct-webconference-rustup:/usr/local/rustup \
   -v ct-webconference-wasm-bindgen-cli:/usr/local/cargo/bin-wbg \
-  rust:1-slim bash -c '
+  rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd bash -c '
 set -euo pipefail
 export PATH=/usr/local/cargo/bin-wbg/bin:$PATH
 export CARGO_TARGET_DIR=/cargo-target
@@ -46,16 +50,15 @@ if [ ! -d /agent-src/.git ]; then
   git clone https://github.com/scimbe/ct-agent /agent-src
 fi
 git -C /agent-src fetch origin
-git -C /agent-src checkout "'"$CT_AGENT_REF"'"
+git -C /agent-src checkout "$CT_AGENT_REF"
 
 cd /agent-src
 rustup target add wasm32-unknown-unknown >/dev/null 2>&1
-cargo build -p ct-agent-wasm --release --target wasm32-unknown-unknown
-if ! command -v wasm-bindgen >/dev/null; then
-  cargo install wasm-bindgen-cli --version 0.2.126 --root /usr/local/cargo/bin-wbg
+cargo build --locked -p ct-agent-wasm --release --target wasm32-unknown-unknown
+if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+  cargo install --locked --force wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root /usr/local/cargo/bin-wbg
 fi
-mkdir -p /work/pkg
-wasm-bindgen --target web --out-dir /work/pkg \
+wasm-bindgen --target web --out-dir /out \
   /cargo-target/wasm32-unknown-unknown/release/ct_agent_wasm.wasm
 '
 

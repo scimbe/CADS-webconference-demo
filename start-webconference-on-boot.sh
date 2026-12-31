@@ -39,6 +39,8 @@ ENV_FILE=".env.selfservice"
 [ -f "$COMPOSE_FILE" ] || { log "FATAL: $COMPOSE_FILE not found in $(pwd)"; exit 1; }
 [ -f "$ENV_FILE" ] || { log "FATAL: $ENV_FILE not found in $(pwd)"; exit 1; }
 
+# The images must be from this checkout's compose file: the Caddyfile is inside the origin image, so after a `git pull`
+# run the update in README.md first and do not leave it to the next reboot.
 log "force-recreating webconference-demo-origin, -bridge, -agent (images already built -- this does not rebuild)"
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --force-recreate \
   webconference-demo-origin webconference-demo-bridge webconference-demo-agent \

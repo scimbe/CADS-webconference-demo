@@ -7,9 +7,8 @@
 // call's session via call-session.js's getActiveSession() -- registered by
 // whichever transport is live (call-webrtc.js / call-channel.js), cleared
 // between calls -- instead of importing a transport-specific raw handle
-// (the former activeWebrtcPc stopgap). replaceOutgoingVideoTrack is a true
-// no-op on a channel session, matching this function's existing behavior
-// exactly (channel calls never had a peer-visible track swap).
+// (the former activeWebrtcPc stopgap). It does nothing on a channel session,
+// see switchCamera.
 
 import { btnSwitchCamera, log } from './ui-dom.js';
 import { getActiveSession } from './call-session.js';
@@ -29,6 +28,8 @@ import { replaceFilterSource } from './video-filters.js';
 let currentFacingMode = 'user';
 let cameraSwitchAvailable = false;
 
+// {kind: 'media', stream} or {kind: 'probe'}; reason: the name of the error if the camera (and with 'probe' also the
+// microphone) could not be had.
 async function getLocalMedia({ audio = true, retried = false } = {}) {
   let media;
   try {
@@ -39,14 +40,14 @@ async function getLocalMedia({ audio = true, retried = false } = {}) {
     log(`getUserMedia unavailable (${e.name || e}); falling back to a data channel probe -- \
 the same RTCPeerConnection/ICE machinery a real audio/video call uses, just without a \
 capture device attached in this environment`);
-    media = { kind: 'probe' };
+    media = { kind: 'probe', reason: e.name };
     if (audio && !retried && e.name !== 'NotAllowedError' && e.name !== 'NotFoundError') { // the last call may still be letting go of the camera
       await new Promise((r) => setTimeout(r, 800));
       return getLocalMedia({ audio, retried: true });
     }
     if (audio) {
       try {
-        media = { kind: 'media', stream: await navigator.mediaDevices.getUserMedia({ audio: true }) };
+        media = { kind: 'media', stream: await navigator.mediaDevices.getUserMedia({ audio: true }), reason: e.name };
         log('microphone only');
       } catch (_) { /* neither */ }
     }
@@ -66,10 +67,9 @@ capture device attached in this environment`);
 // track live additions/removals on the SAME MediaStream object). For an
 // active WebRTC call, also pushes the new track to the peer via
 // RTCRtpSender.replaceTrack -- the API this exists for, no renegotiation
-// needed. The experimental direct-channel transport (MediaRecorder-based, no
-// RTCPeerConnection) only gets the corrected LOCAL preview here -- its
-// recorder was already told a fixed stream, so switching mid-call keeps
-// sending the callee the outgoing track (before the swap), not a hard bug.
+// needed. Not on the direct-channel transport: its MediaRecorder stops with
+// InvalidModificationError as soon as a track of its stream is exchanged, and
+// the other side then has no picture and no sound for the rest of the call.
 // Robustness audit finding (proactive review, not yet live-reproduced --
 // needs two genuinely overlapping camera-switch requests, hard to force
 // deterministically even with a real double-click): nothing stopped a
@@ -100,7 +100,7 @@ capture device attached in this environment`);
 // second overlapping attempt.
 let switchInFlight = false;
 async function switchCamera(media) {
-  if (media.kind !== 'media' || !cameraSwitchAvailable || switchInFlight) return;
+  if (media.kind !== 'media' || !cameraSwitchAvailable || switchInFlight || getActiveSession()?.kind === 'channel') return;
   switchInFlight = true;
   try {
     const nextFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';

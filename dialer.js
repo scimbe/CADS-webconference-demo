@@ -23,31 +23,35 @@ import {
   showSetupScreen, idEntry, idForm, idEmailInput, idVerifyError, idVerifyErrorDetail, idVerifyRetry,
   idGateRequired, idGateLoginBtn,
   simpleModeEnterBtn, simpleExitBtn, simplePracticeBtn, showSimpleScreen, showMessengerShell,
-  showAlertOverlay,
+  showAlertOverlay, msgSearchInput, contactsList, simpleTiles,
 } from './ui-dom.js';
 import { computeAttestation, loadStoredIdentity, StoredIdentityUnreadableError, SUPPRESS_AUTO_IDENTITY_KEY } from './identity.js';
 import { loadOrPairIdentity } from './pairing.js';
 import { withTimeout, WASM_INIT_TIMEOUT_MS } from './call-transport-shared.js';
 import { syncNow } from './sync.js';
 import { refreshAccessRequests } from './access-requests.js';
-import { renderBlockedList, openConversation } from './messenger-ui.js';
-import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore, dialerChatStore, sendMessage, pickUpMail, GALLERY_OFF_KEY } from './chat-glue.js';
+import { renderBlockedList, openConversation, currentConversationEmail } from './messenger-ui.js';
+import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore, dialerChatStore, sendMessage, pickUpMail, deliveryInFlight, GALLERY_OFF_KEY } from './chat-glue.js';
 import { setupPost, openShare, openPost } from './kid-post.js';
 import { enterPracticeMode } from './practice-mode.js';
-import { inFamilyApp, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate } from './native-app.js';
+import { inFamilyApp, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate, openAppSettings } from './native-app.js';
 import { setupMissedCalls, noteMissed, missedSeen } from './missed-calls.js';
 import { reportLastCall, setAppVersion } from './reports.js';
+import { keepWebFresh, isNewWebThere, inUse } from './web-version.js';
 import {
   setCallNote, pollEvery, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
   myContacts, blockedEmails, onlyAcceptFromContacts, pendingRequests, renderRequests,
   outgoingChannel, setOutgoingChannel, setMyEmail, setMyIdentity, setMyContacts, setSimplePins,
   setMyNames, setBlockedEmails, setOnlyAcceptFromContacts, identityMismatchDetected, refreshContacts, simplePins,
+  nameOf, mayCall,
 } from './contacts.js';
 
 import { goBack } from './navigation.js';
-import { kidMode, setKidMode } from './kid-store.js';
+import { kidMode, setKidMode, photosFor, portrait } from './kid-store.js';
+import { signAs } from './peer-keys.js';
+import { t } from './texts.js';
 import {
-  setupKid, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
+  setupKid, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
 } from './kid.js';
 
 // Live-requested large-button call screen for kids/grandparents -- a
@@ -55,6 +59,7 @@ import {
 // setting here, e.g. onlyAcceptFromContacts above) so it's remembered
 // across visits without grandma having to re-navigate to it every time.
 function simpleModeKey(email) { return `ct-webconference-simple-mode:${email.toLowerCase()}`; }
+const inSimpleMode = (email) => localStorage.getItem(simpleModeKey(email)) === '1';
 function enterSimpleMode(identity) {
   localStorage.setItem(simpleModeKey(identity.email), '1');
   showSimpleScreen();
@@ -88,11 +93,11 @@ async function hashPin(pin) {
 // an empty check.
 async function ensureSimplePinSet(identity) {
   if (localStorage.getItem(simplePinKey(identity.email))) return true;
-  const pin = (prompt('Set a PIN to protect switching back out of Simple Mode (kids/grandparents shouldn\'t need it -- only you should):') || '').trim();
+  const pin = (prompt(t('Set a PIN to protect switching back out of Simple Mode (kids/grandparents shouldn\'t need it -- only you should):')) || '').trim();
   if (!pin) return false;
-  const confirmPin = (prompt('Enter the same PIN again to confirm:') || '').trim();
+  const confirmPin = (prompt(t('Enter the same PIN again to confirm:')) || '').trim();
   if (pin !== confirmPin) {
-    await showAlertOverlay({ title: 'PINs didn\'t match', body: 'Simple Mode was not enabled -- try again.' });
+    await showAlertOverlay({ title: t('PINs didn\'t match'), body: t('Simple Mode was not enabled -- try again.') });
     return false;
   }
   localStorage.setItem(simplePinKey(identity.email), await hashPin(pin));
@@ -107,29 +112,45 @@ async function ensureSimplePinSet(identity) {
 async function exitSimpleModeWithPin(identity) {
   const storedHash = localStorage.getItem(simplePinKey(identity.email));
   if (!storedHash) { exitSimpleMode(identity); return; } // no PIN was ever set (shouldn't happen via the enter path above) -- don't lock the user out
-  const pin = (prompt('Enter the PIN to leave Simple Mode:') || '').trim();
+  const pin = (prompt(t('Enter the PIN to leave Simple Mode:')) || '').trim();
   if (!pin) return;
   if ((await hashPin(pin)) !== storedHash) {
-    await showAlertOverlay({ title: 'Wrong PIN', body: 'Simple Mode stays on.' });
+    await showAlertOverlay({ title: t('Wrong PIN'), body: t('Simple Mode stays on.') });
     return;
   }
   exitSimpleMode(identity);
 }
 
 const OLD_APP_MS = 4000;
+const REGISTER_WAIT_MS = 5000;
 let oldApp = 0;
 const UPDATE_STATES = {
-  current: '✓ Everything is up to date', loading: 'A new version is being loaded …', failed: 'That did not work. Please try again later.',
-  ready: 'The new version is ready. Android may ask once whether to install it.',
+  current: t('✓ Everything is up to date'), loading: t('A new version is being loaded …'), failed: t('That did not work. Please try again later.'),
+  ready: t('The new version is ready. Android may ask once whether to install it.'),
 };
+// Above the contacts and above the tiles; kid.css keeps it off the child's screen.
+function silentBanners() {
+  return [contactsList, simpleTiles].map((place) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'silent-banner';
+    b.hidden = true;
+    b.textContent = t('🔕 Calls do not ring. Please tap here.');
+    b.onclick = () => openAppSettings('notifications');
+    place.before(b);
+    return b;
+  });
+}
 async function runDialer(identity, { verified = false } = {}) {
   setupScreen.hidden = true;
   siteHero.hidden = true;
   landingMain.hidden = true;
-  messengerShell.hidden = false;
+  // From the start, not only at the end: the messenger with its settings must not be there while the bridge is slow.
+  if (inSimpleMode(identity.email)) showSimpleScreen(); else messengerShell.hidden = false;
   setDialerChatStore(new ChatStore(identity));
   setMyEmail(identity.email);
   setMyIdentity(identity);
+  signAs(identity);
   setMyContacts(localSetFor('contacts', identity.email));
   setSimplePins(localSetFor('simple-pins', identity.email));
   setMyNames(nameMapFor(identity.email));
@@ -137,7 +158,7 @@ async function runDialer(identity, { verified = false } = {}) {
   setOnlyAcceptFromContacts(localStorage.getItem(`ct-webconference-settings:${identity.email.toLowerCase()}`) === '1');
   onlyContactsToggle.checked = onlyAcceptFromContacts;
   renderBlockedList();
-  myEmailEl.textContent = identity.email + (verified ? ' (verified via login)' : '');
+  myEmailEl.textContent = identity.email + (verified ? t(' (verified via login)') : '');
   // Revoke-access is admin-only -- hidden until proven otherwise. is-admin
   // only ever returns a boolean (never the admin list itself), and (#46) now
   // answers only about the gate-verified caller -- no ?email= to send, the
@@ -168,7 +189,9 @@ async function runDialer(identity, { verified = false } = {}) {
   // re-register automatically the moment the heartbeat sees the 404 that
   // means "the bridge doesn't know this email anymore".
   const registerWithBridge = () => api('/register', { body: { email: identity.email, holderPub: identity.holderPub, noisePub: identity.noisePub } });
-  const initialRegister = await registerWithBridge();
+  const initialRegister = await Promise.race([
+    registerWithBridge(), new Promise((r) => setTimeout(() => r({ error: 'no answer yet' }), REGISTER_WAIT_MS)),
+  ]);
   if (initialRegister.error) log(`initial /register failed (${initialRegister.error}) -- will retry automatically`);
   pollEvery(async () => {
     const hb = await api('/heartbeat', { body: { email: identity.email } });
@@ -192,12 +215,16 @@ async function runDialer(identity, { verified = false } = {}) {
   setupKid({
     email: identity.email,
     dial: (email) => { dialEmailInput.value = email; dialForm.requestSubmit(); },
-    cancel: () => { if (currentDial) currentDial.cancelled = true; btnCancelCall.click(); },
+    cancel: () => {
+      if (currentDial) currentDial.cancelled = true;
+      btnCancelCall.click();
+      dialForm.querySelector('button[type="submit"]').disabled = false; // whoever taps the next picture at once is heard
+    },
   });
-  const pinnedContacts = () => simplePins.all().filter((email) => myContacts.has(email));
+  const pinnedContacts = () => simplePins.all().filter(mayCall);
   setupPost({
     email: identity.email,
-    people: () => (kidMode() ? pinnedContacts() : [...new Set([...pinnedContacts(), ...myContacts.all()])]),
+    people: () => (kidMode() ? pinnedContacts() : [...new Set([...pinnedContacts(), ...myContacts.all().filter(mayCall)])]),
     send: (email, content) => sendMessage(identity, email, content),
     received: async () => (await Promise.all(myContacts.all().map((email) => dialerChatStore.history(email)))).flat()
       .filter((m) => m.from === 'peer' && !m.corrupted).sort((a, b) => b.ts - a.ts),
@@ -230,8 +257,9 @@ async function runDialer(identity, { verified = false } = {}) {
     if (submitBtn) submitBtn.disabled = true;
     missedSeen(toEmail);
     const dial = currentDial = { cancelled: false };
+    const name = nameOf(toEmail);
     try {
-      setCallNote('info', `Calling ${toEmail}…`);
+      setCallNote('info', t('Calling {name}…', { name }));
       const transport = transportChannelCheckbox.checked ? 'channel' : 'webrtc';
       const resp = await api('/call', { body: { fromEmail: identity.email, toEmail, transport } });
       if (dial.cancelled) { // hung up in the kids' mode before the bridge had answered
@@ -239,11 +267,12 @@ async function runDialer(identity, { verified = false } = {}) {
         return;
       }
       if (resp.status === 'offline') {
-        notReached(`${toEmail} isn't online right now.`);
+        notReached(t("{name} isn't online right now.", { name }));
         return;
       }
       if (resp.error) {
-        notReached(resp.error);
+        log(`call failed: ${resp.error}`);
+        notReached(t("Couldn't reach {name}.", { name }));
         return;
       }
       const attestation = computeAttestation(resp.channel, identity.holderPriv, identity.holderPub, identity.noisePub);
@@ -255,48 +284,56 @@ async function runDialer(identity, { verified = false } = {}) {
         return;
       }
       if (attestResp.error) {
-        notReached(`Couldn't reach ${toEmail}: ${attestResp.error}`);
+        log(`attest failed: ${attestResp.error}`);
+        notReached(t("Couldn't reach {name}.", { name }));
         return;
       }
       if (attestResp.status?.state === 'accepted_and_registered') {
         startCallFromIdentity(identity, { role: 'caller', channel: resp.channel, grant: resp.grant, ws: resp.ws, transport: resp.transport, peerEmail: toEmail });
         return;
       }
-      setCallNote('info', `Ringing ${toEmail}… waiting for them to accept.`);
+      setCallNote('info', t('Ringing {name}… waiting for them to accept.', { name }));
       setOutgoingChannel(resp.channel);
       btnCancelCall.hidden = false;
       await pollCallStatus(resp.channel, {
         timeoutMs: 60000, // a real ringing phase -- give the callee time to actually notice and answer
         shouldAbort: () => outgoingChannel !== resp.channel,
         onDone: (ok, status) => {
+          if (dial.cancelled) return; // hung up during the last question; another call may ring by now
           btnCancelCall.hidden = true;
           setOutgoingChannel(null);
           if (ok) {
             startCallFromIdentity(identity, { role: 'caller', channel: resp.channel, grant: resp.grant, ws: resp.ws, transport: resp.transport, peerEmail: toEmail });
           } else if (status.state === 'pending_core_credential') {
-            notReached(`Couldn't complete channel registration: ${status.detail || 'unknown reason'}`);
+            log(`channel registration failed: ${status.detail || 'unknown reason'}`);
+            notReached(t("Couldn't reach {name}.", { name }));
           } else if (status.state === 'declined') {
-            notReached(`${toEmail} declined the call.`);
+            notReached(t('{name} declined the call.', { name }));
           } else {
-            notReached(`${toEmail} didn't answer.`);
+            notReached(t("{name} didn't answer.", { name }));
           }
         },
       });
     } finally {
-      if (submitBtn) submitBtn.disabled = false;
+      if (submitBtn && currentDial === dial) submitBtn.disabled = false;
     }
   });
 
   btnCancelCall.addEventListener('click', () => {
     if (!outgoingChannel) return;
     const channel = outgoingChannel;
+    if (currentDial) currentDial.cancelled = true;
     setOutgoingChannel(null);
     btnCancelCall.hidden = true;
-    setCallNote('info', 'Call cancelled.');
+    setCallNote('info', t('Call cancelled.'));
     api('/cancel', { body: { channel } }).catch(() => {});
   });
 
   let currentIncoming = null;
+  // The Android app reads #incoming-from as an address, so that stays (out of sight, kid.css) and people get this.
+  const incomingWho = document.createElement('div');
+  incomingWho.id = 'incoming-who';
+  incomingFrom.parentElement.before(incomingWho);
   let currentIncomingTimer = null;
   // Answered on the family app's own call screen before the card could show here: {channel, until}
   let answeredInApp = null;
@@ -403,13 +440,15 @@ async function runDialer(identity, { verified = false } = {}) {
     }
     currentIncoming = { ...incoming, receivedAt: Date.now() };
     incomingFrom.textContent = incoming.fromEmail;
+    const name = nameOf(incoming.fromEmail);
+    incomingWho.replaceChildren(portrait(name, photosFor(identity.email).get(incoming.fromEmail)), name);
     incomingCard.hidden = false;
     kidRing(incoming.fromEmail, { accept: () => btnAccept.click(), decline: () => btnDecline.click() });
     // CADS-webconference-demo#55/#56: a real incoming call is exactly the
     // moment a notification/sound matters most -- notifyIfHidden itself
     // no-ops if the tab is already visible+focused (you're already looking
     // at the ringing card).
-    notifyIfHidden('Incoming call', `${incoming.fromEmail} is calling…`);
+    notifyIfHidden(t('Incoming call'), t('{name} is calling…', { name }));
     playIncomingCallSound();
     currentIncomingTimer = setTimeout(() => {
       // CADS-webconference-demo#39 (finding 4): this only ever cleared
@@ -419,7 +458,7 @@ async function runDialer(identity, { verified = false } = {}) {
       // leaving them hanging for that extra window.
       api('/decline', { body: { channel: incoming.channel, unanswered: true } }).catch(() => {});
       clearIncoming();
-      setCallNote('warn', `${incoming.fromEmail}'s call is no longer available (it expired).`);
+      setCallNote('warn', t('{name} called, but nobody answered.', { name }));
     }, INCOMING_CARD_TIMEOUT_MS);
     if (wasAnsweredInApp(incoming)) btnAccept.click();
   }
@@ -487,9 +526,9 @@ async function runDialer(identity, { verified = false } = {}) {
         else if (msg.type === 'mail') pickUpMail(identity);
         else if (msg.type === 'missed') missedCall(msg.from, msg.at);
         else if (msg.type === 'cancelled' && currentIncoming?.channel === msg.channel) {
-          const fromEmail = currentIncoming.fromEmail;
+          const name = nameOf(currentIncoming.fromEmail);
           clearIncoming();
-          setCallNote('info', `${fromEmail} cancelled the call.`);
+          setCallNote('info', t('{name} cancelled the call.', { name }));
         }
       } catch (_) {}
     });
@@ -654,13 +693,15 @@ async function runDialer(identity, { verified = false } = {}) {
     clearIncoming();
     kidConnecting(incoming.fromEmail);
     missedSeen(incoming.fromEmail);
-    setCallNote('info', `Connecting to ${incoming.fromEmail}…`);
+    const name = nameOf(incoming.fromEmail);
+    setCallNote('info', t('Connecting to {name}…', { name }));
     const attestation = computeAttestation(incoming.channel, identity.holderPriv, identity.holderPub, identity.noisePub);
     const attestResp = await api('/attest', {
       body: { channel: incoming.channel, role: 'callee', holderPub: identity.holderPub, noisePub: identity.noisePub, attestation },
     });
     if (attestResp.error) {
-      setCallNote('warn', `Couldn't accept ${incoming.fromEmail}'s call: ${attestResp.error}`);
+      log(`accept failed: ${attestResp.error}`);
+      setCallNote('warn', t('The call could not be established.'));
       reportCallGone();
       kidCallGone();
       return;
@@ -671,9 +712,8 @@ async function runDialer(identity, { verified = false } = {}) {
         if (ok) {
           startCallFromIdentity(identity, { role: 'callee', channel: incoming.channel, grant: incoming.grant, ws: incoming.ws, transport: incoming.transport, peerEmail: incoming.fromEmail });
         } else {
-          setCallNote('warn', status.state === 'pending_core_credential'
-            ? `Couldn't complete channel registration: ${status.detail || 'unknown reason'}`
-            : 'The call could not be established.');
+          if (status.state === 'pending_core_credential') log(`channel registration failed: ${status.detail || 'unknown reason'}`);
+          setCallNote('warn', t('The call could not be established.'));
           reportCallGone();
           kidCallGone();
         }
@@ -681,11 +721,13 @@ async function runDialer(identity, { verified = false } = {}) {
     });
   });
 
+  const silent = silentBanners();
   connectFamilyApp({
     identity,
     api,
     log,
     onAccept: async (channel) => {
+      inUse();
       answeredInApp = { channel, until: Date.now() + 60000 };
       if (currentIncoming && wasAnsweredInApp(currentIncoming)) { btnAccept.click(); return; }
       const resp = await api(`/incoming?email=${encodeURIComponent(identity.email)}`);
@@ -706,23 +748,24 @@ async function runDialer(identity, { verified = false } = {}) {
       document.getElementById('app-version').textContent = `Familienruf ${version}`;
       document.getElementById('app-section').hidden = false;
       document.getElementById('app-muted').hidden = notify !== false;
+      for (const b of silent) b.hidden = notify !== false;
       document.getElementById('gallery-row').hidden = !save || kidMode();
     },
     onUpdate: (state) => { document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || ''; },
     onOpen: (wanted) => {
+      inUse();
       if (wanted.what === 'share') openShare(wanted);
       else if (wanted.what === 'callback') {
-        if (!myContacts.has(wanted.from) || currentIncoming) return;
-        dialEmailInput.value = wanted.from;
-        if (localStorage.getItem(simpleModeKey(identity.email)) === '1') dialForm.requestSubmit();
+        if (!mayCall(wanted.from) || currentIncoming) return;
+        if (inSimpleMode(identity.email)) kidCall(wanted.from);
         else openConversation(wanted.from).then(() => dialForm.requestSubmit());
       }
       else if (wanted.what === 'mail') {
         pickUpMail(identity).then(() => {
-          if (localStorage.getItem(simpleModeKey(identity.email)) === '1') openPost({ leave: true });
+          if (inSimpleMode(identity.email)) openPost({ leave: true });
           else if (myContacts.has(wanted.from)) openConversation(wanted.from);
         });
-      } else openFromHome(wanted, (email) => simplePins.has(email));
+      } else openFromHome(wanted, (email) => simplePins.has(email) && mayCall(email));
     },
     onBackground: closeMirror,
     onDismiss: (channel) => {
@@ -742,15 +785,24 @@ async function runDialer(identity, { verified = false } = {}) {
   if (inFamilyApp) oldApp = setTimeout(async () => {
     const latest = await fetch('/app/latest.json').then((r) => r.json()).catch(() => null);
     if (!/^[\w.-]+\.apk$/.test(latest?.file || '')) return;
-    document.getElementById('app-version').textContent = 'Familienruf, an older version';
-    document.getElementById('app-update-state').textContent = `Newest: ${latest.versionName}`;
+    document.getElementById('app-version').textContent = t('Familienruf, an older version');
+    document.getElementById('app-update-state').textContent = t('Newest: {version}', { version: latest.versionName });
     document.getElementById('app-update-btn').hidden = true;
     const link = document.getElementById('app-download');
     link.href = `http://${location.host}/app/${latest.file}`;
     link.hidden = false;
     document.getElementById('app-section').hidden = false;
   }, OLD_APP_MS);
-  document.getElementById('app-update-btn').onclick = () => { document.getElementById('app-update-state').textContent = 'Looking …'; checkForUpdate(); };
+  document.getElementById('app-update-btn').onclick = async () => {
+    const state = document.getElementById('app-update-state');
+    state.textContent = t('Looking …');
+    if (await isNewWebThere() && !currentIncoming && !outgoingChannel && !deliveryInFlight.size) {
+      state.textContent = UPDATE_STATES.loading;
+      location.reload(); // the next start looks for a newer app by itself
+    } else checkForUpdate();
+  };
+  keepWebFresh(() => !currentIncoming && !outgoingChannel && !deliveryInFlight.size && !currentConversationEmail
+    && ['msg-menu', 'kid-stage', 'kid-post', 'kid-ring', 'chat-camera', 'media-viewer', 'confirm-overlay', 'action-sheet', 'practice-screen'].every((id) => document.getElementById(id).hidden) && !msgSearchInput.value);
   const galleryToggle = document.getElementById('gallery-toggle');
   galleryToggle.checked = localStorage.getItem(GALLERY_OFF_KEY) !== '1';
   galleryToggle.onchange = () => localStorage.setItem(GALLERY_OFF_KEY, galleryToggle.checked ? '0' : '1');
@@ -762,7 +814,7 @@ async function runDialer(identity, { verified = false } = {}) {
     setKidMode(true);
     enterSimpleMode(identity);
   };
-  if (localStorage.getItem(simpleModeKey(identity.email)) === '1') {
+  if (inSimpleMode(identity.email)) {
     enterSimpleMode(identity);
   } else if (kidMode()) setKidMode(false); // left over from another account
 }
@@ -827,7 +879,18 @@ async function reloadIfSignedOut() {
   if ((await checkGateIdentity()).gateDenied) location.reload();
 }
 
+// #id-verify-error is on the screen, put there below or by app.js: nobody has to press Retry, least of all while a call is
+// ringing. Asks first and only then loads the page again, which without a network would end on the browser's own error.
+const TRY_AGAIN_MS = 15000;
+function keepTrying() {
+  const wanted = () => !document.hidden && !idVerifyError.hidden && !document.activeElement?.matches('input, textarea');
+  setInterval(async () => {
+    if (wanted() && !(await checkGateIdentity()).error && wanted()) location.reload();
+  }, TRY_AGAIN_MS);
+}
+
 async function runIdentityScreen() {
+  keepTrying();
   // Live-reported: see WASM_INIT_TIMEOUT_MS's own comment in
   // call-transport-shared.js -- a stalled (not errored) fetch here used to
   // hang forever, leaving the page frozen on #boot-loading (visible from
@@ -836,7 +899,6 @@ async function runIdentityScreen() {
   // top-level run().catch() (app.js, this function is only ever called
   // from within run()) and its existing id-verify-error fallback UI.
   await withTimeout(init('./pkg/ct_agent_wasm_bg.wasm'), WASM_INIT_TIMEOUT_MS, `loading the app module timed out after ${WASM_INIT_TIMEOUT_MS / 1000}s`);
-  showSetupScreen();
 
   // CADS-Tunnel#214: a verified login-gate identity (X-Gate-Email, forwarded
   // by the origin's Caddyfile from the control-plane's /gate/check) always
@@ -862,9 +924,11 @@ async function runIdentityScreen() {
   // presenting the dialer as if nothing were wrong. Now stops and asks for
   // an explicit retry instead of guessing.
   const whoamiResp = await checkGateIdentity();
+  showSetupScreen(); // not before: until here nobody knows whether the e-mail form is for this visitor at all
   if (whoamiResp.error) {
     idEntry.hidden = true;
-    idVerifyErrorDetail.textContent = whoamiResp.error;
+    log(`whoami failed: ${whoamiResp.error}`);
+    idVerifyErrorDetail.textContent = t('Trying again…');
     idVerifyError.hidden = false;
     // Reload rather than re-running this function's own setup in place --
     // avoids re-registering the idForm submit listener a second time (and

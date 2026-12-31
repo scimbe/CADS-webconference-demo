@@ -5,6 +5,8 @@
 // consolidation (CADS-webconference-demo#91); every function/const here is a
 // verbatim move, comments included, with no behavior change.
 
+import { t } from './texts.js';
+
 const bootLoading = document.getElementById('boot-loading');
 const setupScreen = document.getElementById('setup-screen');
 const callScreen = document.getElementById('call-screen');
@@ -240,7 +242,9 @@ function log(msg) {
 function setStatus(s) {
   statusEl.textContent = s;
   statusEl.dataset.status = s;
-  statusText.textContent = s;
+  // The pill is for people, the internal word stays in #status (Technical readout).
+  statusText.textContent = s === 'in-call' ? t('Connected') : s.endsWith('-hung-up') ? t('Call ended')
+    : s.startsWith('error') ? t('That did not work') : t('Connecting…');
   const live = s === 'signaling-active' || s === 'in-call';
   statusPill.dataset.live = live ? '1' : '0';
 }
@@ -269,7 +273,7 @@ function setIceState(s) {
 // runChannelMediaCall (direct-channel, already-connected by the time it
 // starts since the Noise handshake completes before it's invoked).
 function showConnecting(peerLabel) {
-  connectingBannerText.textContent = peerLabel ? `Connecting to ${peerLabel}…` : 'Connecting…';
+  connectingBannerText.textContent = peerLabel ? t('Connecting to {name}…', { name: peerLabel }) : t('Connecting…');
   connectingBanner.hidden = false;
 }
 function hideConnecting() {
@@ -290,7 +294,7 @@ function addChatMessage(text, who) {
     body.textContent = text;
     const meta = document.createElement('div');
     meta.className = 'meta';
-    meta.textContent = who === 'me' ? 'you' : 'peer';
+    meta.textContent = who === 'me' ? t('you') : t('peer');
     div.appendChild(body);
     div.appendChild(meta);
   }
@@ -324,13 +328,15 @@ function closeConfirmOverlay(result) {
   activeOverlayResolve = null;
   if (resolve) resolve(result);
 }
-function showConfirmOverlay({ title, body, confirmLabel = 'OK', cancelLabel = 'Cancel' }) {
+// confirmLabel null: only the cancel button, for something that goes on by itself (closeConfirmOverlay ends it).
+function showConfirmOverlay({ title, body, confirmLabel = 'OK', cancelLabel = t('Cancel') }) {
   if (activeOverlayResolve) closeConfirmOverlay(false);
   return new Promise((resolve) => {
     activeOverlayResolve = resolve;
     confirmOverlayTitle.textContent = title;
     confirmOverlayBody.textContent = body;
     confirmOverlayOk.textContent = confirmLabel;
+    confirmOverlayOk.hidden = !confirmLabel;
     confirmOverlayCancel.textContent = cancelLabel;
     confirmOverlayCancel.hidden = false;
     confirmOverlayOk.onclick = () => closeConfirmOverlay(true);
@@ -347,6 +353,7 @@ function showAlertOverlay({ title, body, okLabel = 'OK' }) {
     confirmOverlayTitle.textContent = title;
     confirmOverlayBody.textContent = body;
     confirmOverlayOk.textContent = okLabel;
+    confirmOverlayOk.hidden = false;
     confirmOverlayCancel.hidden = true;
     confirmOverlayOk.onclick = () => closeConfirmOverlay();
     confirmOverlayCancel.onclick = null;
@@ -428,5 +435,5 @@ export {
   sanitizeErrorMessage, isValidEmail, ensureNotificationPermission, notifyIfHidden,
   playIncomingCallSound, playMessageSound, log, setStatus, setIceState, showConnecting,
   hideConnecting, addChatMessage, setCtlLabel, showSetupScreen, showCallScreen,
-  showConfirmOverlay, showAlertOverlay,
+  showConfirmOverlay, showAlertOverlay, closeConfirmOverlay,
 };

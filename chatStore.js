@@ -115,11 +115,36 @@ function openDb(onVersionChange) {
 // tab), so the local clock always exceeds every seq it has seen -- the
 // standard Lamport-clock invariant that gives a total, causally-consistent
 // order without a central sequencer.
+//
+// Two devices of one account can stand at the same value. Their messages must not share a number: the other side would
+// take the second one for a repeat and drop it. So the clock runs in steps of 2^20, and the lower 20 bits are a random
+// number of this installation. Older clients just see large numbers.
+const SEQ_STEP = 2 ** 20;
+const MAX_SEQ = 2 ** 52;
+const MAX_SEQ_JUMP = 2 ** 40; // a million messages ahead of us: not a clock but a mistake or an attack
+
 class LamportClock {
-  constructor(email) {
+  // highestKnown: where to go on if the stored clock is unusable
+  constructor(email, highestKnown) {
     this.key = `ct-webconference-lamport:${email.toLowerCase()}`;
-    this.value = Number(localStorage.getItem(this.key) || 0);
+    this.deviceKey = `ct-webconference-seq-device:${email.toLowerCase()}`; // goes away together with the clock (forgetIdentityKeys)
+    this.highestKnown = highestKnown;
+    this.value = this._stored() ?? 0;
     this.lockName = `ct-webconference-lamport-lock:${this.key}`;
+  }
+  // null: driven out of the valid range by a single huge number from outside, before observe() had a limit. Every message
+  // sent since then was refused by its receiver, so tick() has to start again from the history.
+  _stored() {
+    const v = Number(localStorage.getItem(this.key) || 0);
+    return isValidSeq(v) ? v : null;
+  }
+  _device() {
+    let n = Number(localStorage.getItem(this.deviceKey));
+    if (!n) {
+      n = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] % (SEQ_STEP - 1));
+      localStorage.setItem(this.deviceKey, String(n));
+    }
+    return n;
   }
   // CADS-webconference-demo#25: two tabs could both read the same
   // localStorage value, both increment, both write the same result --
@@ -130,11 +155,12 @@ class LamportClock {
   // across tabs for real; falls back to the old non-atomic behavior only
   // if it's genuinely unavailable, same risk profile as before, not worse.
   async tick() {
-    const bump = () => {
+    const bump = async () => {
       // Re-read here (not just at construction) -- another tab may have
       // ticked since this instance last touched localStorage, and this is
       // the one place that MUST see the latest value before advancing it.
-      this.value = Math.max(this.value, Number(localStorage.getItem(this.key) || 0)) + 1;
+      const last = Math.max(this.value, this._stored() ?? await this.highestKnown());
+      this.value = (Math.floor(last / SEQ_STEP) + 1) * SEQ_STEP + this._device();
       localStorage.setItem(this.key, String(this.value));
       return this.value;
     };
@@ -147,13 +173,15 @@ class LamportClock {
   // float64 precision, so every future outgoing message collides on the
   // same seq forever -- or worse, a string seq turns '+= 1' into string
   // concatenation. Reject anything that isn't a genuine, bounded integer
-  // instead of trusting it.
+  // instead of trusting it. The same goes for a valid number far ahead: it
+  // would use up the range, and nobody would accept what comes after it.
   observe(remoteSeq) {
-    if (!Number.isInteger(remoteSeq) || !Number.isSafeInteger(remoteSeq) || remoteSeq < 0) return;
-    if (remoteSeq > this.value) {
-      this.value = remoteSeq;
-      localStorage.setItem(this.key, String(this.value));
-    }
+    if (!isValidSeq(remoteSeq)) return;
+    const stored = this._stored();
+    const known = Math.max(this.value, stored ?? 0); // another tab may be further
+    if (remoteSeq <= known || remoteSeq - known > MAX_SEQ_JUMP) return;
+    this.value = remoteSeq;
+    if (stored !== null) localStorage.setItem(this.key, String(remoteSeq)); // else tick() still has to repair it
   }
 }
 
@@ -171,7 +199,7 @@ function hexToBytes(hex) {
 // check and every receive site across chat-glue.js/call-channel.js, so
 // there's exactly one definition of "valid seq" to keep in sync.
 export function isValidSeq(seq) {
-  return typeof seq === 'number' && Number.isInteger(seq) && Number.isSafeInteger(seq) && seq >= 0;
+  return typeof seq === 'number' && Number.isInteger(seq) && seq >= 0 && seq <= MAX_SEQ;
 }
 
 async function deriveKey(holderPrivHex) {
@@ -188,7 +216,7 @@ async function deriveKey(holderPrivHex) {
 export class ChatStore {
   constructor(identity) {
     this.identity = identity;
-    this.clock = new LamportClock(identity.email);
+    this.clock = new LamportClock(identity.email, () => this._highestSeq());
     this.keyPromise = deriveKey(identity.holderPriv);
     this._dbPromise = null; // lazily (re)opened by _getDb() -- see its own comment
     this.listeners = new Set();
@@ -529,7 +557,21 @@ export class ChatStore {
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
     });
-    if (duplicateRow) return this._decodeRecord(duplicateRow);
+    if (duplicateRow) {
+      try {
+        return await this._decodeRecord(duplicateRow);
+      } catch {
+        // Synced from another device of this account that has a key of its own (see mergeEncryptedRow): it can never be
+        // read here, and used to make this throw for ever, so the mailbox stayed stuck on this message.
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          tx.objectStore(STORE).delete(duplicateRow.id);
+          tx.objectStore(STORE).add(record);
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+    }
     // CADS-webconference-demo#77: prune the oldest records past
     // MAX_MESSAGES_PER_CONVERSATION, oldest-first, right after a successful
     // write -- keeps this conversation's own row count (and therefore its
@@ -603,6 +645,22 @@ export class ChatStore {
         cursor.continue();
       };
       tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async _highestSeq() {
+    const db = await this._getDb();
+    const mine = conversationKey(this.identity.email, '');
+    return new Promise((resolve, reject) => {
+      let highest = 0;
+      const req = db.transaction(STORE, 'readonly').objectStore(STORE).index('byConversation').openKeyCursor(IDBKeyRange.bound([mine], [`${mine}\uffff`]));
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve(highest);
+        if (isValidSeq(cursor.key[1])) highest = Math.max(highest, cursor.key[1]);
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
     });
   }
 
@@ -787,6 +845,11 @@ export class ChatStore {
       ciphertext: row.ciphertext,
       ...(row.kind === 'file' ? { fileName: row.fileName, fileMimeType: row.fileMimeType, fileSize: row.fileSize } : {}),
     };
+    this.clock.observe(row.seq);
+    // Two devices of one account share a key only when they were paired. A row of a device that started fresh is not for
+    // this one: stored, it would take the place of the copy the mailbox brings.
+    let decoded;
+    try { decoded = await this._decodeRecord(record); } catch { return null; }
     // Robustness audit finding, same shape and same fix as record()'s own
     // (see its comment): the check-for-existing and the add used to run in
     // two separate transactions, leaving a real TOCTOU window for two
@@ -815,13 +878,6 @@ export class ChatStore {
     });
     if (isDuplicate) return null;
     await this._pruneConversation(db, conversation);
-    this.clock.observe(row.seq);
-    let decoded;
-    try {
-      decoded = await this._decodeRecord(record);
-    } catch {
-      decoded = { peerEmail: record.peerEmail, seq: record.seq, from: record.from, ts: record.ts, pending: false, kind: record.kind, text: '', corrupted: true };
-    }
     this.channel.postMessage(decoded);
     this._notify(decoded);
     return decoded;

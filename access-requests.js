@@ -7,6 +7,7 @@
 // (CADS-webconference-demo#91); every function/const here is a verbatim
 // move, comments included, with no behavior change.
 
+import { t } from './texts.js';
 import { accessRequestsList, accessRequestsEmpty, accessRequestsBadge, log } from './ui-dom.js';
 import { api } from './contacts.js';
 
@@ -64,7 +65,7 @@ function renderAccessRequests(requests) {
     const approveBtn = document.createElement('button');
     approveBtn.type = 'button';
     approveBtn.className = 'accept';
-    approveBtn.textContent = 'Admit';
+    approveBtn.textContent = t('Admit');
     approveBtn.disabled = busy;
     approveBtn.addEventListener('click', async () => {
       inFlightRequestActions.add(email);
@@ -90,7 +91,7 @@ function renderAccessRequests(requests) {
     const declineBtn = document.createElement('button');
     declineBtn.type = 'button';
     declineBtn.className = 'decline';
-    declineBtn.textContent = 'Dismiss';
+    declineBtn.textContent = t('Dismiss');
     declineBtn.disabled = busy;
     declineBtn.addEventListener('click', async () => {
       inFlightRequestActions.add(email);

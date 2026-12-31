@@ -304,8 +304,11 @@ const CHANNEL_OPEN_TIMEOUT_MS = 30000;
 // prior call is transient and often clears within a second or two -- turns
 // most of these failures into a slightly slower but successful call
 // instead of a hard failure after a silent 30s wait.
-const JOIN_RETRY_ATTEMPTS = 3;
-const JOIN_RETRY_BACKOFF_MS = [0, 600, 1800];
+// An edge that says no (or just closes the socket) does so at once, so those
+// joins get two more, later attempts. Three stay the limit for stalls and
+// timeouts, which cost up to JOIN_RETRY_TIMEOUT_MS each.
+const JOIN_RETRY_BACKOFF_MS = [0, 600, 1800, 3000, 5000];
+const JOIN_STALL_ATTEMPTS = 3;
 // Retries use a much shorter per-attempt timeout than the first attempt --
 // a lingering-state condition either clears in a couple of seconds or it
 // doesn't, and #130's own fix #4 explicitly calls out not making the user
@@ -369,9 +372,9 @@ async function joinChannelOnce(wsUrl, grantHex, holderPrivHex, timeoutMs) {
 
 async function joinChannel(wsUrl, grantHex, holderPrivHex) {
   let lastErr;
-  for (let attempt = 0; attempt < JOIN_RETRY_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < JOIN_RETRY_BACKOFF_MS.length; attempt++) {
     if (attempt > 0) {
-      log(`channel join attempt ${attempt + 1}/${JOIN_RETRY_ATTEMPTS} (previous: ${lastErr.message}) -- retrying after ${JOIN_RETRY_BACKOFF_MS[attempt]}ms`);
+      log(`channel join attempt ${attempt + 1}/${JOIN_RETRY_BACKOFF_MS.length} (previous: ${lastErr.message}) -- retrying after ${JOIN_RETRY_BACKOFF_MS[attempt]}ms`);
       await new Promise((r) => setTimeout(r, JOIN_RETRY_BACKOFF_MS[attempt]));
     }
     try {
@@ -379,12 +382,14 @@ async function joinChannel(wsUrl, grantHex, holderPrivHex) {
       return await joinChannelOnce(wsUrl, grantHex, holderPrivHex, timeoutMs);
     } catch (e) {
       lastErr = e;
-      // Only retry the two failure shapes #130 actually documents as
-      // transient lingering-state symptoms (an explicit refusal, or the
-      // setup stalling/timing out) -- a WebSocket-level connect failure is a
+      // Only retry the failure shapes #130 actually documents as
+      // transient lingering-state symptoms (an explicit refusal, a socket
+      // closed without an answer, or the setup stalling/timing out) -- a WebSocket-level connect failure is a
       // real network/reachability problem retrying with the SAME url won't
       // fix, so that one fails fast on the first attempt as before.
-      if (!/refused|timed out|stalled/i.test(e.message)) throw e;
+      const refused = /refused|connection closed while reading/i.test(e.message);
+      const slow = /timed out|stalled/i.test(e.message) && attempt + 1 < JOIN_STALL_ATTEMPTS;
+      if (!refused && !slow) throw e;
     }
   }
   throw lastErr;

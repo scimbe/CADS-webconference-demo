@@ -9,6 +9,7 @@ const LINES = 40;
 
 const mask = (text) => String(text).replace(/[^\s@"'<>(),;:]+@[^\s@"'<>(),;:]+/g, '<mail>')
   .replace(/\b(grant|holderPriv|noisePriv|token|key|code)=[^&\s"]+/gi, '$1=<key>')
+  .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:?)*/gi, '<ip>') // needs more colons than a time of day has
   .replace(/\b[0-9a-f]{24,}\b/gi, '<key>').replace(/\b(\d{1,3}\.){3}\d{1,3}\b/g, '<ip>');
 const readJson = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch (_) { return null; } };
 const recentLines = () => [...document.getElementById('log').children].slice(-LINES).map((e) => mask(e.textContent).slice(0, 300));

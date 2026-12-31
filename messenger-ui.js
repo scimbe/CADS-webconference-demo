@@ -13,14 +13,17 @@
 
 import {
   blockedList, blockedEmpty, dialEmailInput, msgConvPlaceholder, msgConversation,
-  messengerShell, convAvatar, convName, convStatus, convMessages,
+  messengerShell, convAvatar, convName, convMessages,
 } from './ui-dom.js';
-import { blockedEmails, myContacts, myNames, api, refreshContacts } from './contacts.js';
+import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
 import { stickerNode } from './stickers.js';
 import { inFamilyApp, canSave, saveToDevice } from './native-app.js';
 import { missedSeen } from './missed-calls.js';
 import { report } from './reports.js';
+import { onPeerNote, takeNote } from './peer-keys.js';
+import { kidMode } from './kid-store.js';
+import { t } from './texts.js';
 
 function formatMsgTime(ts) {
   const d = new Date(ts);
@@ -37,12 +40,12 @@ function renderBlockedList() {
     li.style.cursor = 'default';
     const nameEl = document.createElement('div');
     nameEl.className = 'msg-row-body';
-    nameEl.textContent = email;
+    nameEl.textContent = nameOf(email);
     const unblockBtn = document.createElement('button');
     unblockBtn.type = 'button';
     unblockBtn.className = 'decline';
     unblockBtn.style.flexShrink = '0';
-    unblockBtn.textContent = 'Unblock';
+    unblockBtn.textContent = t('Unblock');
     unblockBtn.addEventListener('click', () => {
       blockedEmails.remove(email);
       // Whether they landed on the block list via the conversation's Block
@@ -114,6 +117,8 @@ function ensureLiveUpdatesRegistered() {
 }
 async function openConversation(email) {
   const myGeneration = ++conversationGeneration;
+  // What became of a call to somebody else does not belong into this chat; a call that still rings keeps its note.
+  if (email !== currentConversationEmail && !outgoingChannel) setCallNote('', '');
   currentConversationEmail = email;
   ensureLiveUpdatesRegistered();
   missedSeen(email);
@@ -121,18 +126,18 @@ async function openConversation(email) {
   msgConvPlaceholder.hidden = true;
   msgConversation.hidden = false;
   messengerShell.dataset.conversationOpen = '1';
-  convAvatar.textContent = ((myNames?.get(email) || email)[0] || '?').toUpperCase();
-  convName.textContent = myNames?.get(email) || email; // CADS-webconference-demo#54
-  const presence = await api(`/presence?email=${encodeURIComponent(email)}`);
+  convAvatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
+  convName.textContent = nameOf(email); // CADS-webconference-demo#54
+  const there = canReach(email) ?? (await api(`/presence?email=${encodeURIComponent(email)}`)).online;
   if (myGeneration !== conversationGeneration) return; // superseded by a newer openConversation call while this one was in flight
-  convStatus.textContent = presence.online ? 'online' : 'offline';
-  convStatus.dataset.online = presence.online ? '1' : '0';
+  showPresence(there);
   revokeConvBlobUrls(); // #59 -- release the previous render's file-attachment blob URLs before creating new ones
   convMessages.innerHTML = '';
   if (dialerChatStore) {
     const history = await dialerChatStore.history(email);
     if (myGeneration !== conversationGeneration) return; // superseded again during the history load -- don't render into a pane a newer call already owns
     for (const m of history) appendConvMessage(m);
+    showPeerNote(email);
   }
   await refreshContacts(); // updates the .active row highlight
 }
@@ -188,7 +193,7 @@ function viewVideo(blob, name) {
     report('video', `cannot be played: ${video.error?.code} ${video.error?.message || ''}, ${blob.type}, ${blob.size} bytes`);
     const note = document.createElement('div');
     note.className = 'media-note';
-    note.textContent = '⚠ This device cannot play the video here.';
+    note.textContent = t('⚠ This device cannot play the video here.');
     if (canSave()) note.append(saveButtonFor(blob, name));
     video.replaceWith(note);
   };
@@ -196,7 +201,7 @@ function viewVideo(blob, name) {
   close.type = 'button';
   close.className = 'media-close';
   close.textContent = '✕';
-  close.setAttribute('aria-label', 'Close');
+  close.setAttribute('aria-label', t('Close'));
   video.src = viewerUrl;
   mediaViewer.replaceChildren(video, close);
   mediaViewer.hidden = false;
@@ -205,11 +210,11 @@ function saveButtonFor(blob, name) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'chat-file-load chat-file-save';
-  button.textContent = '💾 Save on this device';
+  button.textContent = t('💾 Save on this device');
   button.onclick = async () => {
     button.disabled = true;
     const ok = await saveToDevice(blob, name);
-    button.textContent = ok ? '✓ Saved' : '⚠ Could not be saved';
+    button.textContent = ok ? t('✓ Saved') : t('⚠ Could not be saved');
     button.disabled = ok;
   };
   return button;
@@ -227,7 +232,7 @@ function formatFileSize(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-const MARKS = { pending: ['🕓', 'waiting to be delivered'], delivered: ['✓', 'delivered'] };
+const MARKS = { pending: ['🕓', t('waiting to be delivered')], delivered: ['✓', t('delivered')] };
 function setMeta(meta, time, state) {
   meta.dataset.time = time;
   meta.textContent = time;
@@ -245,7 +250,7 @@ function appendDayLine(ts) {
   const line = document.createElement('div');
   line.className = 'msg-day';
   line.dataset.day = day;
-  line.textContent = day === new Date().toDateString() ? 'Today'
+  line.textContent = day === new Date().toDateString() ? t('Today')
     : new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
   convMessages.appendChild(line);
 }
@@ -270,7 +275,8 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
   // CSS.escape keeps an unexpected value from breaking the selector's
   // syntax instead of throwing and killing the receive loop that called
   // this function).
-  if (seq != null && convMessages.querySelector(`.chat-msg.${from}[data-seq="${CSS.escape(String(seq))}"]`)) return;
+  const shown = seq != null && convMessages.querySelector(`.chat-msg.${from}[data-seq="${CSS.escape(String(seq))}"]`);
+  if (shown && (corrupted || !shown.dataset.corrupted)) return;
   const div = document.createElement('div');
   div.className = `chat-msg ${from}${pending ? ' pending' : ''}`;
   if (seq != null) div.dataset.seq = seq;
@@ -280,8 +286,9 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
     // decrypt (corrupted/tampered row) comes back with corrupted:true and
     // no text -- show that honestly instead of rendering an empty bubble
     // as if it were a genuine blank message.
-    body.textContent = '⚠ this message could not be decrypted';
+    body.textContent = t('⚠ this message could not be decrypted');
     body.style.opacity = '.6';
+    div.dataset.corrupted = '1';
   } else if (kind === 'file') {
     // CADS-webconference-demo#50: an image renders inline (click to open
     // full-size in a new tab, same pattern any real messenger uses);
@@ -296,10 +303,10 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
       link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      if (inFamilyApp) link.onclick = (ev) => { ev.preventDefault(); viewImage(url, fileName || 'image'); }; // it has no tabs
+      if (inFamilyApp) link.onclick = (ev) => { ev.preventDefault(); viewImage(url, fileName || t('image')); }; // it has no tabs
       const img = document.createElement('img');
       img.src = url;
-      img.alt = fileName || 'image';
+      img.alt = fileName || t('image');
       img.className = 'chat-file-image';
       link.appendChild(img);
       body.appendChild(link);
@@ -308,7 +315,7 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
       link.href = url;
       link.download = fileName || 'file';
       link.className = 'chat-file-link';
-      link.textContent = `📎 ${fileName || 'file'}`;
+      link.textContent = `📎 ${fileName || t('file')}`;
       const size = document.createElement('span');
       size.className = 'chat-file-size';
       size.textContent = formatFileSize(fileSize);
@@ -323,20 +330,20 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
       const play = document.createElement('button');
       play.type = 'button';
       play.className = 'chat-video';
-      play.setAttribute('aria-label', `Play video ${fileName || ''}`);
+      play.setAttribute('aria-label', t('Play video {name}', { name: fileName || '' }));
       const label = document.createElement('span');
-      const ready = `Video · ${formatFileSize(fileSize)}`;
+      const ready = `${t('Video')} · ${formatFileSize(fileSize)}`;
       label.textContent = ready;
       play.append(label);
       const mine = conversationGeneration;
       play.onclick = async () => {
         play.disabled = true;
-        label.textContent = 'Loading…';
+        label.textContent = t('Loading…');
         const film = blob || await load().catch((e) => { report('video', `not readable: ${e?.message || e}, ${fileSize} bytes`); return null; });
         play.disabled = false;
-        label.textContent = film ? ready : '⚠ Could not be opened -- tap to try again';
+        label.textContent = film ? ready : t('⚠ Could not be opened -- tap to try again');
         if (!film || mine !== conversationGeneration) return;
-        viewVideo(film, fileName || 'video');
+        viewVideo(film, fileName || t('Video'));
         if (canSave() && !body.querySelector('.chat-file-save')) body.append(saveButtonFor(film, fileName));
       };
       body.append(play);
@@ -345,13 +352,13 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
       const show = document.createElement('button');
       show.type = 'button';
       show.className = 'chat-file-load';
-      show.textContent = `${fileMimeType?.startsWith('image/') ? '🖼' : '📎'} ${fileName || 'file'} (${formatFileSize(fileSize)})`;
+      show.textContent = `${fileMimeType?.startsWith('image/') ? '🖼' : '📎'} ${fileName || t('file')} (${formatFileSize(fileSize)})`;
       const mine = conversationGeneration;
       show.onclick = async () => {
         show.disabled = true;
         const loaded = await load().catch(() => null);
         if (mine !== conversationGeneration) return;
-        if (loaded) fill(loaded); else body.textContent = '⚠ this message could not be decrypted';
+        if (loaded) fill(loaded); else body.textContent = t('⚠ this message could not be decrypted');
       };
       body.append(show);
       if (SAFE_INLINE_IMAGE_MIME_TYPES.has(fileMimeType || '')) {
@@ -368,6 +375,7 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
   meta.className = 'meta';
   setMeta(meta, new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), from === 'me' ? (pending ? 'pending' : 'delivered') : null);
   div.append(body, meta);
+  if (shown) { shown.replaceWith(div); return; } // the readable copy came after all
   appendDayLine(ts);
   convMessages.appendChild(div);
   convMessages.scrollTop = convMessages.scrollHeight;
@@ -387,6 +395,23 @@ function markConvMessageDelivered(seq) {
   const meta = bubble.querySelector('.meta');
   if (meta) setMeta(meta, meta.dataset.time, 'delivered');
 }
+
+const peerNoteText = (note, name) => (note === 'new'
+  ? t('{name} is using a new device. Nothing to do if you know about it.', { name })
+  : t('It is not certain that this really came from {name}. If something seems odd, please call back.', { name }));
+
+// Said once, to grown-ups only.
+function showPeerNote(email) {
+  if (kidMode() || currentConversationEmail !== email) return;
+  const note = takeNote(dialerChatStore.identity.email, email);
+  if (!note) return;
+  const line = document.createElement('div');
+  line.className = 'chat-msg system peer-note';
+  line.textContent = peerNoteText(note, nameOf(email));
+  convMessages.append(line);
+  line.scrollIntoView({ block: 'nearest' });
+}
+onPeerNote(showPeerNote);
 
 function closeConversation() {
   conversationGeneration++; // supersedes any still-in-flight openConversation() -- see its own comment; otherwise a pending call's continuation could re-render a conversation the user just explicitly closed
@@ -410,4 +435,5 @@ export {
   appendConvMessage,
   markConvMessageDelivered,
   closeConversation,
+  peerNoteText,
 };

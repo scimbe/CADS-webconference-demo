@@ -14,6 +14,7 @@
 // here, comments included, is unchanged from app.js's own copy; only the
 // import list changed to match what actually lives here now.
 
+import { t } from './texts.js';
 import { callStarted, callEnded } from './reports.js';
 import {
   btnHangup, btnMic, btnCam, btnSwitchCamera, btnVideoFilters, filterMenu,
@@ -120,7 +121,7 @@ function setupControls(media, onHangup) {
     if (media.kind !== 'media') return;
     micOn = !micOn;
     for (const t of media.stream.getAudioTracks()) t.enabled = micOn;
-    setCtlLabel(btnMic, micOn ? '🎤' : '🔇', micOn ? 'Mute' : 'Unmute');
+    setCtlLabel(btnMic, micOn ? '🎤' : '🔇', t(micOn ? 'Mute' : 'Unmute'));
     btnMic.dataset.off = micOn ? '0' : '1';
     // CADS-webconference-demo#97 (live-reported, GUI-coverage test): the
     // label text/icon already changed on click, but nothing exposed the
@@ -132,7 +133,7 @@ function setupControls(media, onHangup) {
     if (media.kind !== 'media') return;
     camOn = !camOn;
     for (const t of media.stream.getVideoTracks()) t.enabled = camOn;
-    setCtlLabel(btnCam, '📷', camOn ? 'Camera off' : 'Camera on');
+    setCtlLabel(btnCam, '📷', t(camOn ? 'Camera off' : 'Camera on'));
     btnCam.dataset.off = camOn ? '0' : '1';
     // CADS-webconference-demo#98: same fix as #97 above, mirrored for the
     // camera toggle -- aria-pressed true once the camera is switched off.
@@ -179,7 +180,7 @@ function returnToDialerAfterHangup(delayMs = 1200) {
   reportCallOver();
   // Loading the start page can take long without a network. Camera and microphone are off at once, and it shows.
   if (activeMedia?.kind === 'media') for (const t of activeMedia.stream.getTracks()) t.stop();
-  connectingBannerText.textContent = 'Call ended';
+  connectingBannerText.textContent = t('Call ended');
   connectingBanner.hidden = false;
   // CADS-webconference-demo#38 (finding 6): every termination path (local
   // hangup, peer bye, peer-loss, bad frame) funnels through here -- the

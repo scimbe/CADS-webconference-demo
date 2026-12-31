@@ -182,6 +182,9 @@
   #call-screen .call-header{position:absolute;top:0;left:0;right:0;z-index:2;margin:0;padding:.9rem 1rem;
    background:linear-gradient(rgba(0,0,0,.65),transparent);color:#fff}
   #call-screen .call-header h1{color:#fff}
+  /* always on black here, whatever the theme */
+  #call-screen :is(.status-pill,.tile-empty){color:#eef1f7;font-family:inherit;font-size:1rem;text-align:center}
+  #call-screen #transport-badge{display:none}
   /* Taken out of the header's own flex flow here -- on mobile the header's
      box only ever covers its single title/badge row (position:absolute
      children don't add to their parent's height); letting the banner grow
@@ -224,6 +227,7 @@
  .chat-msg{max-width:85%;padding:.45rem .7rem;border-radius:10px;background:var(--panel2);border:1px solid var(--line);word-break:break-word}
  .chat-msg.me{align-self:flex-end;background:rgba(95,184,171,.14);border-color:rgba(95,184,171,.3)}
  .chat-msg .meta{font-family:var(--mono);font-size:.68rem;color:var(--muted);margin-top:.15rem}
+ .peer-note{font-size:.95rem!important;font-family:inherit!important;text-align:center}
  .chat-msg.system{align-self:center;background:transparent;border:none;color:var(--muted);font-size:.78rem;font-family:var(--mono)}
  /* CADS-webconference-demo#50 */
  .chat-file-image{display:block;max-width:100%;max-height:14rem;border-radius:7px;object-fit:cover}
@@ -278,8 +282,17 @@
  .overlay-scrim[hidden]{display:none} /* same [hidden]-vs-display:flex pattern as #messenger-shell above */
  .overlay-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
   padding:1.6rem 1.5rem;max-width:26rem;width:100%;box-shadow:0 24px 70px rgba(0,0,0,.5)}
+ /* one sentence and one large button when a login is needed; the legal links stay */
+ body:has(#id-gate-required:not([hidden])) :is(#site-hero,.eyebrow,#setup-screen h1,#id-badge,#why-different,.support-note,.support-links){display:none}
+ body:has(#id-gate-required:not([hidden])) .setup-grid{grid-template-columns:1fr;max-width:26rem;margin:0 auto}
+ body:has(#id-gate-required:not([hidden])) #landing-main{padding-top:3rem}
+ #id-gate-required{text-align:center;font-size:1.3rem}
+ #id-gate-login-btn{width:100%;min-height:4rem;font-size:1.4rem;justify-content:center}
  .overlay-panel h3{font-size:1.1rem;margin:0 0 .7rem}
  .overlay-panel p{font-size:.9rem;color:var(--muted2);margin:0 0 1.3rem;line-height:1.55;white-space:pre-line} /* pre-line so a \n\n in an overlay body (e.g. the pairing-code message) still breaks like it did in the native alert() it replaced */
+ .overlay-panel .row button{min-height:3rem}
+ /* only the pairing code waits without an OK button; its first line is what somebody has to read off and type */
+ .overlay-panel:has(#confirm-overlay-ok[hidden]) p::first-line{font:700 2rem/1.6 ui-monospace,monospace;letter-spacing:.12em;color:var(--text)}
  .overlay-panel .row{display:flex;gap:.6rem;justify-content:flex-end;flex-wrap:wrap}
  .overlay-panel.incoming-call{text-align:center}
  .overlay-panel.incoming-call .row{justify-content:center;margin-top:.3rem}
@@ -323,12 +336,13 @@
     ---- (WhatsApp, Signal, Telegram) never show marketing copy once you're    ----
     ---- past onboarding, they open straight into the chat list.              ---- */
  #messenger-shell{position:fixed;inset:0;z-index:10;background:var(--bg);display:flex;flex-direction:column}
+ #messenger-shell>.connecting-banner{flex:none} /* its 100% is meant for a row; in this column it would cover the contacts */
  #messenger-shell[hidden]{display:none} /* author display:flex above otherwise beats [hidden] */
  .msg-topbar{flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:.85rem 1.1rem;border-bottom:1px solid var(--line);background:var(--panel)}
  .msg-brand{font-family:var(--serif);font-weight:600;font-size:1.05rem;display:flex;align-items:center;gap:.5rem}
  .msg-brand .flame{width:8px;height:8px;border-radius:50%;background:var(--accent2);box-shadow:0 0 0 3px rgba(95,184,171,.2)}
  .msg-icon-btn{font-family:inherit;background:transparent;border:none;color:var(--muted2);font-size:1.15rem;cursor:pointer;
-  width:2.3rem;height:2.3rem;border-radius:50%;display:flex;align-items:center;justify-content:center;transition:background .12s}
+  width:3rem;height:3rem;flex-shrink:0;border-radius:50%;display:flex;align-items:center;justify-content:center;transition:background .12s}
  .msg-icon-btn:hover{background:var(--panel2);color:var(--text)}
  .msg-menu{position:absolute;top:3.5rem;right:1rem;z-index:5;background:var(--panel);border:1px solid var(--line);
   border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.35);padding:1rem;width:22rem;max-height:calc(100% - 4.5rem);overflow-y:auto;font-size:.9rem}
@@ -367,7 +381,7 @@
 
  .msg-tabs{flex-shrink:0;display:flex;gap:.4rem;padding:.5rem .9rem;border-bottom:1px solid var(--line-soft)}
  .msg-tab{font-family:inherit;background:transparent;border:none;color:var(--muted);font-size:.82rem;font-weight:600;
-  padding:.4rem .8rem;border-radius:99px;cursor:pointer;display:flex;align-items:center;gap:.4rem}
+  min-height:3rem;padding:.4rem 1rem;border-radius:99px;cursor:pointer;display:flex;align-items:center;gap:.4rem}
  .msg-tab:hover{background:var(--panel2)}
  .msg-tab.active{background:rgba(95,184,171,.14);color:var(--accent2)}
  .msg-tab-badge{background:var(--danger);color:#fff;font-size:.68rem;font-weight:700;border-radius:99px;padding:.05rem .4rem;line-height:1.3}
@@ -446,7 +460,7 @@
   .msg-menu{inset:0;width:auto;max-height:none;border:none;border-radius:0;box-shadow:none;padding:0 1.1rem 1.5rem;animation:page-in .16s ease-out}
   .msg-menu-header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:.5rem;margin:0 -1.1rem .6rem;padding:.7rem .6rem;background:var(--panel);border-bottom:1px solid var(--line)}
   .msg-menu-header h2{font-size:1.1rem;margin:0}
-  #messenger-shell[data-conversation-open="1"] .msg-back-btn{display:flex;width:2.8rem;height:2.8rem;font-size:1.4rem}
+  #messenger-shell[data-conversation-open="1"] .msg-back-btn{display:flex;font-size:1.4rem}
  }
 
  /* ---- boot-loading overlay: live-reported -- after a call ends (hangup
@@ -467,6 +481,7 @@
  #boot-loading{position:fixed;inset:0;z-index:200;background:var(--bg);
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.9rem}
  #boot-loading[hidden]{display:none}
+ html:not([data-texts]) #boot-loading span{visibility:hidden} /* not in the wrong language first, see texts.js */
  #boot-loading .spinner{width:1.8rem;height:1.8rem;border-radius:50%;border:3px solid var(--line);
   border-top-color:var(--accent2);animation:connecting-spin .8s linear infinite}
  #boot-loading span{font-family:var(--mono);font-size:.8rem;letter-spacing:.04em;color:var(--muted2)}
@@ -507,8 +522,9 @@
              "you're not gated" answer from a reachable server skips this
              entirely and goes straight to id-entry below. -->
         <div id="id-verify-error" hidden style="background:var(--panel2);border:1px solid var(--danger);border-radius:10px;padding:1rem;margin-bottom:1rem">
-          <p style="margin:0 0 .6rem;font-size:.9rem">Couldn't verify your login just now (<span id="id-verify-error-detail"></span>). Not proceeding as an unverified identity — retry, or reload once your connection's back.</p>
-          <button type="button" id="id-verify-retry">Retry</button>
+          <p style="margin:0 0 .6rem">Starting did not work just now. Please check the internet connection and try again.</p>
+          <p id="id-verify-error-detail" style="margin:0 0 .6rem;font-size:.8rem;color:var(--muted)"></p>
+          <button type="button" id="id-verify-retry">Try again</button>
         </div>
         <!-- CADS-webconference-demo#101 follow-up (live-reported): this tunnel
              requires a real Keycloak login, but the free-text form below can't
@@ -519,9 +535,9 @@
              id-entry when the gate itself says "denied" (not merely "no
              verified email set" -- see dialer.js's checkGateIdentity), so a
              visitor is pointed at the real login instead of a dead end. -->
-        <div id="id-gate-required" hidden style="background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:1rem;margin-bottom:1rem">
-          <p style="margin:0 0 .9rem;font-size:.9rem">This tunnel requires signing in first -- the free-text e-mail entry below only works on tunnels without login enforcement.</p>
-          <button type="button" class="btn" id="id-gate-login-btn">Log in →</button>
+        <div id="id-gate-required" hidden>
+          <p style="margin:0 0 1.2rem">Welcome to Familienruf. Please sign in once.</p>
+          <button type="button" class="btn" id="id-gate-login-btn">Sign in</button>
         </div>
         <div id="id-entry">
           <h2>Enter your e-mail</h2>
@@ -529,12 +545,11 @@
             <input id="id-email" type="email" placeholder="you@example.com" required autocomplete="email" />
             <button type="submit">Go online →</button>
           </form>
-          <p style="margin:.7rem 0 0;font-size:.8rem;color:var(--muted)">Generates a real key pair in this
-            browser (never leaves it) and registers only its <em>public</em> half against your e-mail.</p>
+          <p style="margin:.7rem 0 0;font-size:.8rem;color:var(--muted)">Your key is made in this browser and never leaves it.</p>
         </div>
 
       </div>
-      <div class="panel-card" style="background:var(--panel2)">
+      <div class="panel-card" id="why-different" style="background:var(--panel2)">
         <h2 style="font-size:.95rem;margin-bottom:.6rem">Why this is different</h2>
         <div class="trust-strip" style="flex-direction:column;gap:.7rem;margin-top:0">
           <span><span class="dot"></span>End-to-end by construction — the operator never sees your audio, video, or chat, at any point</span>
@@ -587,7 +602,7 @@
        reload to pick up the current login). This banner is shown instead
        of (never alongside) those two once that specific cause is detected. -->
   <div class="connecting-banner" id="identity-mismatch-banner" hidden>
-    <span>Your saved login doesn't match your current session. Reloading automatically…</span>
+    <span>You are signed in with a different account now. The page loads again by itself…</span>
     <button type="button" id="identity-mismatch-reload-btn" class="reconnect-btn">Reload now</button>
   </div>
 
@@ -612,10 +627,10 @@
          pin contacts for it via the 📍/📌 button on each contact row below.
          See dialer.js's renderSimpleScreen/enterSimpleMode. -->
     <button type="button" id="simple-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
-      👵 Einfache Ansicht (große Tasten)
+      👵 Simple view (large buttons)
     </button>
     <button type="button" id="kid-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
-      🧒 Kinder-Modus (Kindertablet)
+      🧒 Kids' mode (a child's tablet)
     </button>
     <label class="transport-toggle">
       <input type="checkbox" id="only-contacts-toggle" style="accent-color:var(--accent2)" />
@@ -649,14 +664,14 @@
     <details class="manage-access">
       <summary>Add another device</summary>
       <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Takes your contacts and chats along. Open
-        this app on the new device, choose "pair from another device" there, then enter its code here.</p>
+        this app on the new device, tap "I already have another device" there, then enter its code here.</p>
       <button type="button" class="msg-text-btn" id="pair-device-btn">Enter the code</button>
     </details>
     <details class="manage-access" id="access-requests-details" hidden>
       <summary>Access requests (admin)<span class="msg-tab-badge" id="access-requests-badge" style="margin-left:.4rem" hidden>0</span></summary>
-      <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">People who registered but aren't on
-        the login allow-list yet — see <a href="/request-access.html" target="_blank" rel="noopener" style="color:var(--accent2)">/request-access.html</a>,
-        reachable without signing in. Admitting adds them to the allow-list; they can sign in normally after.</p>
+      <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">People who registered but may
+        not sign in yet. Once you admit them, they can sign in normally. This is the page where they ask:
+        <a href="/request-access.html" target="_blank" rel="noopener" style="color:var(--accent2)">/request-access.html</a></p>
       <ul class="msg-chat-list" id="access-requests-list" style="border-radius:8px">
         <li class="msg-empty" id="access-requests-empty">No pending requests.</li>
       </ul>
@@ -664,9 +679,8 @@
     <details class="manage-access" id="revoke-access-details" hidden>
       <summary>Revoke someone's login access (admin)</summary>
       <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Separate from removing a contact
-        (which only changes what <em>you</em> see) — this revokes them from the tunnel's login
-        allow-list entirely, so they can no longer sign in at all. They're also added to your
-        Blocked list above; unblocking restores them to your contacts but not their login access.</p>
+        (which only changes what you see): they can no longer sign in at all. They are also added to your
+        Blocked list above; unblocking brings them back to your contacts but does not let them sign in again.</p>
       <form class="access-form" id="access-remove-form">
         <input id="access-remove-email" type="email" placeholder="someone@example.com" required autocomplete="off" />
         <button type="submit" class="danger">Revoke access</button>
@@ -740,7 +754,7 @@
           <button class="msg-icon-btn msg-call-btn" id="msg-call-btn" type="button" aria-label="Video call">📹</button>
         </div>
         <div class="msg-conv-messages" id="conv-messages"></div>
-        <button class="decline" id="btn-cancel-call" type="button" hidden style="margin:0 .9rem .6rem">Cancel call</button>
+        <button class="decline" id="btn-cancel-call" type="button" hidden style="margin:0 .9rem .6rem;min-height:3rem">Cancel call</button>
         <div class="msg-conv-note" id="call-note"></div>
         <!-- Text is composable any time, even while the peer is offline --
              it's stored locally (chatStore's outbox) and only actually
@@ -778,7 +792,7 @@
       <div style="display:flex;gap:.6rem;align-items:center">
         <span class="badge" id="transport-badge">webrtc</span>
         <div class="status-pill" id="status-pill" data-live="0">
-          <span class="dot"></span><span id="status-text">idle</span>
+          <span class="dot"></span><span id="status-text"></span>
         </div>
       </div>
       <div class="connecting-banner" id="connecting-banner" hidden>
@@ -807,7 +821,7 @@
            speed on cases this banner doesn't cover). -->
       <div class="connecting-banner" id="offline-banner" hidden>
         <span class="spinner" aria-hidden="true"></span>
-        <span>You're offline -- waiting for your network to come back…</span>
+        <span>You are offline. It goes on as soon as the internet is back…</span>
       </div>
     </div>
 
@@ -874,25 +888,25 @@
 <section id="simple-screen" hidden>
   <div class="simple-wrap">
     <div class="simple-header">
-      <button type="button" id="kid-home-btn" class="kid-round light" aria-label="Zurück zur Startseite" hidden>🏠</button>
-      <h1>📞 Anrufen</h1>
-      <button type="button" id="simple-exit-btn" class="simple-exit-btn">🔧 Normale Ansicht</button>
+      <button type="button" id="kid-home-btn" class="kid-round light" aria-label="Back to the home page" hidden>🏠</button>
+      <h1>📞 Call</h1>
+      <button type="button" id="simple-exit-btn" class="simple-exit-btn">🔧 Normal view</button>
     </div>
-    <p id="simple-tiles-empty" class="simple-empty" hidden>Noch niemand angeheftet — in der
-      normalen Ansicht bei einem Kontakt auf 📍 tippen, um ihn hier groß anzuzeigen.</p>
+    <p id="simple-tiles-empty" class="simple-empty" hidden>Nobody here yet. In the normal view, hold a
+      contact and choose "Show in the simple view".</p>
     <div class="simple-tiles" id="simple-tiles"></div>
     <div class="simple-extras">
       <button type="button" id="simple-sticker-btn" class="simple-tile simple-tile-practice">
         <span class="simple-tile-icon" aria-hidden="true">😍</span>
-        <span class="simple-tile-name">Sticker</span>
+        <span class="simple-tile-name">Stickers</span>
       </button>
       <button type="button" id="simple-post-btn" class="simple-tile simple-tile-practice">
         <span class="simple-tile-icon" aria-hidden="true">💌</span>
-        <span class="simple-tile-name">Post</span>
+        <span class="simple-tile-name">Mail</span>
       </button>
       <button type="button" id="simple-practice-btn" class="simple-tile simple-tile-practice">
         <span class="simple-tile-icon" aria-hidden="true">🎥</span>
-        <span class="simple-tile-name">Üben</span>
+        <span class="simple-tile-name">Practise</span>
       </button>
     </div>
   </div>
@@ -918,11 +932,11 @@
 </div>
 
 <!-- ============ KIDS' MODE (kid.js, kid.css) ============ -->
-<section id="kid-stage" class="kid-screen" lang="de" hidden></section>
-<section id="kid-post" class="kid-screen" lang="de" hidden></section>
+<section id="kid-stage" class="kid-screen" hidden></section>
+<section id="kid-post" class="kid-screen" hidden></section>
 <section id="chat-camera" role="dialog" aria-modal="true" aria-label="Camera" hidden></section>
 <div id="media-viewer" role="dialog" aria-label="Picture or video" hidden></div>
-<section id="kid-ring" class="kid-screen" lang="de" role="dialog" aria-modal="true" hidden></section>
+<section id="kid-ring" class="kid-screen" role="dialog" aria-modal="true" hidden></section>
 
 <!-- ============ PRACTICE MODE (local camera + filters, no call, no peer) ============
      Live-requested: lets a kid try out the video filters before a real call. Genuinely
@@ -933,11 +947,11 @@
 <section id="practice-screen" hidden>
   <div class="simple-wrap">
     <div class="simple-header">
-      <h1>🎥 Filter üben</h1>
-      <button type="button" id="practice-done-btn" class="simple-exit-btn">✅ Fertig</button>
+      <h1>🎥 Practise filters</h1>
+      <button type="button" id="practice-done-btn" class="simple-exit-btn">✅ Done</button>
     </div>
-    <p id="practice-empty" class="simple-empty" hidden>Keine Kamera gefunden — Filter zum
-      Ausprobieren brauchen eine Kamera.</p>
+    <p id="practice-empty" class="simple-empty" hidden>No camera found. Filters need
+      a camera to try them out.</p>
     <div class="practice-video-wrap">
       <video id="practice-video" autoplay muted playsinline></video>
     </div>

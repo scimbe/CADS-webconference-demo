@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# NOT the supported variant, see README.md "Self-hosting".
+#
 # Enable/disable the webconference.bunsenbrenner.org demo -- same publishing shape as
 # CADS-Tunnel's examples/help-site/run-demo.sh and CADS-auction-demo/CADS-a2a-demo's
 # own run-demo.sh.

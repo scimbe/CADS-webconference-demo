@@ -90,6 +90,8 @@ import {
 } from './ui-dom.js';
 import { setupChatChannel } from './chat-glue.js';
 import { getLocalMedia } from './camera.js';
+import { showOwnMedia } from './call-notices.js';
+import { t } from './texts.js';
 import { stopVideoFilterCompositor } from './video-filters.js';
 import { runChannelMediaCall, establishChannelSession } from './call-channel.js';
 import { createWebrtcCallSession, setActiveSession } from './call-session.js';
@@ -99,24 +101,29 @@ import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './ca
 // the bridge's /api/ice-config (gate-authenticated, HMAC-signed, ~10min TTL --
 // see server.js) so symmetric NAT / locked-down corporate networks get a real
 // relay path, not just the STUN-only common case #18 originally shipped.
-// Fails soft: any error (network, 401 on an ungated tunnel, 503 if TURN isn't
-// configured on this deployment) falls back to the STUN-only server -- the
-// direct-channel transport remains the reliable fallback beyond that, exactly
-// as before this change.
+// null on any error (network, 401 on an ungated tunnel, 503 if TURN isn't
+// configured on this deployment): a new call then starts with STUN_ONLY -- the
+// direct-channel transport remains the reliable fallback beyond that -- and a
+// running one keeps what it has.
+const STUN_ONLY = [{ urls: 'stun:stun.l.google.com:19302' }];
 async function fetchIceServers() {
-  const fallback = [{ urls: 'stun:stun.l.google.com:19302' }];
   try {
     const r = await fetch('/api/ice-config', { credentials: 'same-origin', signal: AbortSignal.timeout(4000) });
     if (!r.ok) {
-      log(`ice-config unavailable (${r.status}) -- STUN-only`);
-      return fallback;
+      log(`ice-config unavailable (${r.status})`);
+      return null;
     }
     const { iceServers } = await r.json();
-    return Array.isArray(iceServers) && iceServers.length ? iceServers : fallback;
+    return Array.isArray(iceServers) && iceServers.length ? iceServers : null;
   } catch (e) {
-    log(`ice-config fetch failed (${e.message}) -- STUN-only`);
-    return fallback;
+    log(`ice-config fetch failed (${e.message})`);
+    return null;
   }
+}
+// Before an ICE restart: the TURN login from the start of the call is only good for about ten minutes.
+async function refreshIceServers(pc) {
+  const iceServers = await fetchIceServers();
+  if (iceServers) pc.setConfiguration({ iceServers });
 }
 
 // CADS-webconference-demo#134 follow-up: one aggregate-only sample per successful
@@ -160,7 +167,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   try { safeStorage = window.localStorage; } catch (_) {}
   const [iceServers, fallbackConfig] = await Promise.all([fetchIceServers(), fetchFallbackConfig(fetch, safeStorage)]);
   log(`auto direct-channel switch: ${fallbackConfig.enabled ? `on, after ${fallbackConfig.timeoutMs / 1000}s without a nominated ICE pair` : `off (${fallbackConfig.reason})`}`);
-  const pc = new RTCPeerConnection({ iceServers });
+  const pc = new RTCPeerConnection({ iceServers: iceServers || STUN_ONLY });
   let iceStartTs = Date.now();
   let iceIsReconnect = false;
 
@@ -182,7 +189,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     sessionEnded = true;
     callWentWrong(reason);
     setStatus('peer-hung-up');
-    addChatMessage(`peer connection lost (${reason})`, 'system');
+    addChatMessage(t('The connection was lost.'), 'system');
     pc.close();
     setActiveSession(null);
     // CADS-webconference-demo#38 (finding 9): the Noise/ws_channel signaling
@@ -234,16 +241,17 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // visibility as the caller actively sending one. Cleared by the
     // existing pc.onconnectionstatechange 'connected' handler's own
     // hideConnecting() call further down, unchanged.
-    connectingBannerText.textContent = 'Reconnecting…';
+    connectingBannerText.textContent = t('Reconnecting…');
     connectingBanner.dataset.again = '1';
     connectingBanner.hidden = false;
     if (isCaller) {
       log(`${reason} -- attempting an ICE restart`);
-      addChatMessage('connection lost -- attempting to reconnect…', 'system');
-      pc.createOffer({ iceRestart: true }).then(async (offer) => {
+      addChatMessage(t('Connection lost. Trying again…'), 'system');
+      refreshIceServers(pc).then(() => pc.createOffer({ iceRestart: true })).then(async (offer) => {
         await pc.setLocalDescription(offer);
         sendSignal(wasm.encodeSignalOffer(offer.sdp));
       }).catch((e) => {
+        if (sessionEnded) return; // hung up or switched meanwhile
         log(`ICE restart offer failed: ${e.message}`);
         attemptChannelFallback(`${reason} (restart attempt itself failed: ${e.message})`);
       });
@@ -297,7 +305,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // peerInitiated always proceeds.
     if (!peerInitiated && !fallbackConfig.enabled) {
       watchdog?.stop();
-      addChatMessage('No WebRTC connection. Switching to the direct channel automatically needs a signed-in account -- tick "Use direct-channel media" in the menu and call again.', 'system');
+      addChatMessage(t('No connection. Please sign in and call again.'), 'system');
       endCallDueToPeerLoss(`${reason} (no automatic direct-channel switch: ${fallbackConfig.reason})`);
       return;
     }
@@ -310,18 +318,14 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // behind for good, not actually ending the call.
     sessionEnded = true;
     log(`${reason} -- WebRTC never established a working connection, falling back to the direct-channel transport`);
-    // One short line, both sides: why, and what it costs (latency).
-    addChatMessage(auto
-      ? `No WebRTC connection after ${Math.round(auto.elapsedMs / 1000)}s -- switched to the direct channel automatically (works through firewalls, higher latency).`
-      : peerInitiated
-        ? 'Your peer had no WebRTC connection -- switched to the direct channel (higher latency).'
-        : 'WebRTC connection failed -- switched to the direct channel (higher latency).', 'system');
+    // One short line, both sides. The reason is in the log.
+    addChatMessage(t('The call now takes another way. Picture and sound may arrive a little later.'), 'system');
     // Same visibility fix as attemptIceRestart's own comment above -- covers
     // the moment between "ICE gave up" and runChannelMediaCall's own
     // hideConnecting() call (its first few lines) confirming the channel
     // transport is back up, instead of leaving the frozen last video frame
     // on screen with only an invisible-on-mobile chat message.
-    connectingBannerText.textContent = 'Switching to the direct channel…';
+    connectingBannerText.textContent = t('Trying another way…');
     connectingBanner.dataset.again = '1';
     connectingBanner.hidden = false;
     setStatus('connecting-media');
@@ -372,22 +376,6 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
       closeAfterFlush(stream.ws);
       returnToDialerAfterHangup(400);
     };
-    // Release the pc-bound camera/mic tracks -- runChannelMediaCall acquires
-    // its own via a fresh getLocalMedia() call, and holding both open at
-    // once would leave a dangling capture session for no reason.
-    // A running filter first: it owns the real camera track, the stream only carries the drawn one. Left alone, the
-    // camera, the engine and the detectors would go on unseen for the rest of the call.
-    stopVideoFilterCompositor();
-    if (capturedMedia) capturedMedia.stream.getTracks().forEach((t) => t.stop());
-    document.getElementById('transport-badge').textContent = auto || peerInitiated ? 'direct-channel (auto)' : 'direct-channel (fallback)';
-    document.getElementById('chat-transport-note').textContent =
-      '— tunneled through the same Noise_IK channel (fell back from WebRTC after ICE failed)';
-    // Robustness audit finding (round 3 spot-check) -- see setupChatChannel's
-    // own comment in chat-glue.js: runChannelMediaCall below registers its
-    // OWN chatStore.onMessage listener on this same chatStore instance;
-    // unsubscribe this transport's listener first so a later notified
-    // message doesn't double-render.
-    unsubscribeChatOnMessage?.();
     // Reuses the SAME stream/noiseTransport this whole call's Noise_IK
     // handshake already authenticated at the top of run() -- no re-dial,
     // no fresh grant/handshake needed, exactly the hand-off the #69/#67
@@ -425,6 +413,23 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // re-enables the button as a side effect of the reload.
     const CHANNEL_FALLBACK_TIMEOUT_MS = 45000;
     try {
+      // Inside the try: from here on no watchdog is left, so an error that got out would leave this side on the banner for ever.
+      //
+      // Release the pc-bound camera/mic tracks -- runChannelMediaCall acquires
+      // its own via a fresh getLocalMedia() call, and holding both open at
+      // once would leave a dangling capture session for no reason.
+      // A running filter first: it owns the real camera track, the stream only carries the drawn one. Left alone, the
+      // camera, the engine and the detectors would go on unseen for the rest of the call.
+      stopVideoFilterCompositor();
+      capturedMedia?.stream?.getTracks().forEach((track) => track.stop()); // no stream without camera and microphone
+      document.getElementById('transport-badge').textContent = auto || peerInitiated ? 'direct-channel (auto)' : 'direct-channel (fallback)';
+      document.getElementById('chat-transport-note').textContent = '';
+      // Robustness audit finding (round 3 spot-check) -- see setupChatChannel's
+      // own comment in chat-glue.js: runChannelMediaCall below registers its
+      // OWN chatStore.onMessage listener on this same chatStore instance;
+      // unsubscribe this transport's listener first so a later notified
+      // message doesn't double-render.
+      unsubscribeChatOnMessage?.();
       await withTimeout((async () => {
         // Switched on our own: drop the peer's late signaling until its
         // TAG_FALLBACK arrives. Following the peer: its marker was already
@@ -432,7 +437,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
         let skipUntilPeerFallback = !peerInitiated;
         if (stream.ws.readyState !== WebSocket.OPEN) {
           log('fallback: signaling socket already closing/closed -- re-establishing a fresh channel before handing off');
-          ({ stream, noiseTransport } = await establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller));
+          ({ stream, noiseTransport } = await establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller, peerEmail));
           skipUntilPeerFallback = false;
         }
         await runChannelMediaCall(stream, noiseTransport, isCaller, chatStore, peerEmail, wsUrl, grantHex, holderPrivHex, noisePrivHex, { skipUntilPeerFallback });
@@ -442,7 +447,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
       // inside runChannelMediaCall) was an unhandled rejection: both users
       // just silently landed back on the contact list ~2s later with zero
       // indication anything went wrong, let alone why.
-      addChatMessage(`Couldn't connect over the fallback transport (${e.message}) -- your network may block it entirely. Try "Use direct-channel media" from the menu before dialling next time.`, 'system');
+      addChatMessage(t('The call did not work. Please try again.'), 'system');
       if (hungUpInSwitch) return;
       sessionEnded = false; // set above for the switch only: the call itself ends here, not on a frozen picture
       endCallDueToPeerLoss(`channel fallback failed: ${e.message}`);
@@ -450,7 +455,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   }
 
   // Initial-connection watchdog (ice-watchdog.js): armed once ICE starts
-  // (setLocalDescription below), disarmed by the first nominated pair.
+  // (both descriptions are there, see below), disarmed by the first nominated pair.
   // Signed-in accounts only; without one the old behaviour stays, minus the
   // automatic switch (see attemptChannelFallback's account check).
   const watchdog = fallbackConfig.enabled
@@ -572,7 +577,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     if (sessionEnded) return;
     sessionEnded = true; // before pc.close(), same reasoning as the local hang-up path below
     setStatus('peer-hung-up');
-    addChatMessage('peer hung up', 'system');
+    addChatMessage(t('The other person hung up.'), 'system');
     pc.close();
     setActiveSession(null);
     stream.ws.close(); // CADS-webconference-demo#38 (finding 9) -- see endCallDueToPeerLoss's matching comment
@@ -678,8 +683,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     localEmpty.style.display = 'none';
   } else {
     pc.createDataChannel('probe');
-    localEmpty.textContent = 'no camera available';
   }
+  showOwnMedia(media);
   const onHangup = () => {
     setActiveCallBye(null); // #38 finding 6 -- see returnToDialerAfterHangup's matching clear
     sessionEnded = true; // before pc.close(), so the heartbeat/connection-state
@@ -760,12 +765,15 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     log(`signaling connection lost (connection state: ${pc.connectionState})`);
     if (pc.connectionState === 'connected') return;
     if (iceRestartAttempted) { attemptChannelFallback('signaling connection lost during a reconnect'); return; }
+    if (!pc.remoteDescription) { attemptChannelFallback('signaling connection lost before WebRTC could begin'); return; } // it never will
     setTimeout(() => {
       if (!sessionEnded && !channelFallbackAttempted && pc.connectionState !== 'connected') attemptChannelFallback('signaling connection lost before the call was up');
     }, NEVER_CONNECTED_MS);
   }
 
   const SIGNALING_STREAM_TIMEOUT_MS = 30 * 60 * 1000;
+  const NO_ANSWER_MS = 45000;
+  let noAnswerTimer = null;
 
   // Background loop: every subsequent signaling message (from here on the
   // Noise session is established, so everything is encrypted) is decrypted,
@@ -825,6 +833,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
         }
         const msg = wasm.decodeSignalMessage(plain);
         if (msg.kind === 'offer') {
+          if (pc.remoteDescription) await refreshIceServers(pc); // a restart, see there
           await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
@@ -832,6 +841,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
           sendSignal(wasm.encodeSignalAnswer(answer.sdp));
         } else if (msg.kind === 'answer') {
           await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+          clearTimeout(noAnswerTimer);
+          watchdog?.start(); // caller: ICE starts here (no-op after the first answer)
         } else if (msg.kind === 'ice-candidate') {
           await pc.addIceCandidate({ candidate: msg.candidate, sdpMid: msg.sdpMid, sdpMLineIndex: msg.sdpMlineIndex });
         } else if (msg.kind === 'bye') {
@@ -839,10 +850,11 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
           return;
         }
       } catch (e) {
+        if (sessionEnded) return; // hung up or switched while a description was being set
         log(`signaling loop: bad frame, ending call: ${e.message}`);
         sessionEnded = true;
         setStatus('peer-hung-up');
-        addChatMessage('connection lost (a corrupted or unexpected signaling frame arrived)', 'system');
+        addChatMessage(t('The connection was lost.'), 'system');
         pc.close();
         setActiveSession(null);
         stream.ws.close();
@@ -855,8 +867,14 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   if (isCaller) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    watchdog?.start(); // caller: ICE starts here
     sendSignal(wasm.encodeSignalOffer(offer.sdp));
+    // The watchdog waits for the answer: the other side reads the offer only after its camera prompt, and until then
+    // nothing has been tried yet that could have failed.
+    if (watchdog) {
+      noAnswerTimer = setTimeout(() => {
+        if (!sessionEnded) attemptChannelFallback(`no answer to the offer within ${NO_ANSWER_MS / 1000}s`);
+      }, NO_ANSWER_MS);
+    }
   }
 
   setStatus('signaling-active');

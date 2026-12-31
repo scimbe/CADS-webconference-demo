@@ -36,6 +36,14 @@ function selfSignedCert() {
   return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
 }
 
+const CONFIRM_LINK = `<script>
+  new MutationObserver((_, watch) => {
+    if (document.getElementById('confirm-overlay').hidden) return;
+    watch.disconnect();
+    document.getElementById('confirm-overlay-ok').click();
+  }).observe(document.getElementById('confirm-overlay'), { attributes: true, attributeFilter: ['hidden'] });
+</script>`;
+
 const hexToBuf = (hex) => Buffer.from(hex, 'hex');
 
 let wasmMod = null;
@@ -63,6 +71,9 @@ function mintGrants(holderA, holderB) {
 export async function startHarness() {
   const config = {
     whoamiEmail: 'tester@example.org',
+    signedIn: true, // false: the login gate redirects, as Caddy does
+    // A call link asks before it switches on the camera. True: the page answers yes by itself, for tests about the call.
+    confirmLinks: true,
     fallback: { enabled: true, timeoutMs: 10000 },
     // "blocked" STUN/TURN: TEST-NET-1 (RFC 5737), never routed.
     iceServers: [
@@ -77,6 +88,7 @@ export async function startHarness() {
   const server = https.createServer(selfSignedCert(), (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/api/whoami' && !config.signedIn) { res.writeHead(302, { location: 'https://login.invalid/' }); return res.end(); }
     if (url.pathname === '/api/whoami') return json(200, { email: config.whoamiEmail });
     if (url.pathname === '/api/ice-config') return json(200, { iceServers: config.iceServers, ttl: 600 });
     if (url.pathname === '/api/media-fallback') {
@@ -90,6 +102,7 @@ export async function startHarness() {
     fs.readFile(file, (err, data) => {
       if (err) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+      if (url.searchParams.has('grant') && config.confirmLinks) data = Buffer.concat([data, Buffer.from(CONFIRM_LINK)]);
       res.end(data);
     });
   });

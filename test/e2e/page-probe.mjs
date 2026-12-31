@@ -65,7 +65,7 @@ export function probe(opts) {
   }
 
   const Native = window.RTCPeerConnection;
-  const rewrite = (cand) => cand.replace(/^((?:a=)?candidate:\S+ \d+ \S+ \d+ )(\S+)( \d+)/, '$1192.0.2.1$3');
+  const rewrite = (cand, ip = '192.0.2.1') => cand.replace(/^((?:a=)?candidate:\S+ \d+ \S+ \d+ )(\S+)( \d+)/, (_, a, old, z) => a + ip + z);
   function Wrapped(...args) {
     const pc = new Native(...args);
     e2e.pc = pc;
@@ -78,6 +78,12 @@ export function probe(opts) {
       pc.setRemoteDescription = (d) => setRemote(d && d.sdp
         ? { type: d.type, sdp: d.sdp.split('\r\n').map((l) => (l.startsWith('a=candidate:') ? rewrite(l) : l)).join('\r\n') }
         : d);
+    } else { // both browsers run on this machine: also offer its loopback, as a firewall may keep them off its own LAN address
+      const add = pc.addIceCandidate.bind(pc);
+      pc.addIceCandidate = async (c) => {
+        if (c?.candidate) await add({ ...c, candidate: rewrite(c.candidate, '127.0.0.1') });
+        return add(c);
+      };
     }
     return pc;
   }

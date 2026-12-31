@@ -73,7 +73,17 @@
 	auto_https off
 }
 
+# Every request to the bridge goes through this: the header proves that it came from here (compose files,
+# WEBCONFERENCE_PROXY_SECRET). It replaces whatever a client sent; without the variable it is empty and the bridge does
+# not ask for it. {env.*} and not {$*}: read at run time, so no character of the value can break this file.
+(bridge) {
+	header_up X-Proxy-Secret {env.WEBCONFERENCE_PROXY_SECRET}
+}
+
 :443 {
+	# never on to the login gate or the edge either
+	request_header -X-Proxy-Secret
+
 	# My Daily Idea (apps/mdi, CADS-agent-marketplace): Live-Rahmen. Die App bettet /play-frame.html als iframe ein
 	# (sandbox allow-scripts allow-same-origin -> der Rahmen behaelt DIESEN Ursprung, nicht den der App). So spricht er
 	# /api/play und /pkg/* ohne CORS (gleicher Ursprung); ein opaker Rahmen (Origin "null") bekommt von der Bruecke zu
@@ -155,7 +165,9 @@
 			# this base file was just missing it, alongside the bridge service
 			# itself (see compose.webconference-demo.yml's webconference-demo-
 			# bridge, added in the same fix).
-			reverse_proxy /api/* {$WEBCONFERENCE_BRIDGE_ADDR}
+			reverse_proxy /api/* {$WEBCONFERENCE_BRIDGE_ADDR} {
+				import bridge
+			}
 		}
 	}
 

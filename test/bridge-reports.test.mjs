@@ -49,3 +49,10 @@ test('old reports go, and the file cannot grow without end', () => {
 test('without the variable the route is off', async () => {
   await withBridge({}, async (base) => assert.equal((await send(base, { kind: 'x' }, 'a@x.com')).status, 503));
 });
+
+test('IPv6 addresses are masked, times and code positions are not', () => {
+  const file = tmp();
+  const lines = ['OK relay-only r=2001:db8:85a3:12:34:8a2e:370:7334 sp=0', 'r=2001:db8::1 sp=0', '12:34:56.789 app.js:12:34 2026-01-01T12:34:56Z'];
+  createReports({ file }).add('a@x.com', '', { kind: 'x', lines });
+  assert.deepEqual(read(file)[0].lines, ['OK relay-only r=<ip> sp=0', 'r=<ip> sp=0', lines[2]]);
+});

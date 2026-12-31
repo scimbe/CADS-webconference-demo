@@ -16,6 +16,7 @@ import { createFilterPicker } from './filters/picker.js';
 import { createKidPicker } from './filters/kid-picker.js';
 import { kidMode } from './kid-store.js';
 import { reportFilters } from './reports.js';
+import { t, lang } from './texts.js';
 
 // Being offline once must not block a later retry. Browsers remember a failed import until the page is reloaded, also that
 // of a file deep inside. So plain requests for the whole tree go first: they fail without that memory.
@@ -72,7 +73,7 @@ function createEngine(FilterEngine) {
         failed = { id: engine.def.id, why: 'unsupported' };
         syncPickers();
       }
-      if (what === 'vision-dead') addChatMessage('video filters stopped recognising faces on this device -- the video itself continues', 'system');
+      if (what === 'vision-dead') addChatMessage(t('The filter no longer finds your face. The picture goes on.'), 'system');
     },
   });
   return { engine, sourceVideo };
@@ -184,16 +185,15 @@ function stopVideoFilterCompositor() {
   syncPickers();
 }
 
-// `name` is the English name, like the rest of the call controls.
-function setLabel(name) { btnVideoFilters.setAttribute('aria-label', `Video filters: ${name ?? 'off'}`); }
+function setLabel(name) { btnVideoFilters.setAttribute('aria-label', name ? t('Video filters: {name}', { name }) : t('Video filters: off')); }
 
 function reportFailure(e, id) {
   failed = { id, why: e?.message === 'unsupported' ? 'unsupported' : e?.reload ? 'reload' : 'failed' };
-  if (failed.why === 'unsupported') addChatMessage('this video filter does not work on this device', 'system');
+  if (failed.why === 'unsupported') addChatMessage(t('This filter does not work on this device.'), 'system');
   else {
     log(`video filters unavailable: ${e?.message || e}`);
     reportFilters(`unavailable: ${e?.message || e}`);
-    addChatMessage('video filters failed to load -- continuing without them', 'system');
+    addChatMessage(t('The filters could not be loaded. The call goes on without them.'), 'system');
   }
 }
 
@@ -203,7 +203,7 @@ async function selectFilterStyle(media, style) {
   if (media.kind !== 'media') return;
   // The picker offers nothing on this transport either; this check covers every other way in.
   if (getActiveSession()?.kind === 'channel') {
-    addChatMessage('video filters aren\'t available on the direct-channel connection yet -- switching filters here would freeze the video', 'system');
+    addChatMessage(t('Filters do not work in this call.'), 'system');
     syncPickers();
     return;
   }
@@ -244,7 +244,7 @@ async function selectFilterStyle(media, style) {
       if (current === null || ended()) return;
       const def = getFilter(current);
       if (!def) throw new Error(`unknown filter "${current}"`);
-      name = def.name.en;
+      name = def.name[lang];
       const changed = new Promise((r) => { job.changed = r; });
       try {
         // A new choice does not wait for the download of the old one, and does not share its fate.
@@ -280,7 +280,7 @@ async function switchFilter(state, style) {
     // The previous filter keeps running until the new one has its models. A later choice wins.
     if (!await state.engine.setFilter(def) || state !== videoFilterState) return;
     state.style = style;
-    setLabel(def.name.en);
+    setLabel(def.name[lang]);
   } catch (e) {
     if (state !== videoFilterState || state.wanted !== style) return;
     state.wanted = state.style;

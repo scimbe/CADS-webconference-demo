@@ -3,6 +3,9 @@
 // blocked the inline version outright (caught live). Needs its own gate
 // exemption in Caddyfile.selfservice alongside the page itself, same
 // reasoning as that page's own header comment.
+import { t, applyTexts } from './texts.js';
+
+applyTexts();
 const form = document.getElementById('request-form');
 const note = document.getElementById('note');
 // Live-reported: the landing page's gate-required panel now links here with
@@ -26,11 +29,12 @@ form.addEventListener('submit', async (ev) => {
     const body = await resp.json();
     if (!resp.ok || body.error) throw new Error(body.error || `request failed (${resp.status})`);
     note.dataset.kind = 'ok';
-    note.textContent = 'Request sent. An existing member needs to admit you before you can sign in.';
+    note.textContent = t('Request sent. An existing member needs to admit you before you can sign in.');
     form.querySelector('input').value = '';
   } catch (e) {
     note.dataset.kind = 'error';
-    note.textContent = `Couldn't send the request: ${e.message}`;
+    console.error('access request:', e.message);
+    note.textContent = t('The request could not be sent. Please try again later.');
   } finally {
     btn.disabled = false;
   }

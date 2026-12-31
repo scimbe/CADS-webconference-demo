@@ -33,11 +33,10 @@
 //   activeWebrtcPc.getSenders()...replaceTrack call sites (camera.js's
 //   switchCamera, video-filters.js's startVideoFilterCompositor/
 //   disableVideoFilterAndRestoreCamera). For a channel session this is a
-//   true no-op: the direct-channel transport's MediaRecorder was already
-//   handed a fixed stream at call setup (see runChannelMediaCall) and never
-//   re-reads it mid-call, so there was never a peer-visible track swap on
-//   that path to begin with -- matches today's behavior exactly, not a new
-//   limitation introduced by this interface.
+//   true no-op: the direct-channel transport's MediaRecorder was handed a
+//   fixed stream at call setup (see runChannelMediaCall) and stops for good
+//   when a track of it is exchanged. camera.js and video-filters.js therefore
+//   refuse the swap on such a session (see `kind`).
 //
 // - kind ('webrtc' | 'channel'): CADS-webconference-demo (live-reported):
 //   toggling a video filter on the direct-channel transport froze the

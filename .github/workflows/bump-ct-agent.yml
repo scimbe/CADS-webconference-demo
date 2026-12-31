@@ -1,19 +1,14 @@
 name: Bump pinned ct-agent
 
-# Keeps this repo's four scimbe/ct-agent pins from silently going stale --
-# Agent.Dockerfile's build arg, compose.webconference-demo.yml's AND
-# compose.webconference-demo.selfservice.yml's default (the native onboarding
-# agent) AND build-wasm.sh's CT_AGENT_REF (ct-agent-wasm, the browser build --
-# moved into scimbe/ct-agent's own wasm/ workspace member, see that repo's
-# workspace restructure commit). All four now track the SAME repo, so one
-# commit bump updates all of them together.
+# Follows the releases of scimbe/ct-agent. Two things here come from it and speak the same wire protocol: the native
+# agent (Agent.Dockerfile downloads the release binary: version and checksum) and the browser half (build-wasm.sh builds
+# the commit of the same release). They must move together (issue #29), so scripts/bump-ct-agent.sh changes all pins at
+# once and test/pins.test.mjs checks that they agree. Until 2026-12 this job followed the newest commit on main, which
+# only the browser half would have taken over.
 #
-# Real gap found live 2026-08-24: compose.webconference-demo.selfservice.yml
-# was NOT in this workflow's sed target list despite this comment's own claim
-# that all sync locations update together -- the exact #29 drift class this
-# workflow exists to prevent, recurring because its own coverage was
-# incomplete. Fixed; watch for a fifth CT_AGENT_REF location appearing
-# elsewhere in the future the same way.
+# Opening the pull request needs the repository setting "Allow GitHub Actions to create and approve pull requests"
+# (Settings, Actions, General). GitHub starts no other workflow for a pull request opened this way: close and reopen it
+# once to run the tests.
 #
 # Verifies the wasm build actually still succeeds against the new commit BEFORE
 # opening a PR -- opens a PR rather than auto-merging either way: an untested
@@ -40,55 +35,37 @@ jobs:
       # + `pull-requests: write`, so a compromised/repointed action here
       # could push arbitrary changes to this repo under CI's own token.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # the build below runs downloaded code; the last step brings its own token
 
-      - name: Resolve latest ct-agent commit
+      - name: Resolve the latest ct-agent release
         id: latest
-        # CADS-webconference-demo#28: prefer the newest GPG-signed commit on
-        # main over the raw HEAD. ct-agent now has real tags through v0.6.9
-        # (its own header comment here was stale, corrected 2026-08-24) --
-        # this deliberately still tracks the latest signed commit rather than
-        # switching to tag-tracking, since main.rs-worth of ct-agent's own
-        # consolidation fixes land between tagged releases and this repo's
-        # own wasm-build verification step below is the real safety net, not
-        # the tag boundary. ct-agent's PR-merge commits ARE signed even
-        # though direct pushes to main
-        # aren't (confirmed via the GitHub API's commit.verification field:
-        # mixed signed/unsigned in recent history, not uniformly one or the
-        # other). Landing the pin on a signed commit gives at least
-        # integrity attestation -- this exact commit hasn't been tampered
-        # with in transit/storage -- without waiting for a tag. This does
-        # NOT establish the signing key itself is trusted by anyone in
-        # particular; that deeper provenance question is unchanged. Falls
-        # back to plain HEAD if no signed commit turns up in the recent
-        # history at all, so a gap in ct-agent's signing practice can't
-        # silently stop bumps from happening entirely.
+        # The checksum is computed from the downloaded binary and must also match the one published next to it. From then
+        # on it is the value in this repository that counts, and a change of it is visible in the pull request.
         run: |
-          signed_sha="$(gh api 'repos/scimbe/ct-agent/commits?sha=main&per_page=30' --jq 'first(.[] | select(.commit.verification.verified==true)) | .sha')"
-          if [ -n "$signed_sha" ]; then
-            sha="$signed_sha"
-            echo "using latest signed commit: $sha"
-          else
-            sha="$(gh api repos/scimbe/ct-agent/commits/main --jq '.sha')"
-            echo "no signed commit found in the last 30 -- falling back to HEAD: $sha"
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          tag="$(gh api repos/scimbe/ct-agent/releases/latest --jq '.tag_name')"
+          sha="$(gh api "repos/scimbe/ct-agent/commits/$tag" --jq '.sha')"
+          cd "$RUNNER_TEMP"
+          base="https://github.com/scimbe/ct-agent/releases/download/$tag"
+          curl -fsSL -O "$base/ct-agent-linux-x86_64" -O "$base/ct-agent-linux-x86_64.sha256"
+          sha256sum -c ct-agent-linux-x86_64.sha256
+          sum="$(sha256sum ct-agent-linux-x86_64 | cut -d' ' -f1)"
+          printf 'tag=%s\nsha=%s\nsum=%s\n' "$tag" "$sha" "$sum" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Check if the pin actually changed
-        id: diff
-        run: |
-          current="$(sed -n 's/^CT_AGENT_REF="\${CT_AGENT_REF:-\([0-9a-f]\{40\}\)}".*/\1/p' build-wasm.sh)"
-          echo "current=$current"
-          echo "changed=$([ "$current" != "${{ steps.latest.outputs.sha }}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
       - name: Bump the pins
-        if: steps.diff.outputs.changed == 'true'
+        id: diff
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+          SHA: ${{ steps.latest.outputs.sha }}
+          SUM: ${{ steps.latest.outputs.sum }}
         run: |
-          sed -i "s/^ARG CT_AGENT_REF=.*/ARG CT_AGENT_REF=${{ steps.latest.outputs.sha }}/" Agent.Dockerfile
-          sed -i "s/CT_AGENT_REF:-[0-9a-f]\{40\}/CT_AGENT_REF:-${{ steps.latest.outputs.sha }}/" compose.webconference-demo.yml compose.webconference-demo.selfservice.yml build-wasm.sh
+          scripts/bump-ct-agent.sh "$TAG" "$SHA" "$SUM"
+          node --test test/pins.test.mjs
+          echo "changed=$(git diff --quiet && echo false || echo true)" >> "$GITHUB_OUTPUT"
 
-      - name: Verify -- wasm build against the new commit
+      - name: Verify -- wasm build of the new release
         if: steps.diff.outputs.changed == 'true'
         run: ./build-wasm.sh
 
@@ -101,12 +78,11 @@ jobs:
         # workflow's own contents/pull-requests write token.
         uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6.1.0
         with:
-          commit-message: "chore(deps): bump pinned ct-agent to ${{ steps.latest.outputs.sha }}"
-          title: "chore(deps): bump pinned ct-agent to ${{ steps.latest.outputs.sha }}"
+          commit-message: "chore(deps): bump pinned ct-agent to ${{ steps.latest.outputs.tag }}"
+          title: "chore(deps): bump pinned ct-agent to ${{ steps.latest.outputs.tag }}"
           body: |
-            Automated: scimbe/ct-agent's `main` moved to
-            https://github.com/scimbe/ct-agent/commit/${{ steps.latest.outputs.sha }}
-            since the last bump. The wasm build (ct-agent-wasm, `wasm/` in that repo)
+            Automated: https://github.com/scimbe/ct-agent/releases/tag/${{ steps.latest.outputs.tag }}
+            (commit ${{ steps.latest.outputs.sha }}). The wasm build (ct-agent-wasm, `wasm/` in that repo)
             was verified against it BEFORE this PR was opened (see the workflow run).
 
             Review before merging -- this pin flows straight into the live

@@ -21,8 +21,12 @@
 // simulation layered on top.
 
 import init, * as wasm from './pkg/ct_agent_wasm.js';
+import { t, applyTexts } from './texts.js';
 import { ChatStore } from './chatStore.js';
 import { MAX_MAIL_BYTES } from './mailbox.js';
+import { noiseHandshake, onPeerNote, signAs, takeNote } from './peer-keys.js';
+import { peerNoteText } from './messenger-ui.js';
+import { kidMode } from './kid-store.js';
 import { openStickerPicker } from './stickers.js';
 import { openChatCamera } from './chat-camera.js';
 import {
@@ -50,14 +54,13 @@ import {
   pairingKeyPair,
   pairingSharedKey,
   pairingEncrypt,
+  pairingCodeFor,
 } from './pairing.js';
 import {
   writeFramed,
-  readFramed,
   closeAfterFlush,
   joinChannel,
   withTimeout,
-  CHANNEL_OPEN_TIMEOUT_MS,
   WASM_INIT_TIMEOUT_MS,
 } from './call-transport-shared.js';
 import { keycloakAdminConsoleLink } from './access-requests.js';
@@ -94,8 +97,10 @@ import {
   myIdentity,
   refreshContacts,
   setOnlyAcceptFromContacts,
-  showContactActions, filterContacts,
+  showContactActions, filterContacts, nameMapFor,
 } from './contacts.js';
+
+applyTexts();
 
 // CADS-webconference-demo#38 (finding 6): a closed tab/navigation away from
 // an active call previously sent no 'bye' at all -- the peer only learned
@@ -187,6 +192,9 @@ setupDeviceList();
 
 logoutLink.addEventListener('click', async (ev) => {
   ev.preventDefault();
+  if (!await showConfirmOverlay({
+    title: t('Log out?'), body: t('The chats and contacts on this device will be gone for good.'), confirmLabel: t('Log out'),
+  })) return;
   // A third piece, found by testing the full flow end-to-end: even once
   // both server-side sessions are genuinely gone (confirmed -- /api/whoami
   // correctly stops returning an email), runIdentityScreen()'s own
@@ -247,10 +255,9 @@ logoutLink.addEventListener('click', async (ev) => {
 // yet" dialog, sharing the same #confirm-overlay markup/helper.
 document.getElementById('forget-identity-btn')?.addEventListener('click', async () => {
   const ok = await showConfirmOverlay({
-    title: 'Forget this identity?',
-    body: `Forget this identity (${myEmail || 'this browser\'s current identity'})? Its local chat history becomes permanently unreadable here. You'll stay signed in and can create or switch to a different identity.`,
-    confirmLabel: 'Forget identity',
-    cancelLabel: 'Cancel',
+    title: t('Forget this identity?'),
+    body: t('The chats of {email} on this device can never be read again. You stay signed in and start anew here.', { email: myEmail || '' }),
+    confirmLabel: t('Forget identity'),
   });
   if (!ok) return;
   forgetIdentityKeys(myEmail);
@@ -267,26 +274,26 @@ document.getElementById('pair-device-btn')?.addEventListener('click', async () =
   // confirm/cancel dialog, not a form). The alert()s below it, which ARE
   // just a message + OK, are converted to showAlertOverlay for the same
   // reason as loadOrPairIdentity's own confirm()->showConfirmOverlay fix.
-  const code = (prompt('Enter the pairing code shown on the new device:') || '').trim().toUpperCase();
+  const code = (prompt(t('Enter the pairing code shown on the new device:')) || '').replace(/\s/g, '').toUpperCase();
   if (!code) return;
+  const failed = (why, body) => { log(`pairing: ${why}`); return showAlertOverlay({ title: t('That did not work'), body }); };
+  const checkCode = t('Please check the code and try again.');
   try {
     const lookup = await api(`/pair/lookup?code=${encodeURIComponent(code)}`);
-    if (lookup.error) {
-      await showAlertOverlay({ title: 'Pairing failed', body: lookup.error });
-      return;
+    if (lookup.error) return await failed(lookup.error, checkCode);
+    // The code is made from the new device's key: with another one the account would go to whoever put it there.
+    if (await pairingCodeFor(lookup.tempPubKeyJwk, myIdentity.email) !== code) {
+      return await failed('the key does not belong to the code', t('Please close and open the app on both devices and try again.'));
     }
     const keyPair = await pairingKeyPair();
     const myPubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
     const sharedKey = await pairingSharedKey(keyPair.privateKey, myPubJwk, lookup.tempPubKeyJwk, code, 'encrypt');
     const { iv, ciphertext } = await pairingEncrypt(sharedKey, myIdentity);
     const resp = await api('/pair/deliver', { body: { code, oldDevicePubKeyJwk: myPubJwk, iv, ciphertext } });
-    if (resp.error) {
-      await showAlertOverlay({ title: 'Pairing failed', body: resp.error });
-      return;
-    }
-    await showAlertOverlay({ title: 'Paired', body: 'The other device should finish connecting within a few seconds.' });
+    if (resp.error) return await failed(resp.error, checkCode);
+    await showAlertOverlay({ title: t('Done!'), body: t('The other device is ready in a few seconds.') });
   } catch (e) {
-    await showAlertOverlay({ title: 'Pairing failed', body: e.message || String(e) });
+    await failed(e.message || String(e), checkCode);
   }
 });
 
@@ -308,14 +315,14 @@ accessRemoveForm.addEventListener('submit', async (ev) => {
   // Normalizing here too, consistently.
   const email = accessRemoveEmail.value.trim().toLowerCase();
   if (!email) return;
-  if (!isValidEmail(email)) return setAccessNote('error', `"${email}" doesn't look like a valid email address.`);
+  if (!isValidEmail(email)) return setAccessNote('error', t('{email} is not a valid e-mail address.', { email }));
   accessRemoveConsoleLink.hidden = true;
-  setAccessNote('info', `Revoking access for ${email}…`);
+  setAccessNote('info', t('Revoking access for {email}…', { email }));
   // CADS-webconference-demo#9/#10: no callerEmail to send -- the bridge
   // derives the admin check from X-Gate-Email itself now, same as
   // /api/is-admin (#46) and approve/decline (#41).
   const resp = await api('/allowlist/remove', { body: { email } });
-  if (resp.error) return setAccessNote('error', `Couldn't revoke access: ${resp.error}`);
+  if (resp.error) { log(`allowlist/remove: ${resp.error}`); return setAccessNote('error', t('The access could not be revoked. Please try again later.')); }
   // Revoking someone's login is also "I don't want to hear from them" --
   // fold in the same local block+remove-from-contacts side effects the
   // conversation-header Block button applies, so the two paths agree.
@@ -323,7 +330,7 @@ accessRemoveForm.addEventListener('submit', async (ev) => {
   myContacts.remove(email);
   renderBlockedList();
   refreshContacts();
-  setAccessNote('ok', `${email} can no longer log in, and has been added to your Blocked list.`);
+  setAccessNote('ok', t('{email} can no longer sign in and is now in your Blocked list.', { email }));
   accessRemoveConsoleLink.href = keycloakAdminConsoleLink(email);
   accessRemoveConsoleLink.hidden = false;
   accessRemoveEmail.value = '';
@@ -338,7 +345,8 @@ msgMenuToggle.addEventListener('click', () => { msgMenu.hidden = !msgMenu.hidden
 document.getElementById('msg-menu-back').addEventListener('click', () => { msgMenu.hidden = true; });
 setupNavigation();
 document.addEventListener('click', (ev) => {
-  if (!msgMenu.hidden && !msgMenu.contains(ev.target) && ev.target !== msgMenuToggle) msgMenu.hidden = true;
+  // a question the menu itself asked is answered outside of it
+  if (!msgMenu.hidden && !msgMenu.contains(ev.target) && ev.target !== msgMenuToggle && !ev.target.closest('#confirm-overlay')) msgMenu.hidden = true;
 });
 // Adding a contact IS granting them access (see localSetFor's comment) --
 // one action, both effects: /api/allowlist/add (server-side, so they can
@@ -377,7 +385,7 @@ convTitle.addEventListener('click', () => { if (currentConversationEmail) showCo
 onHold(contactsList, 'li[data-email]', (li) => showContactActions(li.dataset.email));
 onHold(convMessages, '.chat-msg', (bubble) => {
   const text = bubble.querySelector('.text')?.textContent;
-  if (text) showActions(text, [{ icon: '📋', label: 'Copy', run: () => navigator.clipboard.writeText(text).catch((e) => log(`copy failed: ${e.message || e}`)) }]);
+  if (text) showActions(text, [{ icon: '📋', label: t('Copy'), run: () => navigator.clipboard.writeText(text).catch((e) => log(`copy failed: ${e.message || e}`)) }]);
 });
 onSwipe(document.querySelector('.msg-list-pane'), { left: () => tabRequests.click(), right: () => tabChats.click() });
 msgSearchInput.addEventListener('input', filterContacts);
@@ -409,9 +417,9 @@ msgAttachBtn.addEventListener('click', () => {
   const to = currentConversationEmail;
   if (!to) return;
   stickerPanel.hidden = true;
-  showActions('Send', [
-    { icon: '📷', label: 'Camera', run: () => openChatCamera((blob, name) => { if (dialerChatStore && myIdentity) sendMessage(myIdentity, to, { blob, name }); }) },
-    { icon: '📎', label: 'Attachment', run: () => msgAttachInput.click() },
+  showActions(t('Send'), [
+    { icon: '📷', label: t('Camera'), run: () => openChatCamera((blob, name) => { if (dialerChatStore && myIdentity) sendMessage(myIdentity, to, { blob, name }); }) },
+    { icon: '📎', label: t('Attachment'), run: () => msgAttachInput.click() },
   ]);
 });
 msgAttachInput.addEventListener('change', async () => {
@@ -419,7 +427,7 @@ msgAttachInput.addEventListener('change', async () => {
   msgAttachInput.value = ''; // let the same file be picked again later
   if (!file || !currentConversationEmail || !dialerChatStore || !myIdentity) return;
   if (file.size > MAX_MAIL_BYTES) {
-    setCallNote('warn', `"${file.name}" is ${formatFileSize(file.size)} -- the limit is ${formatFileSize(MAX_MAIL_BYTES)}.`);
+    setCallNote('warn', t('{name} is too large ({size}). At most {limit} can be sent.', { name: file.name, size: formatFileSize(file.size), limit: formatFileSize(MAX_MAIL_BYTES) }));
     return;
   }
   await sendMessage(myIdentity, currentConversationEmail, { blob: file, name: file.name });
@@ -502,10 +510,12 @@ async function run() {
   // begin with) or the rare sessionStorage-unavailable case
   // startCallFromIdentity's own try/catch already accounts for.
   let myEmailParam = params.get('myEmail');
-  let peerEmailParam = params.get('peerEmail');
+  let peerEmailParam = null; // never from the address: a link could claim to be somebody from the family
+  let startedHere = false;
   try {
     const stashed = JSON.parse(sessionStorage.getItem('ct-webconference-call-emails') || 'null');
     if (stashed) {
+      startedHere = true;
       sessionStorage.removeItem('ct-webconference-call-emails');
       if (stashed.myEmail) myEmailParam = stashed.myEmail;
       if (stashed.peerEmail) peerEmailParam = stashed.peerEmail;
@@ -544,6 +554,8 @@ async function run() {
     const identity = await loadOrCreateIdentity(myEmail, { requireExisting: true });
     holderPrivHex = identity.holderPriv;
     noisePrivHex = identity.noisePriv;
+    signAs(identity);
+    onPeerNote((contact) => { if (!kidMode()) addChatMessage(peerNoteText(takeNote(myEmail, contact), nameMapFor(myEmail).get(contact) || contact), 'system'); });
   }
   // Falls through here for a manually-built/CLI call link, which has no
   // myEmail to recover keys from locally and so still carries them in the
@@ -554,8 +566,16 @@ async function run() {
     location.replace(location.pathname); // not under the call's address: the Android app takes that for a running call
     return;
   }
+  // Everybody can send a link. Only a call started or accepted on this page may switch on camera and microphone unasked.
+  if (!startedHere) {
+    document.getElementById('boot-loading').hidden = true;
+    if (!await showConfirmOverlay({ title: t('Join this call?'), body: t('Your camera and microphone will be switched on.'), confirmLabel: t('Join') })) {
+      location.replace(location.pathname);
+      return;
+    }
+  }
   showCallScreen();
-  showConnecting(peerEmail);
+  showConnecting(peerEmail && (myEmail && nameMapFor(myEmail).get(peerEmail) || peerEmail));
   kidCallScreen(peerEmail, myEmail);
   reportCallWith(peerEmail);
   callStarted();
@@ -568,7 +588,7 @@ async function run() {
   };
   document.getElementById('transport-badge').textContent = transportMode === 'channel' ? 'direct-channel' : 'webrtc';
   document.getElementById('chat-transport-note').textContent =
-    transportMode === 'channel' ? '— tunneled through the same Noise_IK channel' : '— over a real WebRTC data channel';
+    t(transportMode === 'channel' ? '— tunneled through the same Noise_IK channel' : '— over a real WebRTC data channel');
 
   // Live-reported: see WASM_INIT_TIMEOUT_MS's own comment in
   // call-transport-shared.js -- a stalled (not errored) fetch here used to
@@ -583,22 +603,13 @@ async function run() {
 
   setStatus('noise-handshake');
   const isCaller = role === 'caller';
-  const hs = isCaller ? wasm.NoiseHandshake.newInitiator(noisePrivHex, peerNoiseHex) : wasm.NoiseHandshake.newResponder(noisePrivHex);
   // Live-reported: a hard page reload mid-call re-enters this function
   // fresh with the same call-screen URL params -- see joinChannel's own
   // comment (call-transport-shared.js) for the full root-cause detail.
   // These readFramed calls had no timeout override and silently inherited
   // the full 60s ambient STALL_TIMEOUT_MS meant for an ongoing call's
   // quiet periods, not a fresh setup attempt that should fail fast.
-  if (isCaller) {
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-  } else {
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-  }
-  if (!hs.isFinished()) throw new Error('Noise handshake did not finish after 2 messages');
-  const noiseTransport = hs.intoTransport();
+  const noiseTransport = await noiseHandshake(stream, { peerNoiseHex, noisePrivHex, isCaller, peerEmail });
   sayBye = () => {
     writeFramed(stream, noiseTransport.encrypt(transportMode === 'channel' ? new Uint8Array([TAG_BYE]) : wasm.encodeSignalBye()));
     closeAfterFlush(stream.ws);
@@ -643,14 +654,14 @@ run().catch((e) => {
   if (!callScreen.hidden) {
     // Trying again would not help: the grant is used up, and the page no longer knows who the call is with.
     callWentWrong(`could not start: ${safeMessage}`);
-    addChatMessage(`The call could not be connected (${safeMessage}).`, 'system');
+    addChatMessage(t('The call could not be connected.'), 'system');
     returnToDialerAfterHangup(2500);
     return;
   }
   if (setupScreen.hidden) {
     setupScreen.hidden = false;
     idEntry.hidden = true;
-    idVerifyErrorDetail.textContent = `couldn't start: ${safeMessage}`;
+    idVerifyErrorDetail.textContent = '';
     idVerifyError.hidden = false;
     idVerifyRetry.addEventListener('click', () => location.reload());
     // Live-reported: hanging up should always land back on the contacts
@@ -671,7 +682,7 @@ run().catch((e) => {
     const lastAutoRetryAt = Number(sessionStorage.getItem('ct-webconference-last-startup-retry') || 0);
     if (Date.now() - lastAutoRetryAt > AUTO_RETRY_WINDOW_MS) {
       sessionStorage.setItem('ct-webconference-last-startup-retry', String(Date.now()));
-      idVerifyErrorDetail.textContent += ' -- retrying automatically…';
+      idVerifyErrorDetail.textContent = t('Trying again…');
       setTimeout(() => location.reload(), 3000);
     }
   } else {

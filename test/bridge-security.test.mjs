@@ -35,19 +35,15 @@ test('identity checks: a gate-verified caller cannot claim a different email', a
   });
 });
 
-test('admin routes: grant fails closed when unconfigured, revoke stays permissive', async () => {
+test('admin routes: without a configured admin nobody is one', async () => {
   await withBridge({ WEBCONFERENCE_TUNNEL_ID: 't1' }, async (base) => {
     const add = await postJson(base, '/api/allowlist/add', { email: 'x@y.com' });
     assert.equal(add.status, 503); // WEBCONFERENCE_ADMIN_EMAILS unset -- grant-capability route fails closed, never even reaches the control plane
 
-    // Revoke stays permissive-when-unconfigured (demo-ergonomics default) --
-    // it gets PAST the admin gate instead of 403ing, and only then fails
-    // with 502 because this test has no real CT_PORTAL_SESSION_COOKIE/control
-    // plane configured. A regression here (the exact bug this fix caught --
-    // requireAdmin's permissive path returning a falsy '' instead of a
-    // truthy sentinel) would hang the request instead of ever responding.
-    const remove = await postJson(base, '/api/allowlist/remove', { email: 'x@y.com' });
-    assert.equal(remove.status, 502);
+    for (const route of ['/api/allowlist/remove', '/api/access-requests/approve', '/api/access-requests/decline']) {
+      assert.equal((await postJson(base, route, { email: 'x@y.com' }, { 'X-Gate-Email': 'me@x.com' })).status, 503, route);
+    }
+    assert.equal((await fetch(`${base}/api/access-requests`)).status, 503);
   });
 });
 

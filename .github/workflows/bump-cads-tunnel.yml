@@ -22,7 +22,11 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Pinned by commit like in bump-ct-agent.yml: this job has a write token. persist-credentials: false keeps that
+      # token out of .git/config, where the downloaded code tested below could read it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Resolve latest CADS-Tunnel tag
         id: latest
@@ -47,11 +51,11 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         run: |
           rm -f video-call-grant/Cargo.lock
-          docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim cargo test
+          docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd cargo test
 
       - name: Open PR if it changed and verification passed
         if: steps.diff.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6.1.0
         with:
           commit-message: "chore(deps): bump pinned CADS-Tunnel to ${{ steps.latest.outputs.tag }}"
           title: "chore(deps): bump pinned CADS-Tunnel to ${{ steps.latest.outputs.tag }}"

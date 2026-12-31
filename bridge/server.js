@@ -33,12 +33,15 @@ const http = require('http');
 const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { mediaFallbackDecision } = require('./media-fallback.js');
 const { createPush } = require('./push.js');
 const { createDevicePasses } = require('./device-passes.js');
 const { createMailbox, PART_BYTES } = require('./mailbox.js');
 const { createReports } = require('./reports.js');
+const { loadJson, saveJson, writesFailing } = require('./state-file.js');
+const { createSyncStore, mergeEntries, compactRow } = require('./sync-store.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
 // secrets (the operator key can mint grants for any channel; the OIDC
@@ -64,6 +67,37 @@ function readSecret(name) {
     }
   }
   return process.env[name];
+}
+
+// 1: a request without the login gate's X-Gate-Email acts as nobody. Otherwise the bridge believes the address a request
+// claims, which is only right for a demo without a login (see identityAllowed).
+const REQUIRE_LOGIN = process.env.WEBCONFERENCE_REQUIRE_LOGIN === '1';
+if (!REQUIRE_LOGIN) console.warn('bridge: WEBCONFERENCE_REQUIRE_LOGIN is not 1 -- whoever gets here without a login can act as any address');
+// CADS-webconference-demo#174: shared with the origin's Caddy, which sends it as X-Proxy-Secret. With it, X-Gate-Email
+// counts only on requests that really came through Caddy.
+const PROXY_SECRET = (readSecret('WEBCONFERENCE_PROXY_SECRET') || '').trim();
+if (!PROXY_SECRET && process.env.WEBCONFERENCE_PROXY_SECRET_FILE) {
+  console.error('bridge: WEBCONFERENCE_PROXY_SECRET_FILE is set but gives no secret');
+  process.exit(1);
+}
+
+// A key that came as a plain variable, as a file only this user can read: on a command line it would be in the process
+// list, and in the log whenever the helper fails. -> undefined if there is no key or no place for the file.
+let keyDir;
+function privateKeyFile(name, key) {
+  if (!key) return undefined;
+  try {
+    if (!keyDir) {
+      keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-key-')); // 0700
+      process.on('exit', () => fs.rmSync(keyDir, { recursive: true, force: true }));
+    }
+    const file = path.join(keyDir, name);
+    fs.writeFileSync(file, key, { mode: 0o600 });
+    return file;
+  } catch (e) {
+    console.error(`bridge: no private file for the ${name} key (${e.code}) -- it is passed on the command line`);
+    return undefined;
+  }
 }
 
 const LISTEN = process.env.WEBCONFERENCE_BRIDGE_LISTEN || '0.0.0.0:8791';
@@ -94,9 +128,8 @@ const OPERATOR_KEY = readSecret('CT_CHANNEL_OPERATOR_KEY'); // 64-hex private ke
 // OPERATOR_KEY above so mintGrants can hand the CHILD the file path
 // itself (via ct-video-call-grant's own --operator-private-file, which
 // reads it in-process) instead of the key value, whenever a file backs
-// it. Falls back to the inline form only when no _FILE is configured --
-// unavoidable without one, same as before this fix.
-const OPERATOR_KEY_FILE = process.env.CT_CHANNEL_OPERATOR_KEY_FILE;
+// it. Without a _FILE the key goes into a file of our own, see privateKeyFile.
+const OPERATOR_KEY_FILE = process.env.CT_CHANNEL_OPERATOR_KEY_FILE || privateKeyFile('operator', OPERATOR_KEY);
 const GRANT_BIN = process.env.CT_VIDEO_CALL_GRANT_BIN || '/usr/local/bin/ct-video-call-grant';
 // This tunnel's own portal id (the UUID-ish string in /portal/tunnels/:id/...),
 // needed only for the login-allowlist add/remove proxy below -- optional
@@ -134,44 +167,16 @@ const ICE_OUTCOME_LATENCY_CAP = 500;
 const iceOutcomeLatenciesMs = [];
 
 // Who's allowed to revoke someone else's login access. Comma-separated,
-// case-insensitive. Empty (unset) preserves the previous behaviour -- any
-// gate-verified caller can revoke -- with a startup warning, so an operator
-// who deploys without setting this doesn't get silently locked out of their
-// own admin panel; setting it is what actually turns the gate on.
-// Caller identity here is client-asserted (a `callerEmail` field in the
-// request body), same trust level as every other email this bridge accepts
-// (e.g. /register's own caller-supplied email) -- not cryptographically
-// verified against the gate's session. A real guarantee would need the
-// frontend to forward its Keycloak ID token for this bridge to verify, which
-// is a larger change; this at least closes the "any script that can reach
-// the API can revoke anyone" gap for the common case.
+// case-insensitive. Empty (unset): nobody, every admin route answers 503 (see
+// requireAdmin). The caller is whoever the login gate verified.
 const ADMIN_EMAILS = new Set(
   (process.env.WEBCONFERENCE_ADMIN_EMAILS || '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean)
 );
-// CADS-webconference-demo#76: this warning previously named only
-// /api/allowlist/remove -- but the SAME empty-ADMIN_EMAILS short-circuit
-// (`ADMIN_EMAILS.size > 0 && !ADMIN_EMAILS.has(caller)` evaluating to
-// false) also opens /api/allowlist/add, GET /api/access-requests, and
-// /api/access-requests/approve|decline to any gate-admitted caller, not
-// just the one revoke-capability endpoint the old message called out.
-// approve and allowlist/add are GRANT-capability endpoints (they add an
-// arbitrary account to the tunnel's login allow-list -- the exact #10
-// escalation) -- materially worse than the revoke/read endpoints the old
-// warning implied was the whole exposure. Those two now fail closed
-// below regardless of this warning; this expanded message covers what's
-// still open (GET/decline/remove) plus documents the change.
 if (ADMIN_EMAILS.size === 0) {
-  console.warn(
-    'bridge: WEBCONFERENCE_ADMIN_EMAILS not set -- GET /api/access-requests, ' +
-      '/api/access-requests/decline, and /api/allowlist/remove are open to any ' +
-      'gate-admitted caller (read pending requesters\' emails / revoke anyone\'s ' +
-      'access). /api/access-requests/approve and /api/allowlist/add -- which GRANT ' +
-      'tunnel access to an arbitrary account -- now fail closed (503) instead of ' +
-      'also being open; set WEBCONFERENCE_ADMIN_EMAILS to restore them.'
-  );
+  console.warn('bridge: WEBCONFERENCE_ADMIN_EMAILS not set -- nobody can admit or remove people (/api/access-requests, /api/allowlist answer 503)');
 }
 
 if (!OPERATOR_KEY || !/^[0-9a-f]{64}$/i.test(OPERATOR_KEY)) {
@@ -225,26 +230,22 @@ function assertStateDirWritable(file, what) {
 const accessRequests = new Map();
 const ACCESS_REQUESTS_FILE = process.env.WEBCONFERENCE_ACCESS_REQUESTS_FILE || './access-requests.json';
 assertStateDirWritable(ACCESS_REQUESTS_FILE, 'access requests');
-try {
-  const raw = fs.readFileSync(ACCESS_REQUESTS_FILE, 'utf8');
-  for (const entry of JSON.parse(raw)) {
-    if (entry && typeof entry.email === 'string') accessRequests.set(entry.email.toLowerCase(), entry);
-  }
-  console.log(`loaded ${accessRequests.size} pending access request(s) from ${ACCESS_REQUESTS_FILE}`);
-} catch (e) {
-  if (e.code !== 'ENOENT') console.log(`could not load ${ACCESS_REQUESTS_FILE}: ${e.message} -- starting with no pending requests`);
+for (const entry of loadJson(ACCESS_REQUESTS_FILE, Array.isArray) || []) {
+  if (entry && typeof entry.email === 'string') accessRequests.set(entry.email.toLowerCase(), entry);
 }
+console.log(`loaded ${accessRequests.size} pending access request(s) from ${ACCESS_REQUESTS_FILE}`);
 function persistAccessRequests() {
-  // Atomic write (tmp file + rename) so a crash mid-write can't leave
-  // ACCESS_REQUESTS_FILE truncated/corrupted -- the rename is a single
-  // filesystem operation, never a partially-written target file.
-  const tmp = `${ACCESS_REQUESTS_FILE}.tmp-${process.pid}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify([...accessRequests.values()]));
-    fs.renameSync(tmp, ACCESS_REQUESTS_FILE);
+    saveJson(ACCESS_REQUESTS_FILE, [...accessRequests.values()]);
   } catch (e) {
     console.log(`could not persist access requests to ${ACCESS_REQUESTS_FILE}: ${e.message}`);
   }
+}
+const ACCESS_REQUEST_STALE_MS = 14 * 24 * 60 * 60 * 1000;
+function pruneAccessRequests() {
+  const before = accessRequests.size;
+  for (const [key, r] of accessRequests) if (Date.now() - r.createdAt > ACCESS_REQUEST_STALE_MS) accessRequests.delete(key);
+  if (accessRequests.size !== before) persistAccessRequests();
 }
 
 // CADS-webconference-demo#87/#88: cross-device sync store. email (lowercased)
@@ -268,9 +269,9 @@ function persistAccessRequests() {
 // (out of scope for this pass -- lower-stakes personal labels, not access-
 // or security-relevant like contacts/blocklist; flagged in the completion
 // comment, not silently dropped).
-const syncStore = new Map();
 const SYNC_STORE_FILE = process.env.WEBCONFERENCE_SYNC_STORE_FILE || './sync-store.json';
 assertStateDirWritable(SYNC_STORE_FILE, 'the sync store');
+assertStateDirWritable(path.join(`${SYNC_STORE_FILE}.d`, 'x'), 'the sync store'); // where sync-store.js keeps the accounts
 // CADS-webconference-demo#77's own precedent: unbounded per-identity growth
 // here is the exact same shared-storage-exhaustion shape that issue fixed
 // client-side -- bounding it server-side too, FIFO-pruned oldest-revision-
@@ -283,65 +284,13 @@ const MAX_SYNC_MESSAGES_PER_IDENTITY = 20_000;
 // below) rather than re-serializing the whole array on every push just to
 // check it.
 const MAX_SYNC_BYTES_PER_IDENTITY = 100 * 1024 * 1024; // 100MB of JSON-encoded message rows
-try {
-  const raw = fs.readFileSync(SYNC_STORE_FILE, 'utf8');
-  for (const [email, state] of Object.entries(JSON.parse(raw))) {
-    state.approxMessageBytes = state.messages.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
-    syncStore.set(email, state);
-  }
-  console.log(`loaded sync state for ${syncStore.size} identit(y/ies) from ${SYNC_STORE_FILE}`);
-} catch (e) {
-  if (e.code !== 'ENOENT') console.log(`could not load ${SYNC_STORE_FILE}: ${e.message} -- starting with no sync state`);
-}
-// CADS-webconference-demo#160: this used to run synchronously (writeFileSync,
-// the whole store, for every identity) on EVERY /sync/push -- including each
-// individual chunk of a large file's chunked upload (sync.js's own
-// pushChunkedRow sends one /sync/push PER CHUNK, so a single big attachment
-// could mean thousands of full-store rewrites in a row). Debounced instead:
-// a push just marks the store dirty and schedules one write a short delay
-// later, coalescing a burst of pushes (the common case) into a single
-// rewrite; a process exit still flushes any pending write first.
-let persistTimer = null;
-let persistDirty = false;
-function writeSyncStoreNow() {
-  persistDirty = false;
-  const tmp = `${SYNC_STORE_FILE}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(syncStore), (k, v) => (k === 'approxMessageBytes' ? undefined : v)));
-    fs.renameSync(tmp, SYNC_STORE_FILE);
-  } catch (e) {
-    console.log(`could not persist sync store to ${SYNC_STORE_FILE}: ${e.message}`);
-  }
-}
-const SYNC_STORE_PERSIST_DEBOUNCE_MS = 2000;
-function persistSyncStore() {
-  persistDirty = true;
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    if (persistDirty) writeSyncStoreNow();
-  }, SYNC_STORE_PERSIST_DEBOUNCE_MS);
-  persistTimer.unref?.();
-}
-process.on('exit', () => {
-  if (persistDirty) writeSyncStoreNow();
-});
-// The 'exit' handler above only covers process.exit()/natural event-loop-
-// empty exits -- a SIGTERM (what `docker stop`/a container orchestrator
-// sends, and what start-webconference-on-boot.sh's own force-recreate-on-
-// every-boot ultimately triggers) has no listener installed by default,
-// so Node's default action terminates the process immediately WITHOUT
-// emitting 'exit' at all -- confirmed live: without this, up to
-// SYNC_STORE_PERSIST_DEBOUNCE_MS worth of pushes could be silently lost on
-// every single graceful restart, a real regression the debounce above
-// would otherwise introduce. SIGINT (Ctrl+C, local/manual runs) gets the
-// same treatment for the same reason.
-for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => {
-    if (persistDirty) writeSyncStoreNow();
-    process.exit(0);
-  });
-}
+const syncStore = createSyncStore({ file: SYNC_STORE_FILE });
+console.log(`loaded sync state for ${syncStore.size} identit(y/ies)`);
+// CADS-webconference-demo#160: pushes are written a moment later and together (sync-store.js), so what is still waiting
+// has to be flushed before the process ends. SIGTERM (`docker stop`, every redeploy) and SIGINT end it without an 'exit'
+// event unless there is a listener.
+process.on('exit', () => syncStore.flush());
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 
 // Push devices of the Android family app -- see push.js. Off without a service account.
 const PUSH_DEVICES_FILE = process.env.WEBCONFERENCE_PUSH_DEVICES_FILE || './push-devices.json';
@@ -374,10 +323,13 @@ function announceMail(from, to) {
 }
 
 // A lost device must go silent as well: no more pushes with callers' names, no open presence socket.
-function revokeDevicePasses(match) {
+// lost: it was locked, not just signed out or in again by its owner, so its key is retired too.
+function revokeDevicePasses(match, { lost = false } = {}) {
+  const locked = [];
   try {
     return devicePasses.revoke((pass) => {
       if (!match(pass)) return false;
+      locked.push(pass);
       push.dropPass(pass.id);
       const socket = wsClients.get(pass.email);
       if (socket?.devicePassId === pass.id) socket.destroy();
@@ -386,6 +338,9 @@ function revokeDevicePasses(match) {
   } catch (e) {
     console.error(`bridge: could not persist a device pass revocation: ${e.message}`);
     return null;
+  } finally {
+    const active = new Set(devicePasses.list().map((p) => p.id));
+    if (lost) for (const pass of locked) mailbox.dropPass(pass.email, pass.id, (id) => active.has(id));
   }
 }
 // Shorter than CALL_TTL_MS: a wake-up that arrives later could no longer be answered in time.
@@ -399,15 +354,6 @@ function pushRingingOver(call, missed = false) {
   void push.send(call.calleeEmail, call.calleeHolderPub, { type: 'end', callId: call.callId, ...news }, missed ? MAIL_PUSH_TTL_S : PUSH_CALL_TTL_S);
 }
 
-function getSyncState(email) {
-  let state = syncStore.get(email);
-  if (!state) {
-    state = { nextRevision: 1, messages: [], contacts: { entries: {} }, blocked: { entries: {} }, approxMessageBytes: 0 };
-    syncStore.set(email, state);
-  }
-  return state;
-}
-
 // CADS-webconference-demo#87: a single message row's ciphertext (JSON-
 // array-encoded, ~3.5-4x the raw bytes -- see sync.js's own comment) can
 // exceed MAX_BODY_BYTES on its own for a real file/image attachment, even
@@ -415,7 +361,7 @@ function getSyncState(email) {
 // client now splits an oversized row's ciphertext into fixed-size chunks
 // (sync.js's SYNC_CIPHERTEXT_CHUNK_BYTES) sent as separate /sync/push
 // calls; this reassembles them here, in memory only -- deliberately NOT
-// part of `syncStore`/persistSyncStore, since a partial (possibly
+// part of `syncStore`, since a partial (possibly
 // abandoned) upload is exactly the kind of transient state that has no
 // business surviving a restart or bloating the on-disk store.
 // Key: `${email}:${conversation}:${seq}:${from}` -- flat rather than
@@ -459,23 +405,12 @@ function pendingChunkKeysFor(email) {
 // MAX_SYNC_BYTES_PER_IDENTITY -- cheap even for a very large, long-lived
 // store.
 function pushSyncMessageRow(state, row) {
-  state.messages.push(row);
+  state.messages.push(compactRow(row));
   state.approxMessageBytes += JSON.stringify(row).length;
 }
 function popOldestSyncMessageRow(state) {
   const [row] = state.messages.splice(0, 1);
   if (row) state.approxMessageBytes -= JSON.stringify(row).length;
-}
-// Last-write-wins merge, identical rule to app.js's localSetFor.merge() --
-// the server has to converge on the SAME result the client would reach
-// merging the same two states, or a client that trusts the server's
-// response and a client that merged two peers directly could permanently
-// disagree.
-function mergeEntries(local, remote) {
-  for (const [email, r] of Object.entries(remote || {})) {
-    const l = local[email];
-    if (!l || r.ts > l.ts) local[email] = r;
-  }
 }
 
 // CADS-webconference-demo#87: live device-pairing relay. Honest scoping
@@ -539,7 +474,7 @@ const pairingRateLimited = makeRateLimiter(20, 5 * 60 * 1000);
 // this whole feature is already in-memory-only per the comment above) plus
 // a hard ceiling on total pending requests, so flooding this can't grow
 // memory or spam the admin panel unbounded.
-const ACCESS_REQUEST_RATE_LIMIT = 5; // per IP, per window
+const ACCESS_REQUEST_RATE_LIMIT = 30; // new addresses per window; through the tunnel everybody comes from the same IP
 const ACCESS_REQUEST_RATE_WINDOW_MS = 10 * 60 * 1000;
 const ACCESS_REQUEST_MAX_PENDING = 200;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -783,7 +718,12 @@ function isOnline(entry, email) {
   return !!sock && !sock.destroyed && Date.now() - sock._wsLastPong < WS_PONG_TIMEOUT_MS;
 }
 
+const CALL_GRANT_TTL_SECS = 4 * 3600; // a reconnect joins with the call's first grant, so it has to outlast long calls
 function mintGrants(holderAPub, holderBPub) {
+  const operatorArgs = OPERATOR_KEY_FILE ? ['--operator-private-file', OPERATOR_KEY_FILE] : ['--operator-private', OPERATOR_KEY];
+  return runGrantBin(holderAPub, holderBPub, operatorArgs, CALL_GRANT_TTL_SECS);
+}
+function runGrantBin(holderAPub, holderBPub, operatorArgs, ttlSecs) {
   return new Promise((resolve, reject) => {
     // CADS-webconference-demo#12: no timeout meant a hung/misbehaving
     // ct-video-call-grant process left this request (and the caller
@@ -798,9 +738,9 @@ function mintGrants(holderAPub, holderBPub) {
     // CADS-webconference-demo#30: --operator-private-file (read by the child
     // itself) when a file backs the key, so it never appears on this argv at
     // all -- see OPERATOR_KEY_FILE's own comment above for why.
-    const operatorArgs = OPERATOR_KEY_FILE ? ['--operator-private-file', OPERATOR_KEY_FILE] : ['--operator-private', OPERATOR_KEY];
-    execFile(GRANT_BIN, [holderAPub, holderBPub, ...operatorArgs, '--ttl-secs', '3600'], { timeout: 10_000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err) return reject(err);
+    execFile(GRANT_BIN, [holderAPub, holderBPub, ...operatorArgs, '--ttl-secs', String(ttlSecs)], { timeout: 10_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      // Never pass `err` on: its message, cmd and spawnargs carry the command line, which may hold the operator key.
+      if (err) return reject(new Error(`code=${err.code} signal=${err.signal} killed=${err.killed} ${String(stderr).replaceAll(operatorArgs[1], '<key>').slice(0, 500)}`));
       const out = {};
       for (const line of stdout.trim().split('\n')) {
         const idx = line.indexOf('=');
@@ -808,7 +748,7 @@ function mintGrants(holderAPub, holderBPub) {
         out[line.slice(0, idx)] = line.slice(idx + 1);
       }
       if (!out.channel_id_hex || !out.grant_a_hex || !out.grant_b_hex) {
-        return reject(new Error(`unexpected ct-video-call-grant output: ${stdout}`));
+        return reject(new Error('unexpected ct-video-call-grant output')); // not the output itself: it holds grants
       }
       resolve({ channel: out.channel_id_hex, grantA: out.grant_a_hex, grantB: out.grant_b_hex, operatorPub: out.operator_public_hex });
     });
@@ -827,6 +767,7 @@ const OIDC_CLIENT_ID = process.env.CT_OIDC_CLIENT_ID;
 const OIDC_CLIENT_SECRET = readSecret('CT_OIDC_CLIENT_SECRET');
 const OIDC_TOKEN_URL = process.env.CT_OIDC_TOKEN_URL || 'https://auth.bunsenbrenner.org/realms/ct-demo/protocol/openid-connect/token';
 
+const CP_TIMEOUT_MS = 10_000; // CADS-webconference-demo#170: a control plane that hangs must not hang the calls
 let cachedToken = null; // { value, expiresAt } -- expiresAt in epoch ms
 async function getBearerToken() {
   if (!OIDC_CLIENT_ID || !OIDC_CLIENT_SECRET) return null;
@@ -837,6 +778,7 @@ async function getBearerToken() {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ grant_type: 'client_credentials', client_id: OIDC_CLIENT_ID, client_secret: OIDC_CLIENT_SECRET }).toString(),
+    signal: AbortSignal.timeout(CP_TIMEOUT_MS),
   });
   if (!resp.ok) {
     console.error(`bridge: service-account token exchange failed: ${resp.status} ${await resp.text().catch(() => '')}`);
@@ -854,7 +796,7 @@ async function cpFetch(path, body) {
   const headers = { 'content-type': 'application/json' };
   if (token) headers['authorization'] = `Bearer ${token}`;
   else if (sessionCookie) headers['cookie'] = `ct_portal_session=${sessionCookie}`;
-  const resp = await fetch(`${CP_URL}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  const resp = await fetch(`${CP_URL}${path}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(CP_TIMEOUT_MS) });
   return { status: resp.status, text: await resp.text().catch(() => '') };
 }
 
@@ -900,6 +842,7 @@ async function cpFetchForm(path, fields) {
     headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: `ct_portal_session=${sessionCookie}` },
     body: new URLSearchParams(fields).toString(),
     redirect: 'manual',
+    signal: AbortSignal.timeout(CP_TIMEOUT_MS),
   });
   if (resp.status >= 300 && resp.status < 400) {
     const location = resp.headers.get('location');
@@ -918,27 +861,15 @@ async function cpFetchForm(path, fields) {
 // check two different ways (gateVerifiedEmail(req) || '' here now, vs the
 // equivalent-in-practice-but-drift-prone raw
 // (req.headers['x-gate-email'] || '').trim().toLowerCase() some of them
-// used before this) and two different policies -- fail-closed (503) for
-// the two GRANT-capability routes (#76's own reasoning: granting tunnel
-// access is worth requiring real admin config for), fail-open on an empty
-// ADMIN_EMAILS for the three read/revoke ones (kept permissive for the
-// same demo-ergonomics reason #10's own fix originally allowed). One place
-// to change either policy now; sends the response itself and returns null
+// used before this). One place now, and one policy: without a configured
+// admin nobody is one. Sends the response itself and returns null
 // on failure so a call site's own `if (!requireAdmin(...)) return;` reads
 // the same as every other early-return guard in this file.
-function requireAdmin(req, res, { failClosed = false } = {}) {
+function requireAdmin(req, res) {
   const caller = gateVerifiedEmail(req) || '';
   if (ADMIN_EMAILS.size === 0) {
-    if (failClosed) {
-      json(res, 503, { error: 'admin not configured (WEBCONFERENCE_ADMIN_EMAILS unset) -- cannot grant tunnel access without a configured admin' });
-      return null;
-    }
-    // Permissive-when-unconfigured: a truthy sentinel, NOT `caller` itself
-    // -- `caller` is '' (falsy) whenever there's no gate-verified identity
-    // at all, which every call site's own `if (!requireAdmin(...)) return;`
-    // would then misread as failure, early-returning without this function
-    // having sent any response -- the request would simply hang forever.
-    return true;
+    json(res, 503, { error: 'admin not configured (WEBCONFERENCE_ADMIN_EMAILS unset)' });
+    return null;
   }
   if (!ADMIN_EMAILS.has(caller)) {
     json(res, 403, { error: 'admin only' });
@@ -970,7 +901,20 @@ async function allowlistRemove(email) {
 // pretending the channel is usable.
 async function tryRegister(call) {
   if (!call.callerAttest || !call.calleeAttest) return; // wait for both sides
+  // Somebody hung up, maybe while the control plane was answering: that stands, nobody may join an empty call.
+  const over = () => ['cancelled', 'declined'].includes(call.status.state);
+  if (over()) return;
+  try {
+    await register(call, over);
+  } catch (e) {
+    if (over()) return;
+    call.status = { state: 'pending_core_credential', detail: `control plane: ${e.message}`.slice(0, 300) };
+    console.error(`bridge: channel registration failed for ${call.channel}: ${call.status.detail}`);
+  }
+}
+async function register(call, over) {
   const reg = await cpFetch('/me/channels', { channel: call.channel, operator_pubkey: call.operatorPub });
+  if (over()) return;
   if (reg.status !== 200) {
     call.status = { state: 'pending_core_credential', detail: `POST /me/channels -> ${reg.status} ${reg.text}`.slice(0, 300) };
     console.error(`bridge: channel registration failed for ${call.channel}: ${call.status.detail}`);
@@ -978,6 +922,7 @@ async function tryRegister(call) {
   }
   const memA = await cpFetch(`/me/channels/${call.channel}/members`, call.callerAttest);
   const memB = await cpFetch(`/me/channels/${call.channel}/members`, call.calleeAttest);
+  if (over()) return;
   if (memA.status !== 200 || memB.status !== 200) {
     call.status = {
       state: 'pending_core_credential',
@@ -1014,7 +959,7 @@ function json(res, code, obj) {
 const MAX_BODY_BYTES = 65_536;
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let data = '';
+    const parts = []; // decoded in one go: a chunk may end in the middle of a letter
     let bytes = 0;
     let rejected = false;
     req.on('data', (c) => {
@@ -1030,14 +975,15 @@ function readBody(req) {
         // and let the connection wind down normally once the client
         // finishes sending (or times out on its own) -- the memory-growth
         // concern this cap exists for is already fully addressed by no
-        // longer appending to `data`.
+        // longer collecting them.
         reject(new Error('request body too large'));
         return;
       }
-      data += c;
+      parts.push(c);
     });
     req.on('end', () => {
       if (rejected) return; // already settled via the reject() above
+      const data = Buffer.concat(parts).toString('utf8');
       try {
         resolve(data ? JSON.parse(data) : {});
       } catch (e) {
@@ -1149,14 +1095,16 @@ setInterval(sweepExpired, 10_000).unref();
 // breaking the free-text/testing fallback the app is also built to
 // support. A tunnel operator who wants the stronger guarantee everywhere
 // enables gate enforcement for that tunnel; that's an existing per-tunnel
-// setting, not something this bridge can force from here.
+// setting. WEBCONFERENCE_REQUIRE_LOGIN=1 is this bridge's side of it: then a
+// missing header is refused, so a gate that is off or answers without a name
+// cannot open everybody's account.
 function gateVerifiedEmail(req) {
   const email = req.headers['x-gate-email'];
   return email ? email.trim().toLowerCase() : null;
 }
 function identityAllowed(req, claimedEmail) {
   const verified = gateVerifiedEmail(req);
-  if (!verified) return true; // can't verify -- don't block (see comment above)
+  if (!verified) return !REQUIRE_LOGIN; // can't verify -- see comment above
   return verified === (claimedEmail || '').trim().toLowerCase();
 }
 
@@ -1172,7 +1120,7 @@ function identityAllowed(req, claimedEmail) {
 // this call ('caller'/'callee'), or 'none' if they're neither.
 function participantRole(req, call) {
   const verified = gateVerifiedEmail(req);
-  if (!verified) return null;
+  if (!verified) return REQUIRE_LOGIN ? 'none' : null;
   if (verified === (call.callerEmail || '').toLowerCase()) return 'caller';
   if (verified === (call.calleeEmail || '').toLowerCase()) return 'callee';
   return 'none';
@@ -1187,14 +1135,14 @@ function participantRole(req, call) {
 // a play operator key the whole /api/play area answers "off", so it can never fall back to the call credentials.
 const PLAY_CLIENT_ID = process.env.PLAY_OIDC_CLIENT_ID;
 const PLAY_CLIENT_SECRET = readSecret('PLAY_OIDC_CLIENT_SECRET');
-const PLAY_OPERATOR_KEY_FILE = process.env.PLAY_OPERATOR_KEY_FILE;
 const PLAY_OPERATOR_KEY = readSecret('PLAY_OPERATOR_KEY');
+const PLAY_OPERATOR_KEY_FILE = process.env.PLAY_OPERATOR_KEY_FILE || privateKeyFile('play', PLAY_OPERATOR_KEY);
 const PLAY_ON = !!(PLAY_CLIENT_ID && PLAY_CLIENT_SECRET && (PLAY_OPERATOR_KEY || PLAY_OPERATOR_KEY_FILE));
 let playCachedToken = null;
 async function playBearer() {
   if (playCachedToken && playCachedToken.expiresAt - 30_000 > Date.now()) return playCachedToken.value;
   const resp = await fetch(OIDC_TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: PLAY_CLIENT_ID, client_secret: PLAY_CLIENT_SECRET }).toString() });
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: PLAY_CLIENT_ID, client_secret: PLAY_CLIENT_SECRET }).toString(), signal: AbortSignal.timeout(CP_TIMEOUT_MS) });
   if (!resp.ok) { console.error(`bridge: play service-account token exchange failed: ${resp.status}`); return null; }
   const body = await resp.json();
   playCachedToken = { value: body.access_token, expiresAt: Date.now() + body.expires_in * 1000 };
@@ -1203,7 +1151,7 @@ async function playBearer() {
 async function playCp(method, path, body) {
   const token = await playBearer();
   if (!token) return { status: 401, text: 'no play token' };
-  const resp = await fetch(`${CP_URL}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const resp = await fetch(`${CP_URL}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(CP_TIMEOUT_MS) });
   return { status: resp.status, text: await resp.text().catch(() => '') };
 }
 // Registers a game channel under the games' own account; same steps as tryRegister for calls.
@@ -1256,16 +1204,8 @@ function playCors(req, res) {
   }
 }
 function mintPlayGrants(holderAPub, holderBPub) {
-  return new Promise((resolve, reject) => {
-    const operatorArgs = PLAY_OPERATOR_KEY_FILE ? ['--operator-private-file', PLAY_OPERATOR_KEY_FILE] : ['--operator-private', PLAY_OPERATOR_KEY];
-    execFile(GRANT_BIN, [holderAPub, holderBPub, ...operatorArgs, '--ttl-secs', String(PLAY_GRANT_TTL_SECS)], { timeout: 10_000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err) return reject(err);
-      const out = {};
-      for (const line of stdout.trim().split('\n')) { const i = line.indexOf('='); if (i > 0) out[line.slice(0, i)] = line.slice(i + 1); }
-      if (!out.channel_id_hex || !out.grant_a_hex || !out.grant_b_hex) return reject(new Error('unexpected ct-video-call-grant output'));
-      resolve({ channel: out.channel_id_hex, grantA: out.grant_a_hex, grantB: out.grant_b_hex, operatorPub: out.operator_public_hex });
-    });
-  });
+  const operatorArgs = PLAY_OPERATOR_KEY_FILE ? ['--operator-private-file', PLAY_OPERATOR_KEY_FILE] : ['--operator-private', PLAY_OPERATOR_KEY];
+  return runGrantBin(holderAPub, holderBPub, operatorArgs, PLAY_GRANT_TTL_SECS);
 }
 async function cpDelete(path) { return (await playCp('DELETE', path)).status; }
 function sweepPlay() {
@@ -1328,7 +1268,7 @@ async function handlePlay(req, res, url) {
     let minted;
     playMinting++;
     try { minted = await mintPlayGrants(inv.a.holderPub, holderPub.toLowerCase()); }
-    catch (e) { console.error('bridge: play grant minting failed:', e); inv.used = false; return json(res, 500, { error: 'grant minting failed' }); }
+    catch (e) { console.error(`bridge: play grant minting failed: ${e.message}`); inv.used = false; return json(res, 500, { error: 'grant minting failed' }); }
     finally { playMinting--; }
     const call = { channel: minted.channel, operatorPub: minted.operatorPub, callerEmail: null, calleeEmail: null, grantForCaller: minted.grantA, grantForCallee: minted.grantB,
       transport: 'webrtc', kind: 'play', createdAt: Date.now(), callerAttest: null, calleeAttest: null, status: { state: 'ringing' } };
@@ -1357,7 +1297,10 @@ async function handlePlay(req, res, url) {
     if (!HEX64.test(holderPub || '') || !HEX64.test(noisePub || '') || !/^[0-9a-f]{128}$/i.test(attestation || '')) return json(res, 400, { error: 'bad attestation' });
     const rec = { holder: holderPub, noise_pubkey: noisePub, noise_attestation: attestation };
     if (role === 'caller') call.callerAttest = rec; else if (role === 'callee') call.calleeAttest = rec; else return json(res, 400, { error: 'bad role' });
-    await registerPlay(call);
+    await registerPlay(call).catch((e) => {
+      call.status = { state: 'pending_core_credential' };
+      console.error(`bridge: play channel registration failed: ${e.message}`);
+    });
     const g = playChannels.get(channel); if (g && call.status.state === 'accepted_and_registered') g.registered = true;
     return json(res, 200, { status: call.status });
   }
@@ -1388,7 +1331,39 @@ async function handlePlay(req, res, url) {
   return json(res, 404, { error: 'not found' });
 }
 
+const digest = (text) => crypto.createHash('sha256').update(text).digest(); // equal lengths for timingSafeEqual
+// CADS-webconference-demo#174. The header is removed at once, so nothing later can log it.
+function cameThroughProxy(req) {
+  const given = req.headers['x-proxy-secret'] || '';
+  delete req.headers['x-proxy-secret'];
+  return !PROXY_SECRET || crypto.timingSafeEqual(digest(given), digest(PROXY_SECRET));
+}
+// A page of another site can make the browser send the login along, but it cannot hide where it comes from. Requests
+// without Origin (the app's own, plain navigation) are fine. "null" is a sandboxed or local page, so foreign as well.
+function fromAnotherSite(req) {
+  const { origin } = req.headers;
+  if (!origin) return false;
+  let host;
+  try { ({ host } = new URL(origin)); } catch (_) { return true; }
+  return ![req.headers.host, req.headers['x-forwarded-host']].some((h) => h?.toLowerCase() === host);
+}
+
+// For the container's health check. Caddy passes no such path on, and only this exact spelling is answered.
+const MIN_FREE_BYTES = 200 * 1024 * 1024;
+const STATE_DIRS = [ACCESS_REQUESTS_FILE, SYNC_STORE_FILE, MAILBOX_DIR && path.join(MAILBOX_DIR, 'x')].filter(Boolean).map((f) => path.dirname(path.resolve(f)));
+function health(res) {
+  let lowSpace;
+  try {
+    lowSpace = STATE_DIRS.some((dir) => { const s = fs.statfsSync(dir); return s.bavail * s.bsize < MIN_FREE_BYTES; });
+  } catch (_) { lowSpace = true; }
+  const failedWrites = writesFailing();
+  const ok = !lowSpace && !failedWrites;
+  return json(res, ok ? 200 : 503, { ok, lowSpace, failedWrites });
+}
+
 const server = http.createServer(async (req, res) => {
+  if (req.url === '/healthz') return health(res);
+  if (!cameThroughProxy(req)) return json(res, 403, { error: 'forbidden' });
   // CADS-webconference-demo#161: this parse used to run before the try block
   // below even starts -- a request target the WHATWG URL parser rejects
   // (e.g. a scheme-relative target with an invalid host) threw here,
@@ -1410,6 +1385,13 @@ const server = http.createServer(async (req, res) => {
       const email = devicePasses.check(req);
       res.writeHead(204, email ? { 'x-gate-email': email } : {});
       return res.end();
+    }
+    // Games come from other sites and have their own list (PLAY_ORIGINS); a pass is checked against the Origin in check().
+    // app-login is where the login page of another site leads back to, and it only redirects: some browser may name that site.
+    if (url.pathname !== '/api/device/app-login' && fromAnotherSite(req)) return json(res, 403, { error: 'not from this site' });
+    // These name no account of their own, so identityAllowed does not cover them.
+    if (REQUIRE_LOGIN && !gateVerifiedEmail(req) && ['/api/presence', '/api/contacts', '/api/pair/lookup', '/api/pair/poll'].includes(url.pathname)) {
+      return json(res, 401, { error: 'login required' });
     }
     if (req.method === 'GET' && url.pathname === '/api/whoami') {
       // CADS-Tunnel#214: X-Gate-Email is set by the origin's Caddyfile from
@@ -1464,7 +1446,7 @@ const server = http.createServer(async (req, res) => {
       const { id } = await readBody(req);
       const verified = gateVerifiedEmail(req);
       if (!verified) return json(res, 401, { error: 'login required' });
-      const gone = revokeDevicePasses((p) => p.id === id && (p.email === verified || ADMIN_EMAILS.has(verified)));
+      const gone = revokeDevicePasses((p) => p.id === id && (p.email === verified || ADMIN_EMAILS.has(verified)), { lost: true });
       if (!gone) return json(res, 500, { error: 'locked for now, but it could not be saved -- check the bridge\'s storage' });
       return gone.length ? json(res, 200, { ok: true }) : json(res, 404, { error: 'no such device' });
     }
@@ -1502,7 +1484,8 @@ const server = http.createServer(async (req, res) => {
       if (iceConfigRateLimited(email)) return json(res, 429, { error: 'too many ICE config requests -- try again in a moment' });
       if (!TURN_SHARED_SECRET) return json(res, 503, { error: 'TURN not configured on this deployment', code: 'turn_unconfigured' });
       const expiresAt = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECS;
-      const username = `${expiresAt}:${email}`;
+      // TURN sends the user name unencrypted. The same person keeps the same one, for coturn's limit per user.
+      const username = `${expiresAt}:${crypto.createHmac('sha256', TURN_SHARED_SECRET).update(`turn-user:${email}`).digest('hex').slice(0, 16)}`;
       const credential = crypto.createHmac('sha1', TURN_SHARED_SECRET).update(username).digest('base64');
       return json(res, 200, {
         iceServers: [
@@ -1585,7 +1568,10 @@ const server = http.createServer(async (req, res) => {
       // that victim (see identityAllowed's own comment for the trust model).
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
       directory.set(email.toLowerCase(), { holderPub, noisePub, lastSeen: Date.now() });
-      if (gateVerifiedEmail(req)) mailbox.sawKey(email.toLowerCase(), holderPub, noisePub);
+      if (gateVerifiedEmail(req)) {
+        const pass = devicePasses.of(req);
+        mailbox.sawKey(email.toLowerCase(), holderPub, noisePub, pass?.email === email.toLowerCase() ? pass.id : undefined);
+      }
       return json(res, 200, { ok: true });
     }
 
@@ -1743,11 +1729,7 @@ const server = http.createServer(async (req, res) => {
       if (!TUNNEL_ID) return json(res, 503, { error: 'WEBCONFERENCE_TUNNEL_ID not configured' });
       const { email } = await readBody(req);
       if (!email) return json(res, 400, { error: 'email required' });
-      // CADS-webconference-demo#76/#169: this GRANTS tunnel access to an
-      // arbitrary account, so it fails closed on an unconfigured admin list
-      // instead of the read/revoke routes' own permissive-when-unconfigured
-      // policy -- see requireAdmin's own comment.
-      if (!requireAdmin(req, res, { failClosed: true })) return;
+      if (!requireAdmin(req, res)) return;
       const err = await allowlistAdd(email);
       if (err) return json(res, 502, err);
       return json(res, 200, { ok: true });
@@ -1816,7 +1798,7 @@ const server = http.createServer(async (req, res) => {
       const err = await allowlistRemove(email);
       if (err) return json(res, 502, err);
       const gone = String(email).trim().toLowerCase();
-      if (!revokeDevicePasses((p) => p.email === gone)) return json(res, 500, { error: 'login removed, but locking the account\'s devices could not be saved' });
+      if (!revokeDevicePasses((p) => p.email === gone, { lost: true })) return json(res, 500, { error: 'login removed, but locking the account\'s devices could not be saved' });
       return json(res, 200, { ok: true });
     }
 
@@ -1835,14 +1817,16 @@ const server = http.createServer(async (req, res) => {
       // fully-unauthenticated endpoint in this bridge -- rate-limited per
       // IP, email-format-checked, and capped in total, see the constants'
       // own comment above for why.
-      if (accessRequestRateLimited(clientIp(req))) return json(res, 429, { error: 'too many requests -- try again later' });
+      // Only a new, valid address counts: junk must not lock out the
+      // person who asks next.
       const { email } = await readBody(req);
-      if (!email || !EMAIL_RE.test(email.trim())) return json(res, 400, { error: 'a valid email is required' });
+      if (typeof email !== 'string' || email.length > 254 || !EMAIL_RE.test(email.trim())) return json(res, 400, { error: 'a valid email is required' });
       const key = email.trim().toLowerCase();
-      if (!accessRequests.has(key) && accessRequests.size >= ACCESS_REQUEST_MAX_PENDING) {
-        return json(res, 503, { error: 'too many pending requests -- try again later' });
-      }
+      pruneAccessRequests();
       if (!accessRequests.has(key)) {
+        if (accessRequestRateLimited(clientIp(req))) return json(res, 429, { error: 'too many requests -- try again later' });
+        // full: the one that has waited longest makes room
+        if (accessRequests.size >= ACCESS_REQUEST_MAX_PENDING) accessRequests.delete(accessRequests.keys().next().value);
         accessRequests.set(key, { email: email.trim(), createdAt: Date.now() });
         persistAccessRequests();
       }
@@ -1859,6 +1843,7 @@ const server = http.createServer(async (req, res) => {
       // "admin-only" claim is actually true at the server, not just in
       // the client.
       if (!requireAdmin(req, res)) return;
+      pruneAccessRequests();
       return json(res, 200, { requests: [...accessRequests.values()].sort((a, b) => a.createdAt - b.createdAt) });
     }
     if (req.method === 'POST' && url.pathname === '/api/access-requests/approve') {
@@ -1873,11 +1858,7 @@ const server = http.createServer(async (req, res) => {
       // gate-verified signal /api/whoami and (#46) /api/is-admin already
       // trust -- never client-supplied, set by Caddy's forward_auth only
       // after a real verified session.
-      // CADS-webconference-demo#76/#169: same GRANT-capability reasoning as
-      // allowlist/add's matching comment -- this also adds an arbitrary
-      // account to the tunnel's login allow-list, so it fails closed on an
-      // unconfigured admin list -- see requireAdmin's own comment.
-      if (!requireAdmin(req, res, { failClosed: true })) return;
+      if (!requireAdmin(req, res)) return;
       const err = await allowlistAdd(email);
       if (err) return json(res, 502, err);
       accessRequests.delete(email.trim().toLowerCase());
@@ -1937,7 +1918,7 @@ const server = http.createServer(async (req, res) => {
         // CADS-webconference-demo#31: e.message here can be raw execFile
         // internals (stderr from the grant binary, an ENOENT-shaped path
         // error) -- logged in full server-side, generic to the client.
-        console.error('bridge: grant minting failed:', e);
+        console.error(`bridge: grant minting failed: ${e.message}`);
         return json(res, 500, { error: 'grant minting failed' });
       }
       // CADS-webconference-demo#158: the channel id is deterministic per
@@ -2151,7 +2132,8 @@ const server = http.createServer(async (req, res) => {
       if (!email) return json(res, 400, { error: 'email required' });
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
       const emailKey = email.toLowerCase();
-      const state = getSyncState(emailKey);
+      const state = syncStore.get(emailKey);
+      const revisionBefore = state.nextRevision;
       if (Array.isArray(messages)) {
         for (const row of messages) {
           if (!row || typeof row.conversation !== 'string' || typeof row.seq !== 'number' || (row.from !== 'me' && row.from !== 'peer')) continue;
@@ -2223,9 +2205,10 @@ const server = http.createServer(async (req, res) => {
           overflow--;
         }
       }
-      if (contacts && typeof contacts.entries === 'object') mergeEntries(state.contacts.entries, contacts.entries);
-      if (blocked && typeof blocked.entries === 'object') mergeEntries(state.blocked.entries, blocked.entries);
-      persistSyncStore();
+      // Every client sends its contacts every 20 s. Only a real change is worth writing the account's file.
+      if (state.nextRevision !== revisionBefore) syncStore.changed(emailKey);
+      if (contacts && typeof contacts.entries === 'object' && mergeEntries(state.contacts.entries, contacts.entries)) syncStore.changed(emailKey);
+      if (blocked && typeof blocked.entries === 'object' && mergeEntries(state.blocked.entries, blocked.entries)) syncStore.changed(emailKey);
       return json(res, 200, { ok: true, revision: state.nextRevision - 1 });
     }
 
@@ -2240,11 +2223,24 @@ const server = http.createServer(async (req, res) => {
       const email = (url.searchParams.get('email') || '').toLowerCase();
       if (!email) return json(res, 400, { error: 'email required' });
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
-      const since = Number(url.searchParams.get('since') || 0);
-      const state = getSyncState(email);
-      const SYNC_PULL_PAGE = 200; // keeps the response well under MAX_BODY_BYTES-scale concerns; caller pages via the returned nextSince
-      const rows = state.messages.filter((m) => m.rev > (Number.isFinite(since) ? since : 0)).slice(0, SYNC_PULL_PAGE);
-      const nextSince = rows.length ? rows[rows.length - 1].rev : since;
+      const asked = Number(url.searchParams.get('since') || 0);
+      const state = syncStore.get(email);
+      // A revision this store never gave out: it was restored from an older state, so the client starts over.
+      const since = asked < state.nextRevision ? asked : 0;
+      // The caller pages via the returned nextSince. A page that never arrives completely is asked for again and again,
+      // so it is limited in bytes as well; one row always goes out, however large.
+      const SYNC_PULL_PAGE = 200;
+      const SYNC_PULL_BYTES = 2 * 1024 * 1024;
+      const rows = [];
+      let bytes = 0;
+      for (const m of state.messages) {
+        if (m.rev <= since) continue;
+        if (rows.length === SYNC_PULL_PAGE || bytes >= SYNC_PULL_BYTES) break;
+        bytes += JSON.stringify(m).length;
+        if (rows.length && bytes > SYNC_PULL_BYTES) break;
+        rows.push(m);
+      }
+      const nextSince = rows.length ? rows[rows.length - 1].rev : asked;
       return json(res, 200, { messages: rows, nextSince, contacts: state.contacts, blocked: state.blocked });
     }
 
@@ -2257,7 +2253,7 @@ const server = http.createServer(async (req, res) => {
     // that mode. Overwrites any existing offer for the same code (a retry
     // after a network blip shouldn't need a fresh code).
     if (req.method === 'POST' && url.pathname === '/api/pair/offer') {
-      if (pairingRateLimited(clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
+      if (pairingRateLimited(gateVerifiedEmail(req) || clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
       prunePairingOffers();
       const { email, code, tempPubKeyJwk } = await readBody(req);
       if (!email || !EMAIL_RE.test(email.trim())) return json(res, 400, { error: 'a valid email is required' });
@@ -2296,7 +2292,7 @@ const server = http.createServer(async (req, res) => {
       // the rate limiter below", but a free, side-effect-free GET is exactly what an attacker
       // would use to enumerate active codes before spending their limited /deliver attempts on
       // a confirmed hit. Same limiter, same per-IP key, closing the actual guessing surface.
-      if (pairingRateLimited(clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
+      if (pairingRateLimited(gateVerifiedEmail(req) || clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
       prunePairingOffers();
       const code = (url.searchParams.get('code') || '').toUpperCase();
       const offer = pairingOffers.get(code);
@@ -2313,7 +2309,7 @@ const server = http.createServer(async (req, res) => {
     // /api/pair/poll below consumes and deletes it) -- a second delivery
     // attempt for an already-fulfilled code is rejected, not overwritten.
     if (req.method === 'POST' && url.pathname === '/api/pair/deliver') {
-      if (pairingRateLimited(clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
+      if (pairingRateLimited(gateVerifiedEmail(req) || clientIp(req))) return json(res, 429, { error: 'too many pairing attempts, try again later' });
       prunePairingOffers();
       const { code: rawCode, oldDevicePubKeyJwk, iv, ciphertext } = await readBody(req);
       const code = (rawCode || '').toUpperCase();
@@ -2374,6 +2370,11 @@ server.on('upgrade', (req, socket, head) => {
   // terminates the process by default, same bridge-wide impact as the
   // request-handler case.
   try {
+  if (!cameThroughProxy(req) || fromAnotherSite(req)) {
+    console.warn('bridge: WS upgrade rejected -- not through the proxy, or from another site');
+    socket.destroy();
+    return;
+  }
   const url = new URL(req.url, 'http://bridge');
   const rawEmail = url.searchParams.get('email') || '';
   const email = rawEmail.toLowerCase();
@@ -2428,10 +2429,10 @@ server.on('upgrade', (req, socket, head) => {
 // accumulation, open indefinitely. headersTimeout bounds how long the
 // initial request line + headers can take to arrive; requestTimeout bounds
 // the whole request (headers through body) -- both well above any
-// legitimate real-world latency this bridge would ever see for its own
-// tiny JSON payloads.
+// legitimate real-world latency: a 512 KB mailbox part takes more than a
+// minute on a weak mobile connection.
 server.headersTimeout = 10_000;
-server.requestTimeout = 30_000;
+server.requestTimeout = 300_000;
 
 const [host, port] = LISTEN.split(':');
 server.listen(Number(port), host, () => {

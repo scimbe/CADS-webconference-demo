@@ -14,16 +14,37 @@
 #
 #   ./build-wasm.sh
 #   docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d
+# For every service: no way to gain rights after the start, only the capabilities listed per service, and logs that
+# cannot fill the disk (a full disk also stops the bridge from saving its state).
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
 services:
   webconference-demo-origin:
+    <<: *hardening
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 5s
     build:
       context: .
       dockerfile: Caddy.Dockerfile
+      args:
+        - CADDYFILE=Caddyfile.selfservice
     environment:
       - WEBCONFERENCE_EDGE_WS=${WEBCONFERENCE_EDGE_WS:?set WEBCONFERENCE_EDGE_WS=<plane host>:<CT_EDGE_WS_CHANNEL_LISTEN port, e.g. 4437>}
       - WEBCONFERENCE_BRIDGE_ADDR=webconference-demo-bridge:8791
+      # Optional: proves to the bridge that a request came through Caddy, so no other container can claim an identity.
+      # Any long random value (openssl rand -hex 32); empty switches the check off. Origin and bridge must be recreated
+      # together after a change.
+      - WEBCONFERENCE_PROXY_SECRET=${WEBCONFERENCE_PROXY_SECRET:-}
     volumes:
-      - ./Caddyfile.selfservice:/etc/caddy/Caddyfile:ro
       - webconference_demo_caddy_data_ss:/data
       - ${WEBCONFERENCE_APP_RELEASE_DIR:-./app-release}:/srv/app:ro
     expose:
@@ -39,7 +60,10 @@ services:
   #   docker compose -f <this file> run --rm webconference-demo-bridge-init
   # Rollback needs nothing here: root (the previous image) can write a volume owned by uid 1000 as well.
   webconference-demo-bridge-init:
-    image: node:20-bookworm-slim
+    <<: *hardening
+    # DAC_OVERRIDE: the bridge keeps private folders (0700) that root may not enter without it
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    image: node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
     user: "0:0"
     command: ["chown", "-R", "1000:1000", "/srv/data"]
     volumes:
@@ -47,6 +71,16 @@ services:
     restart: "no"
 
   webconference-demo-bridge:
+    <<: *hardening
+    # Far above normal use; it only keeps a runaway bridge from taking the whole host down. Node sizes its heap by it.
+    mem_limit: 2g
+    # 503 when the state can no longer be saved (bridge/server.js). Docker does not restart an unhealthy container:
+    # scripts/check-host.sh is what tells somebody.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8791/healthz').then((r) => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
     # Directory + presence + call-signaling service (email-based dialing) --
     # see bridge/server.js's own header comment for the full design and the
     # one gated step (control-plane channel registration, CADS-Tunnel#214).
@@ -56,6 +90,9 @@ services:
         grant-bin: ./video-call-grant/target/release
     environment:
       - WEBCONFERENCE_BRIDGE_LISTEN=0.0.0.0:8791
+      - WEBCONFERENCE_PROXY_SECRET=${WEBCONFERENCE_PROXY_SECRET:-} # same value as at the origin above
+      # Nobody gets in without the identity the login gate confirmed, even if "Require login" is off in the portal.
+      - WEBCONFERENCE_REQUIRE_LOGIN=1
       # ms without a nominated ICE pair before a signed-in call switches to the direct channel (ice-watchdog.js)
       - WEBCONFERENCE_ICE_FALLBACK_TIMEOUT_MS=${WEBCONFERENCE_ICE_FALLBACK_TIMEOUT_MS:-10000}
       # CADS-webconference-demo#41 (finding 3): pending access requests are
@@ -91,10 +128,9 @@ services:
       # book's login-allowlist add/remove proxy. Optional: the contact list
       # itself works without it.
       - WEBCONFERENCE_TUNNEL_ID=${WEBCONFERENCE_TUNNEL_ID:-}
-      # Comma-separated, case-insensitive. Who's allowed to revoke someone
-      # else's login access -- empty leaves that endpoint open to any
-      # gate-verified caller (with a startup warning), matching the old
-      # behaviour until this is actually set.
+      # Comma-separated, case-insensitive. Who may admit people, see access
+      # requests and take access away -- empty means nobody (503, with a
+      # startup warning).
       - WEBCONFERENCE_ADMIN_EMAILS=${WEBCONFERENCE_ADMIN_EMAILS:-}
       # CADS-webconference-demo#30: these three (CT_CHANNEL_OPERATOR_KEY,
       # CT_OIDC_CLIENT_SECRET, CT_PORTAL_SESSION_COOKIE) are this bridge's
@@ -173,6 +209,11 @@ services:
     restart: unless-stopped
 
   webconference-demo-agent:
+    <<: *hardening
+    # Not tried yet: whether the agent signs on without its default capabilities. Drop them only together with a test
+    # call, or the next reboot of the host would be that test.
+    cap_drop: []
+    mem_limit: 512m
     build:
       context: .
       dockerfile: Agent.Dockerfile

@@ -6,7 +6,7 @@
 // the account's keys to another device, and creating or listing passes, still needs the gate. The origin's Caddyfile asks check() before the
 // gate and falls back to the gate on a "no".
 const crypto = require('crypto');
-const fs = require('fs');
+const { loadJson, saveJson, isObject } = require('./state-file.js');
 
 const COOKIE = '__Host-wc_device';
 const IDLE_LIMIT_MS = 90 * 24 * 3600 * 1000; // every use starts this anew
@@ -50,18 +50,10 @@ const cookieHeader = (value, maxAge) => `${COOKIE}=${value}; Path=/; Max-Age=${m
 function createDevicePasses({ file, now = Date.now }) {
   const passes = new Map(); // hash -> { id, email, name, createdAt, lastUsedAt }
   if (file) {
-    try {
-      for (const [hash, pass] of Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))) passes.set(hash, pass);
-    } catch (e) {
-      if (e.code !== 'ENOENT') console.error(`bridge: could not load ${file}: ${e.message} -- devices have to sign in again`);
-    }
+    for (const [hash, pass] of Object.entries(loadJson(file, isObject) || {})) if (isObject(pass)) passes.set(hash, pass);
   }
 
-  function persist() {
-    const tmp = `${file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(passes)), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  }
+  const persist = (options) => saveJson(file, Object.fromEntries(passes), options);
 
   const expired = (pass) => now() - pass.lastUsedAt > IDLE_LIMIT_MS;
 
@@ -139,7 +131,7 @@ function createDevicePasses({ file, now = Date.now }) {
       passes.delete(hash);
       gone.push(pass);
     }
-    if (gone.length) persist();
+    if (gone.length) persist({ forget: true });
     return gone;
   }
 

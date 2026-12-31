@@ -44,26 +44,28 @@
 // replaceOutgoingVideoTrack/requestFallbackToChannel are both true no-ops
 // (see call-session.js's own header comment) -- this transport never had a
 // peer-visible track swap or a further fallback target, so registering it
-// changes nothing observable; it exists so a mid-channel-call camera
-// switch resolves to a real (no-op) session instead of finding none at
-// all. Constructed right after `const media = await getLocalMedia();`
+// tells camera.js/video-filters.js that they must leave the outgoing
+// tracks alone (see getActiveSession's `kind`). Constructed right after `const media = await getLocalMedia();`
 // below, matching call-webrtc.js's own timing choice; cleared via
 // setActiveSession(null) at every one of this function's own termination
 // paths (reconnect-exhausted, reconnect-failed, TAG_BYE, bad frame,
 // onHangup).
 
-import * as wasm from './pkg/ct_agent_wasm.js';
 import {
   TAG_MEDIA_INIT, TAG_MEDIA_CHUNK, TAG_CHAT, TAG_BYE, TAG_PING, TAG_PONG, TAG_FALLBACK, NO_CAMERA_SENTINEL, NO_CODEC_SENTINEL,
 } from './call-protocol.js';
-import { joinChannel, writeFramed, readFramed, withTimeout, sendTaggedFrame, closeAfterFlush, CHANNEL_OPEN_TIMEOUT_MS } from './call-transport-shared.js';
+import { joinChannel, readFramed, withTimeout, sendTaggedFrame, closeAfterFlush } from './call-transport-shared.js';
+import { noiseHandshake } from './peer-keys.js';
 import {
   setStatus, routeWebrtc, connectingBanner, connectingBannerText, hideConnecting, addChatMessage, chatForm, chatInput, chatSend,
-  remoteVideo, remoteEmpty, localVideo, localEmpty, log, setIceState,
+  remoteVideo, remoteEmpty, localVideo, localEmpty, btnSwitchCamera, log, setIceState,
 } from './ui-dom.js';
 import { createAckWaiter, flushOutbox } from './chat-glue.js';
 import { isValidSeq } from './chatStore.js';
+import { concatBytes } from './identity.js';
 import { getLocalMedia } from './camera.js';
+import { showOwnMedia, showPeerNotice } from './call-notices.js';
+import { t } from './texts.js';
 import { callWentWrong } from './reports.js';
 import { createChannelCallSession, setActiveSession } from './call-session.js';
 import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './call-controls.js';
@@ -75,19 +77,10 @@ import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './ca
 // of "fresh setup attempt should fail fast" gap joinChannel's own
 // challenge/ack reads just got fixed for, applied here too since this is
 // squarely still the initial-setup phase, not a steady-state read.
-async function establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller) {
+async function establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller, peerEmail) {
   const { stream, peerNoiseHex } = await joinChannel(wsUrl, grantHex, holderPrivHex);
   if (!peerNoiseHex) throw new Error('no peer Noise key in ack -- peer not registered with a Noise key');
-  const hs = isCaller ? wasm.NoiseHandshake.newInitiator(noisePrivHex, peerNoiseHex) : wasm.NoiseHandshake.newResponder(noisePrivHex);
-  if (isCaller) {
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-  } else {
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-  }
-  if (!hs.isFinished()) throw new Error('Noise handshake did not finish after 2 messages');
-  return { stream, noiseTransport: hs.intoTransport() };
+  return { stream, noiseTransport: await noiseHandshake(stream, { peerNoiseHex, noisePrivHex, isCaller, peerEmail }) };
 }
 
 // opts.skipUntilPeerFallback: this side switched from WebRTC on its own
@@ -97,13 +90,19 @@ async function establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePriv
 // with first bytes 1-4, i.e. TAG_MEDIA_INIT/MEDIA_CHUNK/CHAT/BYE here: a late
 // candidate would show up as a chat line, a late bye would end the call.
 // They are still decrypted (keeps the Noise nonce in step), then dropped.
-// A peer that never sends the marker (older client, mid-deploy) stops the
-// skipping after PEER_FALLBACK_MARKER_WAIT_MS.
-const PEER_FALLBACK_MARKER_WAIT_MS = 5000;
+// There is no time limit: a peer still at its camera prompt answers the offer
+// long after our switch, and its marker comes right behind that.
+
+// Where the first WebM cluster starts (ID 1F 43 B6 75), or -1.
+function clusterAt(bytes) {
+  for (let i = bytes.indexOf(0x1f); i >= 0 && i + 3 < bytes.length; i = bytes.indexOf(0x1f, i + 1)) {
+    if (bytes[i + 1] === 0x43 && bytes[i + 2] === 0xb6 && bytes[i + 3] === 0x75) return i;
+  }
+  return -1;
+}
 
 async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatStore, peerEmail, wsUrl, grantHex, holderPrivHex, noisePrivHex, opts = {}) {
   let skipUntilPeerFallback = !!opts.skipUntilPeerFallback;
-  const skipDeadline = Date.now() + PEER_FALLBACK_MARKER_WAIT_MS;
   setStatus('connecting-media');
   routeWebrtc.classList.add('live');
   // Real peer-to-peer connectivity for this transport is already up by the
@@ -134,16 +133,40 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     sendTagged(tag, new TextEncoder().encode(text));
   }
 
-  const mediaSource = new MediaSource();
+  let mediaSource = null;
+  let mediaUrl = null;
   // After a WebRTC -> direct-channel switch, remoteVideo still holds the
   // WebRTC stream from pc.ontrack in srcObject, which takes precedence over
   // src -- the MediaSource below would never open (no 'sourceopen', every
   // chunk piling up in pendingChunks, no remote video). Clear it first.
   remoteVideo.srcObject = null;
-  remoteVideo.src = URL.createObjectURL(mediaSource);
   let sourceBuffer = null;
-  let sourceBufferMimeType = null; // CADS-webconference-demo#78 -- needed to recreate the sourceBuffer below
+  let mediaMimeType = null;
   const pendingChunks = [];
+  // A MediaSource that has met one bad chunk is dead for good, also for a new SourceBuffer. So any gap or error means a
+  // new one, which needs the header of the peer's recording (everything before its first cluster, sent only once) and
+  // then a whole cluster. Until the next one starts, what arrives is dropped (resyncing).
+  let mediaHeader = null;
+  let mediaStart = new Uint8Array(0); // what has arrived so far, until the header is complete
+  let resyncing = false;
+  let resyncTail = new Uint8Array(0); // the cluster ID may be split between two chunks
+  let playerStartedAt = 0;
+  function startPlayer() {
+    playerStartedAt = Date.now();
+    const source = mediaSource = new MediaSource();
+    sourceBuffer = null;
+    if (mediaUrl) URL.revokeObjectURL(mediaUrl);
+    remoteVideo.src = mediaUrl = URL.createObjectURL(source);
+    source.addEventListener('sourceopen', () => { if (source === mediaSource && mediaMimeType) openSourceBuffer(); }, { once: true });
+  }
+  function openSourceBuffer() {
+    if (sourceBuffer) return; // readyState can be 'open' before its event has come
+    sourceBuffer = mediaSource.addSourceBuffer(mediaMimeType);
+    sourceBuffer.mode = 'sequence';
+    sourceBuffer.addEventListener('updateend', flushPending);
+    flushPending();
+  }
+  startPlayer();
   // Real gap found live 2026-08-24: the sender's own MEDIA_BACKPRESSURE_*
   // watermarks (below) only throttle a well-behaved local MediaRecorder --
   // they do nothing to bound how fast a REMOTE peer's TAG_MEDIA_CHUNK frames
@@ -165,21 +188,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // eventually exhausts that tab's heap (observed: Safari tab hangs solid,
   // force-quit required, while the rest of the browser stayed fine).
   let mediaUnsupported = false;
-  // CADS-webconference-demo#78: previously set permanently on ANY appendBuffer
-  // throw and never reset -- turned a QuotaExceededError (a normal, RECOVERABLE
-  // resource condition on a long call or a backgrounded/paused receiver, where
-  // MSE's own auto-eviction doesn't run) into a permanent "call connected but
-  // remote media dead forever" state, and meant a #69 reconnect restored the
-  // byte stream but never the render. Now only the true last-resort: quota
-  // errors are handled by evicting old buffered data and retrying (below);
-  // other append errors get a bounded number of sourceBuffer
-  // recreate-and-continue attempts (dropping just the one bad chunk) before
-  // this latches. Reset on a successful #69 reconnect (that code's own
-  // comment) so recovering the connection also gives the render a fresh
-  // chance, not just the byte stream.
-  let remoteMediaFatal = false;
-  let mediaRecreateAttempts = 0;
-  const MAX_MEDIA_RECREATE_ATTEMPTS = 3;
+  const PLAYER_RESTART_MIN_MS = 1000;
 
   // Active liveness watchdog (see TAG_PING/TAG_PONG's own comment in
   // call-protocol.js for why this transport needed one) -- same interval/
@@ -191,6 +200,8 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   let heartbeatLastSeen = Date.now();
   let heartbeatSendTimer = null;
   let heartbeatWatchdogTimer = null;
+  let silentDrop = false; // nothing came for HEARTBEAT_TIMEOUT_MS, and nothing since
+  let reconnecting = false;
   function stopHeartbeat() { // every way out of the call comes through here
     ended = true;
     if (heartbeatSendTimer) clearInterval(heartbeatSendTimer);
@@ -217,16 +228,28 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       const videoTimeNow = remoteVideo.currentTime;
       const videoAdvancing = videoTimeNow > lastWatchdogVideoTime;
       lastWatchdogVideoTime = videoTimeNow;
+      if (reconnecting) return; // has its own limit
       if (Date.now() - heartbeatLastSeen <= HEARTBEAT_TIMEOUT_MS) return;
       if (videoAdvancing) {
         log('heartbeat silent but remote media still advancing -- not treating as peer loss');
+        return;
+      }
+      if (!silentDrop) {
+        // A change of network or a router can kill a connection without a close event. Ending the read lets the receive
+        // loop below reconnect, once; it used to get no chance, since its own timeout is longer than this one.
+        silentDrop = true;
+        heartbeatLastSeen = Date.now();
+        log('heartbeat timeout -- dropping the silent connection');
+        byteStream.closed = true;
+        byteStream._wake();
+        byteStream.ws.close();
         return;
       }
       stopHeartbeat();
       log('heartbeat timeout -- declaring peer lost');
       callWentWrong('heartbeat timeout on the direct channel');
       setStatus('peer-hung-up');
-      addChatMessage('peer connection lost (heartbeat timeout)', 'system');
+      addChatMessage(t('The connection was lost.'), 'system');
       if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval);
       byteStream.ws.close(); // CADS-webconference-demo#38 (finding 9) -- see onHangup's matching comment
       setActiveSession(null);
@@ -252,28 +275,16 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         return;
       }
       // Nothing safe to evict yet (buffer still short) -- fall through to
-      // the bounded recreate-retry below rather than spin retrying the same
+      // the resync below rather than spin retrying the same
       // append against a buffer that has nowhere to shrink.
     }
-    if (mediaRecreateAttempts < MAX_MEDIA_RECREATE_ATTEMPTS && sourceBufferMimeType) {
-      mediaRecreateAttempts++;
-      log(`remote video append failed (${e.message}) -- recreating the source buffer and continuing (recovery attempt ${mediaRecreateAttempts}/${MAX_MEDIA_RECREATE_ATTEMPTS}), dropping this one chunk`);
-      try {
-        mediaSource.removeSourceBuffer(sourceBuffer);
-        sourceBuffer = mediaSource.addSourceBuffer(sourceBufferMimeType);
-        sourceBuffer.mode = 'sequence';
-        sourceBuffer.addEventListener('updateend', flushPending);
-        pendingChunks.length = 0; // can't safely replay chunks queued for the OLD sourceBuffer into a fresh one mid-stream
-      } catch (recreateErr) {
-        remoteMediaFatal = true;
-        pendingChunks.length = 0;
-        log(`remote video stream failed permanently, recreating the source buffer also failed: ${recreateErr.message}`);
-      }
-      return;
-    }
-    remoteMediaFatal = true;
+    resync(`append failed: ${e.message}`);
+  }
+  function resync(why) {
+    log(`remote media: ${why} -- ${mediaHeader ? 'going on with the next cluster' : 'no header yet, cannot recover'}`);
     pendingChunks.length = 0;
-    log(`remote video stream failed permanently after ${mediaRecreateAttempts} recovery attempt(s): ${e.message}`);
+    resyncing = true;
+    resyncTail = new Uint8Array(0);
   }
   // Frozen-video recovery. A hole in the SENDER's video (a starved or throttled sender tab, a low-light camera that
   // stops producing frames) leaves a gap in the video track's buffered range only -- the audio track has none -- and
@@ -317,7 +328,6 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     }
   }, FREEZE_CHECK_MS);
   function flushPending() {
-    if (remoteMediaFatal) { pendingChunks.length = 0; return; }
     if (sourceBuffer && !sourceBuffer.updating && pendingChunks.length) {
       const next = pendingChunks.shift();
       try {
@@ -328,16 +338,27 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
     }
   }
   function appendChunk(bytes) {
-    if (mediaUnsupported || remoteMediaFatal) return; // can never be played -- drop instead of buffering forever
+    if (mediaUnsupported) return; // can never be played -- drop instead of buffering forever
+    if (!mediaHeader && !resyncing && mediaStart.length < 1_000_000) {
+      mediaStart = concatBytes(mediaStart, bytes);
+      const at = clusterAt(mediaStart);
+      if (at >= 0) { mediaHeader = mediaStart.slice(0, at); mediaStart = null; }
+    }
+    if (resyncing) {
+      if (!mediaHeader) return;
+      const seen = concatBytes(resyncTail, bytes);
+      const at = clusterAt(seen);
+      if (at < 0 || Date.now() - playerStartedAt < PLAYER_RESTART_MIN_MS) { resyncTail = seen.slice(-3); return; }
+      resyncing = false;
+      startPlayer();
+      remoteVideo.play().catch(() => {});
+      bytes = concatBytes(mediaHeader, seen.subarray(at));
+    }
     if (!sourceBuffer || sourceBuffer.updating) {
       if (pendingChunks.length >= MAX_PENDING_CHUNKS) {
-        // Drop the newest chunk rather than the oldest: 'sequence' mode
-        // appends chunks in FIFO order regardless of which ones survive, so
-        // dropping from the middle/front would corrupt playback order --
-        // dropping the incoming one just means a dropped frame, the same
-        // visible degradation MAX_MEDIA_RECREATE_ATTEMPTS already accepts
-        // elsewhere in this file.
-        log(`pendingChunks at its cap of ${MAX_PENDING_CHUNKS} -- dropping incoming media chunk rather than growing memory unbounded`);
+        // Chunks are pieces of one byte stream: with one missing, the rest
+        // is garbage to the player until the next cluster.
+        resync(`pendingChunks at its cap of ${MAX_PENDING_CHUNKS}`);
         return;
       }
       pendingChunks.push(bytes);
@@ -370,7 +391,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   });
   chatInput.disabled = false;
   chatSend.disabled = false;
-  addChatMessage('chat connected (tunneled through the Noise_IK channel, no separate data channel)', 'system');
+  addChatMessage(t('You can write to each other here.'), 'system');
   const ackWaiter = createAckWaiter(); // CADS-webconference-demo#21 -- see createAckWaiter's own comment
   flushOutbox(chatStore, peerEmail, (payload) => sendText(TAG_CHAT, payload), ackWaiter);
 
@@ -388,7 +409,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // and, on success, swap byteStream/noiseTransport in place and resume
   // this SAME loop -- deliberately NOT re-sending TAG_MEDIA_INIT or
   // touching mediaSource/sourceBuffer/recorder, all of which stay exactly
-  // as they were. sourceBuffer's 'sequence' mode has no wall-clock
+  // as they were (media lost on the way shows as an append error, see resync). sourceBuffer's 'sequence' mode has no wall-clock
   // dependency, so a gap where no TAG_MEDIA_CHUNK arrived just reads as a
   // brief freeze on resume, not a fatal error -- and the sender's
   // MediaRecorder keeps running the whole time regardless (it's on the
@@ -424,7 +445,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           log(`channel receive loop ended: ${e.message} (reconnect already attempted this episode)`);
           callWentWrong(`channel closed: ${e.message}`);
           setStatus('peer-hung-up');
-          addChatMessage('peer connection lost', 'system');
+          addChatMessage(t('The connection was lost.'), 'system');
           if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval);
           stopHeartbeat();
           setActiveSession(null);
@@ -433,7 +454,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         }
         channelReconnectAttempted = true;
         log(`channel receive loop ended: ${e.message} -- attempting to reconnect`);
-        addChatMessage('connection lost -- attempting to reconnect…', 'system');
+        addChatMessage(t('Connection lost. Trying again…'), 'system');
         setStatus('connecting-media');
         // CADS-webconference-demo#102 (live-reported): the chat message and
         // status-pill text above already existed, but the chat panel is
@@ -447,12 +468,13 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         // (visible on both desktop and mobile), repurposed here for a
         // mid-call reconnect instead of leaving it exclusively for initial
         // connect.
-        connectingBannerText.textContent = 'Reconnecting to the other side…';
+        connectingBannerText.textContent = t('Reconnecting…');
         connectingBanner.dataset.again = '1';
         connectingBanner.hidden = false;
+        reconnecting = true;
         try {
           const fresh = await withTimeout(
-            establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller),
+            establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller, peerEmail),
             CHANNEL_RECONNECT_GRACE_MS,
             `reconnect timed out after ${CHANNEL_RECONNECT_GRACE_MS / 1000}s`
           );
@@ -476,17 +498,10 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           noiseTransport = fresh.noiseTransport;
           skipUntilPeerFallback = false; // fresh Noise session: no stale signaling on it
           channelReconnectAttempted = false; // a fresh recovery -- a LATER drop gets its own attempt, same as attemptIceRestart's own reset
-          // CADS-webconference-demo#78: recovering the byte stream previously
-          // did NOT recover the render if remoteMediaFatal had already
-          // latched before the drop -- the connection came back, remote
-          // media stayed permanently dead. Reset both here too, giving the
-          // (unchanged, still-alive) sourceBuffer a fresh chance on the next
-          // chunk, same "a later problem gets its own attempt" reasoning as
-          // channelReconnectAttempted just above.
-          remoteMediaFatal = false;
-          mediaRecreateAttempts = 0;
+          heartbeatLastSeen = Date.now();
+          reconnecting = false;
           log('channel reconnected -- resuming call');
-          addChatMessage('reconnected', 'system');
+          addChatMessage(t('Connected again.'), 'system');
           setStatus('in-call');
           hideConnecting();
           continue;
@@ -495,7 +510,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           log(`channel reconnect failed: ${e2.message}`);
           callWentWrong(`channel reconnect failed: ${e2.message}`);
           setStatus('peer-hung-up');
-          addChatMessage('peer connection lost', 'system');
+          addChatMessage(t('The connection was lost.'), 'system');
           hideConnecting();
           if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval);
           stopHeartbeat();
@@ -516,23 +531,20 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       // wrong with this stream, not safe to just keep reading past.
       try {
         const plain = noiseTransport.decrypt(cipher);
+        // Any successfully-decrypted frame is real proof this transport is still
+        // alive end-to-end -- not just an explicit TAG_PONG reply. Updated here,
+        // once, rather than per-branch below.
+        heartbeatLastSeen = Date.now();
+        silentDrop = false;
         if (skipUntilPeerFallback) {
           if (plain.length === 1 && plain[0] === TAG_FALLBACK) {
             skipUntilPeerFallback = false;
             log('peer confirmed the switch to the direct channel');
             continue;
           }
-          if (Date.now() < skipDeadline) {
-            log(`dropping a late WebRTC signaling frame from the peer (${plain.length} bytes)`);
-            continue;
-          }
-          skipUntilPeerFallback = false;
-          log('no switch confirmation from the peer -- treating frames as direct-channel traffic');
+          log(`dropping a late WebRTC signaling frame from the peer (${plain.length} bytes)`);
+          continue;
         }
-        // Any successfully-decrypted frame is real proof this transport is still
-        // alive end-to-end -- not just an explicit TAG_PONG reply. Updated here,
-        // once, rather than per-branch below.
-        heartbeatLastSeen = Date.now();
         const tag = plain[0];
         const payload = plain.slice(1);
         if (tag === TAG_PING) {
@@ -543,26 +555,19 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           }
         } else if (tag === TAG_MEDIA_INIT) {
           const mimeType = new TextDecoder().decode(payload);
-          const startSourceBuffer = () => {
-            sourceBufferMimeType = mimeType; // CADS-webconference-demo#78 -- needed if handleAppendError has to recreate this
-            sourceBuffer = mediaSource.addSourceBuffer(mimeType);
-            sourceBuffer.mode = 'sequence';
-            sourceBuffer.addEventListener('updateend', flushPending);
+          if (MediaSource.isTypeSupported(mimeType)) {
+            mediaMimeType = mimeType;
             remoteEmpty.style.display = 'none';
             log(`remote media stream starting (${mimeType})`);
-            flushPending();
-          };
-          if (MediaSource.isTypeSupported(mimeType) && mediaSource.readyState === 'open') {
-            startSourceBuffer();
-          } else if (MediaSource.isTypeSupported(mimeType) && mediaSource.readyState === 'closed') {
             // 'sourceopen' fires asynchronously after remoteVideo.src is set
             // above. A peer that is already streaming -- the normal case after
             // an automatic WebRTC -> direct-channel switch, where both sides
             // start within milliseconds -- delivers TAG_MEDIA_INIT before
             // that, and the stream used to be marked unsupported for good
             // (E2E: "peer's media type unsupported here: video/webm;codecs=vp8,opus",
-            // no remote video at all). Chunks queue in pendingChunks meanwhile.
-            mediaSource.addEventListener('sourceopen', startSourceBuffer, { once: true });
+            // no remote video at all). Chunks queue in pendingChunks meanwhile,
+            // and startPlayer's own listener goes on.
+            if (mediaSource.readyState === 'open') openSourceBuffer();
           } else {
             mediaUnsupported = true;
             log(`peer's media type unsupported here: ${mimeType}`);
@@ -572,11 +577,9 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         } else if (tag === TAG_CHAT) {
           const raw = new TextDecoder().decode(payload);
           if (raw === NO_CAMERA_SENTINEL) {
-            addChatMessage('Your peer joined without a working camera/microphone -- that\'s why you can\'t see or hear them, not a bug.', 'system');
-            remoteEmpty.textContent = 'peer has no camera';
+            showPeerNotice(t('Camera and microphone are off on the other side.'));
           } else if (raw === NO_CODEC_SENTINEL) {
-            addChatMessage('Your peer has a camera, but their browser can\'t encode video for this transport (e.g. Safari doesn\'t support the codecs used here) -- try WebRTC mode instead.', 'system');
-            remoteEmpty.textContent = "peer's browser can't encode video here";
+            showPeerNotice(t('The other device cannot send a picture right now.'));
           } else {
             // Real chat rides as a {seq, text} JSON envelope -- see the send
             // side's comment. Tolerate plain text too (an older/manual-link peer).
@@ -608,7 +611,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           }
         } else if (tag === TAG_BYE) {
           setStatus('peer-hung-up');
-          addChatMessage('peer hung up', 'system');
+          addChatMessage(t('The other person hung up.'), 'system');
           // CADS-webconference-demo#70 (review follow-up): clearInterval
           // alongside ws.close() here, same reasoning as #38 finding 9's
           // own comment on that close -- without it the backpressure poll
@@ -629,7 +632,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         log(`channel receive loop: bad frame, ending call: ${e.message}`);
         callWentWrong(`bad frame: ${e.message}`);
         setStatus('peer-hung-up');
-        addChatMessage('connection lost (a corrupted or unexpected frame arrived)', 'system');
+        addChatMessage(t('The connection was lost.'), 'system');
         if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval); // CADS-webconference-demo#70 (review follow-up) -- see the TAG_BYE branch's matching comment above
         stopHeartbeat();
         byteStream.ws.close();
@@ -645,6 +648,8 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // a true no-op session, registered so camera.js/video-filters.js resolve
   // to a real (inert) session during a channel call instead of finding none.
   setActiveSession(createChannelCallSession(media));
+  btnSwitchCamera.hidden = true; // would stop the recorder below, see switchCamera; getLocalMedia() has just shown it
+  showOwnMedia(media);
   if (media.kind === 'media') {
     localVideo.srcObject = media.stream;
     localEmpty.style.display = 'none';
@@ -717,7 +722,6 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       sendText(TAG_CHAT, NO_CODEC_SENTINEL);
     }
   } else {
-    localEmpty.textContent = 'no camera available';
     // Unlike the WebRTC path (setupChatChannel's 'open' handler), this
     // transport has no separate "channel ready" event to hang the sentinel
     // off of -- the byte stream is already live by the time we get here, so

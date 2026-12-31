@@ -1,0 +1,10 @@
+# The images are pinned by digest, so nothing would ever get their security fixes without these weekly proposals.
+# Not covered: the digests in the two compose files (bridge-init, same image as the bridge) and in build-wasm.sh.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories: ["/", "/bridge"]
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

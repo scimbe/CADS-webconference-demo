@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 FILES=("$@"); [ ${#FILES[@]} -gt 0 ] || FILES=(compose.webconference-demo.yml compose.webconference-demo.selfservice.yml)
-IMG=node:20-bookworm-slim
+IMG=node:22-bookworm-slim
 # interpolation placeholders only -- the init service never uses them
 export WEBCONFERENCE_AGENT_CP_URL=http://127.0.0.1:1 WEBCONFERENCE_OPERATOR_KEY=00 WEBCONFERENCE_EDGE_WS=127.0.0.1:1 \
   CT_CHANNEL_OPERATOR_KEY=00 WEBCONFERENCE_TUNNEL_ID=x WEBCONFERENCE_CERT_DIR=/tmp WEBCONFERENCE_AGENT_EDGE=x WEBCONFERENCE_JOIN_TOKEN=x \
@@ -24,8 +24,8 @@ for F in "${FILES[@]}"; do
   }
   trap cleanup EXIT
   docker volume create "$VOL" >/dev/null
-  # the state an older (root-running) image left behind
-  docker run --rm --user 0:0 -v "$VOL":/srv/data "$IMG" sh -c 'echo "[{\"email\":\"old@example.test\"}]" > /srv/data/access-requests.json; chown -R 0:0 /srv/data; chmod 755 /srv/data'
+  # the state an older (root-running) image left behind, plus a private folder only its owner may enter
+  docker run --rm --user 0:0 -v "$VOL":/srv/data "$IMG" sh -c 'echo "[{\"email\":\"old@example.test\"}]" > /srv/data/access-requests.json; mkdir /srv/data/mailbox; chown -R 0:0 /srv/data; chmod 755 /srv/data; chown 1000:1000 /srv/data/mailbox; chmod 700 /srv/data/mailbox'
   can_write() { docker run --rm --user 1000:1000 -v "$VOL":/srv/data "$IMG" sh -c 'touch /srv/data/.probe && rm /srv/data/.probe'; }
   if can_write 2>/dev/null; then echo "FAIL[$F]: old volume unexpectedly writable before the init step"; fail=1; continue; fi
   for run in 1 2; do

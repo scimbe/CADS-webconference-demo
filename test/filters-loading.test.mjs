@@ -31,6 +31,6 @@ test('order of two heads without colours: the lower chin wins over a moderately 
 // The hand-over itself needs the built pkg/ folder and two parties (test/e2e/fallback.spec.mjs). This only guards the line.
 test('falling back to the direct channel ends a running filter before the tracks are released', () => {
   const src = fs.readFileSync(new URL('../call-webrtc.js', import.meta.url), 'utf8');
-  const stop = src.indexOf('stopVideoFilterCompositor();'), release = src.indexOf('if (capturedMedia) capturedMedia.stream.getTracks()');
+  const stop = src.indexOf('stopVideoFilterCompositor();'), release = src.indexOf('capturedMedia?.stream?.getTracks()');
   assert.ok(stop > src.indexOf('function attemptChannelFallback') && stop < release);
 });

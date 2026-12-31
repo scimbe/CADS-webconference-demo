@@ -11,8 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-export async function withBridge(env, fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-bridge-'));
+// `dir` keeps the state from one start to the next; `log.text` collects what the bridge prints.
+export async function withBridge(env, fn, { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-bridge-')), log = {} } = {}) {
+  log.text = '';
   let port = 0; // the system picks a free one; the bridge prints it
   const child = spawn(process.execPath, [path.join(ROOT, 'bridge', 'server.js')], {
     env: {
@@ -28,6 +29,8 @@ export async function withBridge(env, fn) {
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => { log.text += d; });
+  const ended = new Promise((resolve) => child.on('exit', resolve));
   try {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('bridge did not start')), 10000);
@@ -41,5 +44,6 @@ export async function withBridge(env, fn) {
     await fn(`http://127.0.0.1:${port}`, dir);
   } finally {
     child.kill();
+    await ended; // it still writes what is waiting
   }
 }

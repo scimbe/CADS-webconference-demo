@@ -16,7 +16,7 @@
 
 import {
   callNote, contactsList, contactsEmpty, requestsList, requestsEmpty, requestsBadge,
-  dialForm, dialEmailInput, convName, convStatus, msgSearchInput, showConfirmOverlay, showAlertOverlay, log,
+  dialForm, convName, convStatus, msgSearchInput, showConfirmOverlay, showAlertOverlay, log,
   simpleTiles, simpleTilesEmpty,
 } from './ui-dom.js';
 import { formatMsgTime, openConversation, closeConversation, currentConversationEmail, renderBlockedList } from './messenger-ui.js';
@@ -26,6 +26,7 @@ import { inFamilyApp, shareContacts } from './native-app.js';
 import { kidMode, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
 import { kidCall } from './kid.js';
 import { missedAt } from './missed-calls.js';
+import { t } from './texts.js';
 
 function setCallNote(kind, text) {
   callNote.className = kind ? `call-note ${kind}` : '';
@@ -83,7 +84,7 @@ function noteApiResult(ok, body) {
       log('identity mismatch detected again shortly after an auto-reload -- not reloading again automatically (would loop); sign out and back in if this persists');
       if (mismatchBanner) {
         const span = mismatchBanner.querySelector('span');
-        if (span) span.textContent = "Your saved login doesn't match your current session, even after reloading. Your login session may be unstable -- try signing out and back in.";
+        if (span) span.textContent = t("Your saved login doesn't match your current session, even after reloading. Your login session may be unstable -- try signing out and back in.");
         mismatchBanner.hidden = false;
       }
       return;
@@ -203,7 +204,7 @@ function startCallFromIdentity(identity, { role, channel, grant, ws, transport, 
   // already works (adds immediately, not contingent on them ever replying).
   // myContacts.add is idempotent (Set-based dedup in localSetFor), so this
   // is safe to call on every call attempt without growing unbounded.
-  if (peerEmail && myContacts) myContacts.add(peerEmail);
+  if (peerEmail && myContacts && !blockedEmails?.has(peerEmail)) myContacts.add(peerEmail);
   // CADS-webconference-demo#13: holderPriv/noisePriv deliberately left out
   // of this URL -- see run()'s matching comment for why (localStorage
   // recovery via myEmail instead). myEmail is unconditional rather than
@@ -379,6 +380,12 @@ function setSimplePins(v) { simplePins = v; }
 function setMyNames(v) { myNames = v; }
 function setBlockedEmails(v) { blockedEmails = v; }
 function setOnlyAcceptFromContacts(v) { onlyAcceptFromContacts = v; }
+// How a person is called everywhere on the screen.
+function nameOf(email) { return myNames?.get(email) || email; }
+// Whom tiles and start codes may call. Always asked, not only cleaned up when somebody is blocked or removed here: the
+// same done on another paired device arrives by sync and never touches the pins.
+function mayCall(email) { return myContacts.has(email) && !blockedEmails.has(email); }
+
 // Non-contact incoming attempts held for review instead of ringing
 // immediately (only populated when onlyAcceptFromContacts is on) -- see
 // showIncoming's gating logic. In-memory only: a real "missed request"
@@ -402,6 +409,13 @@ let pendingRequests = [];
 // signal, not a silent no-op, so an in-flight overlap joins the SAME
 // promise instead of being dropped.
 let refreshContactsInFlight = null;
+// From the last /contacts answer: email -> would a call reach them, because they are here or because their phone rings.
+let reachable = new Map();
+const canReach = (email) => reachable.get(email);
+function showPresence(there) {
+  convStatus.textContent = there ? t('reachable') : t('not reachable right now');
+  convStatus.dataset.online = there ? '1' : '0';
+}
 async function refreshContacts() {
   if (refreshContactsInFlight) return refreshContactsInFlight;
   refreshContactsInFlight = doRefreshContacts();
@@ -420,9 +434,8 @@ async function doRefreshContacts() {
   // accounts exist on the server, so it stays cheap even at a very large
   // total user count.
   const resp = mine.length ? await api(`/contacts?emails=${encodeURIComponent(mine.join(','))}`) : { contacts: [] };
-  const presence = new Map((resp.error ? [] : resp.contacts || []).map((c) => [c.email, c.online]));
-  const reachable = new Set((resp.contacts || []).filter((c) => c.reachable).map((c) => c.email));
-  const contacts = mine.map((email) => ({ email, online: presence.get(email) || false, reachable: reachable.has(email) }));
+  reachable = new Map((resp.error ? [] : resp.contacts || []).map((c) => [c.email, !!(c.online || c.reachable)]));
+  const contacts = mine.map((email) => ({ email, online: canReach(email) || false }));
   await renderContacts(contacts);
   // Reuses this SAME already-scoped presence fetch, same "no second poll"
   // reasoning as the open-conversation-header reuse just below -- simple
@@ -446,11 +459,7 @@ async function doRefreshContacts() {
   // open conversation's peer is always a contact (openConversation is only
   // ever reached from the contacts list), so its presence is already in
   // the map above at zero extra request cost.
-  if (currentConversationEmail && presence.has(currentConversationEmail)) {
-    const online = presence.get(currentConversationEmail);
-    convStatus.textContent = online ? 'online' : 'offline';
-    convStatus.dataset.online = online ? '1' : '0';
-  }
+  if (reachable.has(currentConversationEmail)) showPresence(canReach(currentConversationEmail));
 }
 
 // Renders the chat list (messenger-row: avatar, name, last-message preview,
@@ -462,7 +471,7 @@ async function doRefreshContacts() {
 let lastRendered = '';
 async function renderContacts(contacts) {
   const rows = await Promise.all(contacts.map(async ({ email, online }) => ({
-    email, online, missed: missedAt(email), name: myNames?.get(email) || email, last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
+    email, online, missed: missedAt(email), name: nameOf(email), last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
   })));
   if (myEmail) {
     const marks = readMarks();
@@ -504,21 +513,21 @@ async function renderContacts(contacts) {
     top.appendChild(nameEl);
     const preview = document.createElement('div');
     preview.className = 'msg-row-preview';
-    preview.textContent = 'No messages yet';
+    preview.textContent = t('No messages yet');
     // CADS-webconference-demo#159: lastMessage() reads one row, not the whole conversation; this runs on a 5s poll.
     if (last) {
       const time = document.createElement('span');
       time.className = 'msg-row-time';
       time.textContent = formatMsgTime(last.ts);
       top.appendChild(time);
-      const summary = last.kind === 'file' ? `${/^image/.test(last.fileMimeType) ? '📷' : /^video/.test(last.fileMimeType) ? '🎬' : '📎'} ${last.fileName || 'file'}` : last.text; // #50: a file has no text
+      const summary = last.kind === 'file' ? `${/^image/.test(last.fileMimeType) ? '📷' : /^video/.test(last.fileMimeType) ? '🎬' : '📎'} ${last.fileName || t('file')}` : last.text; // #50: a file has no text
       preview.textContent = last.from === 'me' ? `${last.pending ? '🕓' : '✓'} ${summary}` : summary;
     }
     body.append(top);
     if (missed) {
       const line = document.createElement('div');
       line.className = 'msg-row-missed';
-      line.textContent = `📞 Missed call, ${formatMsgTime(missed)}`;
+      line.textContent = t('📞 Missed call, {time}', { time: formatMsgTime(missed) });
       body.append(line);
     }
     body.append(preview);
@@ -527,7 +536,7 @@ async function renderContacts(contacts) {
     actions.className = 'msg-row-actions';
     const callBtn = document.createElement('button');
     callBtn.type = 'button';
-    callBtn.setAttribute('aria-label', `Call ${name}`);
+    callBtn.setAttribute('aria-label', t('Call {name}', { name }));
     callBtn.textContent = '📹';
     callBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -537,7 +546,7 @@ async function renderContacts(contacts) {
     const moreBtn = document.createElement('button');
     moreBtn.type = 'button';
     moreBtn.className = 'more';
-    moreBtn.setAttribute('aria-label', `More for ${name}`);
+    moreBtn.setAttribute('aria-label', t('More for {name}', { name }));
     moreBtn.textContent = '⋯';
     moreBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -565,51 +574,53 @@ function filterContacts() {
 }
 
 function showContactActions(email) {
-  const name = myNames?.get(email) || email;
+  const name = nameOf(email);
   const pinned = simplePins?.has(email) ?? false;
   const known = myContacts.has(email);
   showActions(name, [
-    currentConversationEmail !== email && { icon: '💬', label: 'Open chat', run: () => openConversation(email) },
-    { icon: '📹', label: 'Video call', run: () => callContact(email) },
+    currentConversationEmail !== email && { icon: '💬', label: t('Open chat'), run: () => openConversation(email) },
+    { icon: '📹', label: t('Video call'), run: () => callContact(email) },
     myNames && {
-      icon: '✎', label: 'Rename', run: () => { // the name stays on this device (see nameMapFor)
-        const next = prompt(`Name for ${email}:`, myNames.get(email) || '');
+      icon: '✎', label: t('Rename'), run: () => { // the name stays on this device (see nameMapFor)
+        const next = prompt(t('Name for {email}:', { email }), myNames.get(email) || '');
         if (next === null) return;
         myNames.set(email, next);
-        if (currentConversationEmail === email) convName.textContent = myNames.get(email) || email;
+        if (currentConversationEmail === email) convName.textContent = nameOf(email);
         refreshContacts();
       },
     },
     simplePins && {
-      icon: '📌', label: pinned ? 'Remove from the simple view' : 'Show in the simple view',
+      icon: '📌', label: pinned ? t('Remove from the simple view') : t('Show in the simple view'),
       run: () => { if (pinned) simplePins.remove(email); else simplePins.add(email); refreshContacts(); },
     },
-    { icon: '🖼', label: 'Choose a photo', run: () => choosePhoto(email) },
-    photosFor(myEmail).get(email) && { icon: '✖', label: 'Remove the photo', run: () => { photosFor(myEmail).set(email, null); refreshContacts(); } },
+    { icon: '🖼', label: t('Choose a photo'), run: () => choosePhoto(email) },
+    photosFor(myEmail).get(email) && { icon: '✖', label: t('Remove the photo'), run: () => { photosFor(myEmail).set(email, null); refreshContacts(); } },
     pinned && inFamilyApp && {
-      icon: '🏠', label: 'Start code for the tablet\'s home page', run: async () => {
+      icon: '🏠', label: t('Start code for the tablet\'s home page'), run: async () => {
         const code = startCodesFor(myEmail).of(email);
         const copied = await navigator.clipboard.writeText(code).then(() => true, () => false);
         showAlertOverlay({
-          title: `Start code for ${name}`,
-          body: `${code}\n\n${copied ? 'Copied. ' : ''}Whoever has this code can start a call to ${name} from this tablet in kids' mode. It does nothing on other devices.`,
+          title: t('Start code for {name}', { name }),
+          body: `${code}\n\n${copied ? `${t('Copied.')} ` : ''}${t("Whoever has this code can start a call to {name} from this tablet in kids' mode. It does nothing on other devices.", { name })}`,
         });
       },
     },
     {
-      icon: '🚫', label: 'Block', danger: true, run: async () => {
-        if (!await showConfirmOverlay({ title: `Block ${name}?`, body: 'They can no longer call or write to you. You can undo this in the settings.', confirmLabel: 'Block' })) return;
+      icon: '🚫', label: t('Block'), danger: true, run: async () => {
+        if (!await showConfirmOverlay({ title: t('Block {name}?', { name }), body: t('They can no longer call or write to you. You can undo this in the settings.'), confirmLabel: t('Block') })) return;
         blockedEmails.add(email);
         myContacts.remove(email);
+        simplePins?.remove(email);
         renderBlockedList();
         if (currentConversationEmail === email) closeConversation();
         refreshContacts();
       },
     },
     known && {
-      icon: '🗑', label: 'Remove contact', danger: true, run: async () => {
-        if (!await showConfirmOverlay({ title: `Remove ${name}?`, body: 'They disappear from your list. Your chat is kept and comes back if you add them again.', confirmLabel: 'Remove' })) return;
+      icon: '🗑', label: t('Remove contact'), danger: true, run: async () => {
+        if (!await showConfirmOverlay({ title: t('Remove {name}?', { name }), body: t('They disappear from your list. Your chat is kept and comes back if you add them again.'), confirmLabel: t('Remove') })) return;
         myContacts.remove(email);
+        simplePins?.remove(email);
         if (currentConversationEmail === email) closeConversation();
         refreshContacts();
       },
@@ -630,7 +641,7 @@ function choosePhoto(email) {
       refreshContacts();
     } catch (e) {
       log(`photo not usable: ${e.message || e}`);
-      showAlertOverlay({ title: 'This photo does not work', body: 'Please choose another picture.' });
+      showAlertOverlay({ title: t('This photo does not work'), body: t('Please choose another picture.') });
     }
   };
   input.click();
@@ -662,9 +673,8 @@ function renderSimpleScreen(contacts) {
   // child -- this container only ever holds dynamically-rendered pinned-
   // contact tiles, safe to fully clear every render.
   simpleTiles.textContent = '';
-  const pinned = simplePins ? simplePins.all() : [];
-  // The dot answers "can I call them now?", which a phone that can be woken also satisfies.
-  const byEmail = new Map(contacts.map((c) => [c.email, c.online || c.reachable]));
+  const pinned = simplePins ? simplePins.all().filter(mayCall) : [];
+  const byEmail = new Map(contacts.map((c) => [c.email, c.online]));
   simpleTilesEmpty.hidden = pinned.length > 0;
   for (const email of pinned) {
     const tile = document.createElement('button');
@@ -679,7 +689,7 @@ function renderSimpleScreen(contacts) {
     name.className = 'simple-tile-name';
     // Same fallback as the normal contacts list -- the display name if one's
     // been set (nameMapFor, e.g. "Mama"/"Papa"), the raw email otherwise.
-    name.textContent = myNames?.get(email) || email;
+    name.textContent = nameOf(email);
     tile.append(dot, icon, name);
     const missed = missedAt(email);
     if (missed) {
@@ -688,17 +698,9 @@ function renderSimpleScreen(contacts) {
       mark.textContent = '📞';
       tile.append(mark);
     }
-    tile.setAttribute('aria-label', `${name.textContent} anrufen${missed ? ', hat angerufen' : ''}`);
-    tile.addEventListener('click', () => {
-      // Exact same reuse the normal contacts list's own 📞 button already
-      // established (contacts.js's callBtn handler) -- sets the real
-      // dial-form's target and submits it for real, same ringing/accept
-      // flow, same error handling, zero duplicated call-setup logic. Skips
-      // openConversation() (messenger-UI-specific, not needed here).
-      if (kidMode()) { kidCall(email); return; }
-      dialEmailInput.value = email;
-      dialForm.requestSubmit();
-    });
+    tile.setAttribute('aria-label', t(missed ? 'Call {name}, has called' : 'Call {name}', { name: name.textContent }));
+    // With its own calling screen: the call note and "Cancel call" are in the messenger, which this view hides.
+    tile.addEventListener('click', () => kidCall(email));
     simpleTiles.appendChild(tile);
   }
 }
@@ -713,22 +715,22 @@ function renderRequests() {
     const li = document.createElement('li');
     const avatar = document.createElement('div');
     avatar.className = 'contact-avatar';
-    avatar.textContent = (email[0] || '?').toUpperCase();
+    avatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
     const body = document.createElement('div');
     body.className = 'msg-row-body';
     const nameEl = document.createElement('div');
     nameEl.className = 'msg-row-name';
-    nameEl.textContent = email;
+    nameEl.textContent = nameOf(email);
     const note = document.createElement('div');
     note.className = 'msg-row-preview';
-    note.textContent = 'Wants to be added to your contacts';
+    note.textContent = t('Wants to be added to your contacts');
     body.append(nameEl, note);
     const actions = document.createElement('div');
     actions.className = 'msg-request-actions';
     const acceptBtn = document.createElement('button');
     acceptBtn.type = 'button';
     acceptBtn.className = 'accept';
-    acceptBtn.textContent = 'Add';
+    acceptBtn.textContent = t('Add');
     acceptBtn.addEventListener('click', () => {
       myContacts.add(email);
       pendingRequests = pendingRequests.filter((r) => r.email !== email);
@@ -738,7 +740,7 @@ function renderRequests() {
     const declineBtn = document.createElement('button');
     declineBtn.type = 'button';
     declineBtn.className = 'decline';
-    declineBtn.textContent = 'Dismiss';
+    declineBtn.textContent = t('Dismiss');
     declineBtn.addEventListener('click', () => {
       pendingRequests = pendingRequests.filter((r) => r.email !== email);
       api('/contact-requests/clear', { body: { email: myEmail, fromEmail: email } }).catch(() => {});
@@ -770,6 +772,10 @@ export {
   simplePins,
   myNames,
   blockedEmails,
+  nameOf,
+  mayCall,
+  canReach,
+  showPresence,
   onlyAcceptFromContacts,
   myEmail,
   myIdentity,

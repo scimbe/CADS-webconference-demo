@@ -1,12 +1,13 @@
-// The screens of the kids' mode (kid-store.js): calling, being called, nobody there, and the magic mirror. Pictures and
+// The screens of the kids' mode (kid-store.js) and, for calling somebody, of the simple view: calling, being called, nobody there, and the magic mirror. Pictures and
 // colours carry the meaning, the texts are for grown-ups and screen readers. In the Android app the tablet's own home
 // page starts them ({type:'open'}) and gets the screen back when they end ({type:'kid-leave'}), see native-app.js.
 import { getLocalMedia } from './camera.js';
 import { attachPicker, stopVideoFilterCompositor } from './video-filters.js';
-import { btnHangup, connectingBanner } from './ui-dom.js';
-import { nameMapFor } from './contacts.js';
+import { btnHangup, connectingBanner, simpleScreen } from './ui-dom.js';
+import { nameMapFor, mayCall } from './contacts.js';
 import { leaveKidScreen, reportKidState } from './native-app.js';
 import { kidMode, photosFor, startCodesFor, portrait } from './kid-store.js';
+import { t, lang } from './texts.js';
 
 const stage = document.getElementById('kid-stage');
 const ring = document.getElementById('kid-ring');
@@ -15,6 +16,7 @@ const NOBODY_MS = 5000;
 let me = null;         // {email, dial(email), cancel()} once the dialer runs
 let calling = null;    // the e-mail address being called
 let nobodyTimer = null;
+const ownScreens = () => kidMode() || !simpleScreen.hidden; // the messenger with its call note is not on the screen
 let mirror = null;     // {media} while the mirror is open; media comes later, after the camera question
 
 function person(email, myEmail) {
@@ -40,6 +42,7 @@ function row(...buttons) {
 }
 function show(el, kind, label, ...parts) {
   el.className = `kid-screen ${kind}`;
+  el.lang = lang;
   el.setAttribute('aria-label', label);
   el.replaceChildren(...parts);
   el.hidden = false;
@@ -47,13 +50,13 @@ function show(el, kind, label, ...parts) {
 
 function callingScreen(email, myEmail, onHangup) {
   const p = person(email, myEmail);
-  show(stage, 'kid-pulse', `Ich rufe ${p.name} an`, ...p.parts, row(round('✖', 'Auflegen', 'red', onHangup)));
+  show(stage, 'kid-pulse', t('Calling {name}', { name: p.name }), ...p.parts, row(round('✖', t('Hang up'), 'red', onHangup)));
 }
 
 // ---- Calling somebody
 
 function kidCall(email) {
-  if (calling || !ring.hidden) return;
+  if (calling || !ring.hidden || !mayCall(email)) return;
   closeMirror();
   clearTimeout(nobodyTimer);
   calling = email;
@@ -69,8 +72,8 @@ function kidNobody() {
   calling = null;
   const done = () => { clearTimeout(nobodyTimer); finish('unanswered'); };
   const note = document.createElement('p');
-  note.textContent = 'Kann gerade nicht. Probier es später noch mal.';
-  show(stage, 'kid-nobody', `${p.name} kann gerade nicht`, ...p.parts, note, row(round('🏠', 'Zurück', 'light', done)));
+  note.textContent = t('Cannot talk right now. Try again later.');
+  show(stage, 'kid-nobody', t('{name} cannot talk right now', { name: p.name }), ...p.parts, note, row(round('🏠', t('Back'), 'light', done)));
   nobodyTimer = setTimeout(done, NOBODY_MS);
 }
 
@@ -85,9 +88,9 @@ function finish(result) {
 function kidRing(email, { accept, decline }) {
   if (!kidMode()) return;
   const p = person(email, me.email);
-  show(ring, 'kid-pulse', `${p.name} ruft an`, ...p.parts, row(
-    round('✖', 'Ablehnen', 'red', decline),
-    round('📞', 'Annehmen', 'green', () => { closeMirror(); accept(); }),
+  show(ring, 'kid-pulse', t('{name} is calling', { name: p.name }), ...p.parts, row(
+    round('✖', t('Decline'), 'red', decline),
+    round('📞', t('Accept'), 'green', () => { closeMirror(); accept(); }),
   ));
 }
 function kidRingOver() {
@@ -96,13 +99,13 @@ function kidRingOver() {
 }
 // Answered, until the page has reloaded into the call.
 function kidConnecting(email) {
-  if (!kidMode()) return;
+  if (!ownScreens()) return;
   closeMirror();
   callingScreen(email, me.email, () => { leaveKidScreen(); location.reload(); });
   reportKidState('calling');
 }
 function kidCallGone() {
-  if (kidMode()) finish();
+  if (ownScreens()) finish();
 }
 
 // ---- In the call: the same picture until the other side is there, then the call screen, styled by kid.css
@@ -112,8 +115,8 @@ function kidCallScreen(peerEmail, myEmail) {
   if (peerEmail && myEmail) {
     const { name, parts } = person(peerEmail, myEmail);
     document.getElementById('kid-peer').replaceChildren(portrait(name, photosFor(myEmail).get(peerEmail)));
-    show(stage, 'kid-pulse', `Ich rufe ${name} an`, ...parts,
-      row(round('✖', 'Auflegen', 'red', () => (btnHangup.onclick ? btnHangup.click() : (leaveKidScreen(), location.replace(location.pathname))))));
+    show(stage, 'kid-pulse', t('Calling {name}', { name }), ...parts,
+      row(round('✖', t('Hang up'), 'red', () => (btnHangup.onclick ? btnHangup.click() : (leaveKidScreen(), location.replace(location.pathname))))));
   }
   const watch = new MutationObserver(() => {
     if (!connectingBanner.hidden) return;
@@ -134,8 +137,8 @@ async function openMirror() {
   video.autoplay = video.muted = video.playsInline = true;
   const picker = document.createElement('div');
   picker.className = 'kid-mirror-picker';
-  glass.append(video, round('🏠', 'Zurück', 'light', leaveMirror));
-  show(stage, 'kid-mirror', 'Zauberspiegel', glass, picker);
+  glass.append(video, round('🏠', t('Back'), 'light', leaveMirror));
+  show(stage, 'kid-mirror', t('Magic mirror'), glass, picker);
   reportKidState('mirror');
   const media = await getLocalMedia({ audio: false });
   if (mirror !== mine) { // left, or a call came, while the camera was starting
@@ -144,7 +147,7 @@ async function openMirror() {
   }
   if (media.kind !== 'media') {
     const note = document.createElement('p');
-    note.textContent = 'Die Kamera geht gerade nicht.';
+    note.textContent = t('The camera does not work right now.');
     video.replaceWith(note);
     return;
   }

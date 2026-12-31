@@ -6,6 +6,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { loadJson, saveJson, isObject } = require('./state-file.js');
 
 const DAY_MS = 24 * 3600 * 1000;
 const ITEM_TTL_MS = 30 * DAY_MS;
@@ -27,23 +28,22 @@ const ID = /^[0-9a-f]{32}$/;
 function createMailbox({ dir, now = Date.now }) {
   const enabled = !!dir;
   const items = new Map(); // id -> {id, from, to, parts, sealed: {noisePub: base64}, got: [noisePub], received, bytes, createdAt, readyAt, pickedUpAt}
-  let keys = {}; // email -> [{noisePub, holderPub, seenAt}], newest last
+  let keys = {}; // email -> [{noisePub, holderPub, seenAt, by: [device pass id or 'login']}], newest last
   const keysFile = enabled && path.join(dir, 'keys.json');
   const metaFile = (id) => path.join(dir, `${id}.json`);
   const bodyFile = (id) => path.join(dir, `${id}.bin`);
 
   function writeJson(file, value) {
     const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flush: true });
     fs.renameSync(tmp, file);
   }
 
   if (enabled) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { keys = JSON.parse(fs.readFileSync(keysFile, 'utf8')); } catch (e) {
-      if (e.code !== 'ENOENT') console.error(`bridge: could not load ${keysFile}: ${e.message}`);
-    }
+    keys = loadJson(keysFile, isObject) || {};
     for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith('damaged-') && now() - fs.statSync(path.join(dir, name)).mtimeMs > ITEM_TTL_MS) fs.rmSync(path.join(dir, name));
       const id = name.split('.')[0];
       if (!ID.test(id)) continue;
       if (!name.endsWith('.json')) { // an upload the restart cut off has no .json yet
@@ -51,8 +51,8 @@ function createMailbox({ dir, now = Date.now }) {
         continue;
       }
       try { items.set(id, JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))); } catch (e) {
-        console.error(`bridge: dropping unreadable mailbox item ${id}: ${e.message}`);
-        remove(id);
+        console.error(`bridge: setting unreadable mailbox item ${id} aside (${e.code || e.name})`);
+        for (const f of [bodyFile(id), metaFile(id)]) if (fs.existsSync(f)) fs.renameSync(f, path.join(dir, `damaged-${path.basename(f)}`));
       }
     }
   }
@@ -72,13 +72,34 @@ function createMailbox({ dir, now = Date.now }) {
   }
 
   // Only for a verified email: whoever is listed here can read what is sent to it from now on.
-  function sawKey(email, holderPub, noisePub) {
+  // passId: the device pass it came with, none after a login in a browser.
+  function sawKey(email, holderPub, noisePub, passId = 'login') {
     if (!enabled) return;
     const list = Object.hasOwn(keys, email) ? keys[email] : [];
     const known = list.find((k) => k.noisePub === noisePub && k.holderPub === holderPub);
-    if (known && now() - known.seenAt < DAY_MS) return;
-    keys[email] = [...list.filter((k) => k !== known && now() - k.seenAt < KEY_UNUSED_MS), { noisePub, holderPub, seenAt: now() }].slice(-KEYS_PER_EMAIL);
-    try { writeJson(keysFile, keys); } catch (e) { console.error(`bridge: could not persist mailbox keys: ${e.message}`); }
+    if (known?.by?.includes(passId) && now() - known.seenAt < DAY_MS) return;
+    const by = [...(known?.by || []).filter((id) => id !== passId), passId].slice(-10);
+    keys[email] = [...list.filter((k) => k !== known && now() - k.seenAt < KEY_UNUSED_MS), { noisePub, holderPub, seenAt: now(), by }].slice(-KEYS_PER_EMAIL);
+    try { saveJson(keysFile, keys); } catch (e) { console.error(`bridge: could not persist mailbox keys: ${e.message}`); }
+  }
+
+  // A device was locked: nothing more is encrypted for its key, and what already waits for it goes. Unless the key is
+  // still in use elsewhere: paired devices share one.
+  function dropPass(email, passId, isActive) {
+    if (!enabled || !Object.hasOwn(keys, email)) return;
+    const before = keys[email];
+    keys[email] = before
+      .map((k) => (k.by?.includes(passId) ? { ...k, by: k.by.filter((id) => id === 'login' || isActive(id)) } : k))
+      .filter((k) => !k.by || k.by.length);
+    try { saveJson(keysFile, keys, { forget: true }); } catch (e) { console.error(`bridge: could not persist mailbox keys: ${e.message}`); }
+    const gone = before.map((k) => k.noisePub).filter((noisePub) => !keys[email].some((k) => k.noisePub === noisePub));
+    if (!gone.length) return;
+    for (const item of [...items.values()].filter((i) => i.to === email)) {
+      for (const noisePub of gone) delete item.sealed[noisePub];
+      item.got = item.got.filter((noisePub) => !gone.includes(noisePub));
+      if (item.got.length === Object.keys(item.sealed).length) remove(item.id);
+      else if (item.readyAt) try { writeJson(metaFile(item.id), item); } catch (e) { console.error(`bridge: could not persist a mailbox item: ${e.message}`); }
+    }
   }
   const keysOf = (email) => (Object.hasOwn(keys, email) ? keys[email] : []).filter((k) => now() - k.seenAt < KEY_UNUSED_MS);
 
@@ -121,10 +142,17 @@ function createMailbox({ dir, now = Date.now }) {
     if (n < item.received) return { ready: !!item.readyAt, again: true };
     if (n !== item.received || n >= item.parts) return { status: 409, error: 'part out of order' };
     if (!bytes.length || bytes.length > PART_BYTES) return { status: 413, error: 'bad part size' };
+    // an earlier try may have stopped halfway, on a full disk for example
+    fs.truncateSync(bodyFile(id), item.bytes.reduce((a, b) => a + b, 0));
     fs.appendFileSync(bodyFile(id), bytes);
     item.bytes.push(bytes.length);
     item.received++;
-    if (item.received === item.parts) ready(item);
+    try { if (item.received === item.parts) ready(item); } catch (e) { // not stored: the sender has to send this part again
+      delete item.readyAt;
+      item.bytes.pop();
+      item.received--;
+      throw e;
+    }
     return { ready: !!item.readyAt };
   }
 
@@ -159,7 +187,7 @@ function createMailbox({ dir, now = Date.now }) {
   }
 
   const recipientOf = (id) => items.get(id)?.to;
-  return { enabled, sawKey, keysOf, start, part, inbox, read, done, sweep, recipientOf };
+  return { enabled, sawKey, dropPass, keysOf, start, part, inbox, read, done, sweep, recipientOf };
 }
 
 module.exports = { createMailbox, PART_BYTES };

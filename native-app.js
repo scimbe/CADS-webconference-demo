@@ -8,6 +8,7 @@
 //               {type:'call-with', email}      this page is a call with this person
 //               {type:'call-over'}             it has ended, the start page is on its way
 //               {type:'missed-seen', from}     somebody has seen that this person called
+//               {type:'open-settings', what}   'app' or 'notifications': open Android's settings for this app (from 0.7.0)
 //               {type:'check-update'}          look for a new version now, answered with 'update'
 //               {type:'save', name, mime, size}, then {type:'save-part', data} in base64 until size is reached: put a
 //                                              file into the device's gallery or downloads; each answered with 'saved'
@@ -17,8 +18,9 @@
 //               {type:'kid-leave', result, home}  kids' mode: done, back to where the child came from; result 'unanswered'
 //                                              if nobody could be reached; home: the child asked to leave, so leave
 //                                              even if it opened this app itself
-// From the app: {type:'app', version, save, notify}  its version; save: it can store files on this device;
-//                                              notify: Android lets it show notifications
+// From the app: {type:'app', version, save, notify, settings}  its version; save: it can store files on this device;
+//                                              notify: Android lets it show notifications; settings: it understands
+//                                              'open-settings'. Comes again whenever the app is back on the screen
 //               {type:'missed', calls: [{from, at}]}  calls nobody answered while this client was not running
 //               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now) or 'failed'
 //               {type:'saved', ok}
@@ -33,6 +35,9 @@
 //                                              Not only in kids' mode, like the next one
 //               {type:'open', what:'mail', from}  the user tapped the message about something new from that person
 //               {type:'can-go-home'}          the app understands 'home' above (from 0.5.2)
+import { showAlertOverlay } from './ui-dom.js';
+import { t } from './texts.js';
+
 const app = globalThis.familyApp || null;
 const inFamilyApp = !!app;
 
@@ -42,6 +47,7 @@ let appInfo = null;         // {version, save}; stays null with an app from befo
 let gotAppInfo = null;
 const appInfoCame = new Promise((r) => { gotAppInfo = r; });
 let savedAnswer = null;
+const SETTINGS_KEY = 'ct-webconference-app-settings'; // the call page never says 'hello', so it knows this from the start page
 
 function post(message) {
   app?.postMessage(JSON.stringify(message));
@@ -58,7 +64,12 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
     else if (msg.type === 'open') { post({ type: 'opened' }); onOpen(msg); }
     else if (msg.type === 'background') onBackground();
     else if (msg.type === 'missed') onMissed(Array.isArray(msg.calls) ? msg.calls : []);
-    else if (msg.type === 'app') { appInfo = msg; gotAppInfo(); onApp(msg); }
+    else if (msg.type === 'app') {
+      appInfo = msg;
+      sessionStorage.setItem(SETTINGS_KEY, msg.settings === true ? '1' : '0');
+      gotAppInfo();
+      onApp(msg);
+    }
     else if (msg.type === 'update') onUpdate(msg.state);
     else if (msg.type === 'saved') savedAnswer?.(msg.ok === true);
     else if (msg.type === 'can-go-home') document.getElementById('kid-home-btn').hidden = false;
@@ -92,6 +103,17 @@ const reportKidState = (state) => post({ type: 'kid-state', state });
 const leaveKidScreen = (result) => post({ type: 'kid-leave', result });
 const reportMissedSeen = (from) => post({ type: 'missed-seen', from });
 const checkForUpdate = () => post({ type: 'check-update' });
+
+// what: 'app' (camera, microphone) or 'notifications'. An app from before 0.7.0 ignores the message, so say the way.
+function openAppSettings(what) {
+  if (!app) return;
+  post({ type: 'open-settings', what });
+  if (sessionStorage.getItem(SETTINGS_KEY) === '1') return;
+  showAlertOverlay({
+    title: t('Please switch it on in the settings'),
+    body: what === 'notifications' ? t('Android settings → Apps → Familienruf → Notifications') : t('Android settings → Apps → Familienruf → Permissions'),
+  });
+}
 
 const SAVE_PART = 384 * 1024; // a multiple of 3, so the pieces of base64 have no padding in between
 const canSave = () => appInfo?.save === true;
@@ -133,14 +155,22 @@ function reportCallGone() {
   post({ type: 'call-gone' });
 }
 
+const SIGN_OUT_WAIT_MS = 5000;
 // Must run while the login is still valid, otherwise the bridge keeps ringing this device for the old account.
 async function signOutFamilyApp(email, api) {
   if (!app) return;
-  if (device) await api('/push/unregister', { body: { email, token: device.token } });
-  await api('/device/sign-out', { body: {} });
+  // Without a network a request can hang for minutes, and the app must hear about it in any case.
+  const ask = (path, body) => Promise.race([api(path, { body }), new Promise((r) => setTimeout(() => r({ error: 'no answer' }), SIGN_OUT_WAIT_MS))]);
+  if (device) await ask('/push/unregister', { email, token: device.token });
+  const resp = await ask('/device/sign-out', {});
   device = null;
   lastShared = '';
   post({ type: 'signed-out' });
+  // The pass is an HttpOnly cookie: only the bridge or, from 0.7.0, the app can take it away.
+  if (resp.error) await showAlertOverlay({
+    title: t('No connection'),
+    body: t('This device may still be signed in. Please open Familienruf in a web browser and lock it there: Settings → Phones and tablets.'),
+  });
 }
 
-export { reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };
+export { reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };

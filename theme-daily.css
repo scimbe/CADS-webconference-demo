@@ -70,7 +70,7 @@ html[data-look="daily"] button.ctl{background:var(--paper);color:var(--ink);bord
 html[data-look="daily"] button.ctl:hover{border-color:var(--ink);background:#fff}
 html[data-look="daily"] button.ctl.hangup{background:var(--danger);border-color:var(--ink);color:#fff}
 html[data-look="daily"] .video-tile{border:3px solid var(--ink);border-radius:6px}
-html[data-look="daily"] .status-pill{border:2px solid var(--ink);color:var(--ink);background:var(--paper)}
+html[data-look="daily"] .status-pill,html[data-look="daily"] #call-screen .status-pill{border:2px solid var(--ink);color:var(--ink);background:var(--paper)}
 html[data-look="daily"] .connecting-banner{background:var(--paper);border:2px solid var(--ink);color:var(--ink)}
 html[data-look="daily"] .connecting-banner .spinner{border-color:rgba(0,0,0,.2);border-top-color:var(--d-b)}
 

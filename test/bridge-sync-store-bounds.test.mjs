@@ -106,7 +106,9 @@ test('the sync store is still persisted to disk (debounced, flushed on SIGTERM)'
       messages: [{ conversation: 'me@x.com->you@x.com', seq: 1, from: 'me', ts: 1, kind: 'text', iv: [1], ciphertext: [1] }],
     });
     await new Promise((r) => setTimeout(r, 3000)); // past SYNC_STORE_PERSIST_DEBOUNCE_MS
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'sync-store.json'), 'utf8'));
-    assert.equal(saved['me@x.com'].messages.length, 1);
+    const name = `${crypto.createHash('sha256').update('me@x.com').digest('hex')}.json`;
+    const file = path.join(dir, 'sync-store.json.d', name);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).messages.length, 1);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   });
 });

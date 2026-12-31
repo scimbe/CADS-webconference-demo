@@ -11,7 +11,8 @@ const MAX_LINE = 300;
 
 const mask = (text, max) => String(text ?? '').slice(0, max * 2)
   .replace(/[^\s@"'<>(),;:]+@[^\s@"'<>(),;:]+/g, '<mail>').replace(/\b(grant|holderPriv|noisePriv|token|key|code)=[^&\s"]+/gi, '$1=<key>')
-  .replace(/\b[0-9a-f]{24,}\b/gi, '<key>').replace(/\b(\d{1,3}\.){3}\d{1,3}\b/g, '<ip>').slice(0, max);
+  .replace(/\b[0-9a-f]{24,}\b/gi, '<key>').replace(/\b(\d{1,3}\.){3}\d{1,3}\b/g, '<ip>')
+  .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:?)*/gi, '<ip>').slice(0, max);
 
 // Without `file` reports are off and the route answers 503.
 function createReports({ file, now = Date.now }) {

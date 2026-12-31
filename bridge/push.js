@@ -4,7 +4,7 @@
 // The payload is AES-256-GCM encrypted with a key the app generated and handed over at registration, so Google
 // relays the wake-up but does not learn who is calling whom.
 const crypto = require('crypto');
-const fs = require('fs');
+const { loadJson, saveJson, isObject } = require('./state-file.js');
 
 const SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const MAX_DEVICES_PER_EMAIL = 5;
@@ -35,17 +35,11 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
   // email -> [{ token, key, holderPub, passId, updatedAt }]. holderPub is kept because the bridge's directory is lost on a
   // restart, and a closed app cannot register again until it has been woken.
   const devices = new Map();
-  try {
-    for (const [email, list] of Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))) devices.set(email, list);
-  } catch (e) {
-    if (e.code !== 'ENOENT') console.error(`bridge: could not load ${file}: ${e.message} -- starting with no push devices`);
-  }
+  for (const [email, list] of Object.entries(loadJson(file, isObject) || {})) if (Array.isArray(list)) devices.set(email, list);
 
-  function persist() {
-    const tmp = `${file}.tmp-${process.pid}`;
+  function persist(options) {
     try {
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(devices)), { mode: 0o600 });
-      fs.renameSync(tmp, file);
+      saveJson(file, Object.fromEntries(devices), options);
     } catch (e) {
       console.error(`bridge: could not persist push devices to ${file}: ${e.message}`);
     }
@@ -80,7 +74,7 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
   function dropPass(passId) {
     const own = [...devices.values()].flat().filter((d) => d.passId === passId);
     for (const device of own) drop(device.token);
-    if (own.length) persist();
+    if (own.length) persist({ forget: true });
   }
 
   let access = null; // { token, expiresAt }

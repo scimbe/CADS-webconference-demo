@@ -2,6 +2,7 @@
 // chooser of an Android WebView offers no camera.
 import { incomingCard, callScreen, log } from './ui-dom.js';
 import { MAX_MAIL_BYTES } from './mailbox.js';
+import { t } from './texts.js';
 
 const screen = document.getElementById('chat-camera');
 const VIDEO_BITS = 2_500_000;
@@ -58,7 +59,7 @@ function message(text) {
   p.className = 'chat-camera-note';
   p.setAttribute('role', 'alert');
   p.textContent = text;
-  screen.replaceChildren(p, bar(button('✕', 'Close', close)));
+  screen.replaceChildren(p, bar(button('✕', t('Close'), close)));
 }
 
 // Opens the camera; `send(blob, name)` gets what the person decided to send.
@@ -72,14 +73,14 @@ async function openChatCamera(send) {
 async function live() {
   const mine = ++turn;
   release();
-  screen.replaceChildren(bar(button('✕', 'Close', close)));
+  screen.replaceChildren(bar(button('✕', t('Close'), close)));
   let got;
   try {
     got = await navigator.mediaDevices.getUserMedia({ video: { ...CAMERA, facingMode: facing } });
   } catch (e) {
     if (mine !== turn) return;
     log(`chat camera: ${e.name || e}`);
-    message(e.name === 'NotAllowedError' ? 'The camera is not allowed. Allow it in the settings of this app or browser.' : 'No camera available.');
+    message(e.name === 'NotAllowedError' ? t('The camera is not allowed. Allow it in the settings of this app or browser.') : t('No camera available.'));
     return;
   }
   if (mine !== turn) { got.getTracks().forEach((t) => t.stop()); return; }
@@ -90,14 +91,14 @@ async function live() {
   view.classList.toggle('mirrored', (got.getVideoTracks()[0].getSettings().facingMode ?? facing) === 'user');
   view.srcObject = got;
   view.play().catch(() => {});
-  const photo = button('📷', 'Take a photo', () => takePhoto(view), 'main');
+  const photo = button('📷', t('Take a photo'), () => takePhoto(view), 'main');
   photo.disabled = true;
   view.onloadeddata = () => { photo.disabled = false; };
-  const parts = [button('✕', 'Close', close), photo];
-  if (typeof MediaRecorder === 'function') parts.push(button('🎬', 'Record a video', () => record(view)));
+  const parts = [button('✕', t('Close'), close), photo];
+  if (typeof MediaRecorder === 'function') parts.push(button('🎬', t('Record a video'), () => record(view)));
   const cameras = await navigator.mediaDevices.enumerateDevices().then((all) => all.filter((d) => d.kind === 'videoinput').length, () => 1);
   if (mine !== turn) return;
-  if (cameras > 1) parts.push(button('🔄', 'Switch camera', () => { facing = facing === 'user' ? 'environment' : 'user'; live(); }));
+  if (cameras > 1) parts.push(button('🔄', t('Switch camera'), () => { facing = facing === 'user' ? 'environment' : 'user'; live(); }));
   screen.replaceChildren(view, bar(...parts));
   photo.focus({ preventScroll: true });
 }
@@ -115,12 +116,12 @@ async function takePhoto(view) {
   c.getContext('2d').drawImage(view, 0, 0);
   const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
   if (mine !== turn) return;
-  if (blob) review(blob, fileName('Photo', 'jpg')); else message('That did not work.');
+  if (blob) review(blob, fileName(t('Photo'), 'jpg')); else message(t('That did not work.'));
 }
 
 async function record(view) {
   const mine = ++turn; // nothing else on this screen may start meanwhile
-  const wait = bar(button('✕', 'Close', close));
+  const wait = bar(button('✕', t('Close'), close));
   screen.replaceChildren(view, wait);
   // Only now: a photo needs no microphone. Without one the video has no sound.
   const mic = await navigator.mediaDevices.getUserMedia({ audio: true }).catch((e) => { log(`chat camera: no sound (${e.name || e})`); return null; });
@@ -135,7 +136,7 @@ async function record(view) {
   } catch (e) {
     log(`chat camera: ${e.message || e}`);
     release();
-    message('Recording does not work on this device.');
+    message(t('Recording does not work on this device.'));
     return;
   }
   recorder = rec;
@@ -156,9 +157,9 @@ async function record(view) {
     if (mine !== turn || discard) return;
     const type = rec.mimeType.split(';')[0] || 'video/webm';
     const blob = new Blob(pieces, { type });
-    if (blob.size) review(blob, fileName('Video', type === 'video/mp4' ? 'mp4' : 'webm')); else message('That did not work.');
+    if (blob.size) review(blob, fileName('Video', type === 'video/mp4' ? 'mp4' : 'webm')); else message(t('That did not work.'));
   };
-  const stop = button('⏹', 'Stop recording', () => { if (rec.state === 'recording') rec.stop(); }, 'main');
+  const stop = button('⏹', t('Stop recording'), () => { if (rec.state === 'recording') rec.stop(); }, 'main');
   screen.replaceChildren(view, time, bar(stop));
   stop.focus({ preventScroll: true });
 }
@@ -170,10 +171,10 @@ function review(blob, name) {
   const video = blob.type.startsWith('video/');
   const e = document.createElement(video ? 'video' : 'img');
   e.className = 'chat-camera-view';
-  if (video) { e.controls = true; e.playsInline = true; } else e.alt = 'The photo you took';
+  if (video) { e.controls = true; e.playsInline = true; } else e.alt = t('The photo you took');
   e.src = url;
-  const send = button('➤', 'Send', () => { const run = onSend; close(); run?.(blob, name); }, 'main');
-  screen.replaceChildren(e, bar(button('✕', 'Close', close), button('↩', 'Take again', live), send));
+  const send = button('➤', t('Send'), () => { const run = onSend; close(); run?.(blob, name); }, 'main');
+  screen.replaceChildren(e, bar(button('✕', t('Close'), close), button('↩', t('Take again'), live), send));
   send.focus({ preventScroll: true });
 }
 

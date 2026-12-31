@@ -10,12 +10,12 @@
 // (CADS-webconference-demo#91); every function/const here is a verbatim
 // move, comments included, with no behavior change.
 
-import * as wasm from './pkg/ct_agent_wasm.js';
 import { TAG_CHAT, TAG_FILE_INIT, TAG_FILE_CHUNK, MAX_FILE_BYTES, FILE_CHUNK_BYTES, NO_CAMERA_SENTINEL } from './call-protocol.js';
-import { writeFramed, readFramed, joinChannel, sendTaggedFrame, CHANNEL_OPEN_TIMEOUT_MS } from './call-transport-shared.js';
+import { readFramed, joinChannel, sendTaggedFrame } from './call-transport-shared.js';
+import { noiseHandshake } from './peer-keys.js';
 import { computeAttestation, ensureWasmInit } from './identity.js';
 import {
-  chatInput, chatSend, chatForm, remoteEmpty, log, addChatMessage, notifyIfHidden, playMessageSound,
+  chatInput, chatSend, chatForm, log, addChatMessage, notifyIfHidden, playMessageSound,
 } from './ui-dom.js';
 import { currentConversationEmail, appendConvMessage, markConvMessageDelivered } from './messenger-ui.js';
 import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests } from './contacts.js';
@@ -24,6 +24,8 @@ import { inFamilyApp, saveToDevice } from './native-app.js';
 import { postArrived } from './kid-post.js';
 import { isValidSeq, fileType } from './chatStore.js';
 import { sendMail, receiveMail } from './mailbox.js';
+import { showPeerNotice } from './call-notices.js';
+import { t } from './texts.js';
 
 // CADS-webconference-demo#21: markDelivered() used to run immediately after
 // send(), with nothing confirming the peer actually got the frame -- a
@@ -148,19 +150,10 @@ function fileTransferWindowMs(sizeBytes) {
 // fast" fix as establishChannelSession's own matching comment -- these
 // readFramed calls had no timeout override and inherited the full 60s
 // ambient STALL_TIMEOUT_MS.
-async function connectBackgroundChannel(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller) {
+async function connectBackgroundChannel(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller, peerEmail) {
   const { stream, peerNoiseHex } = await joinChannel(wsUrl, grantHex, holderPrivHex);
   if (!peerNoiseHex) throw new Error('no peer Noise key in ack -- peer not registered with a Noise key');
-  const hs = isCaller ? wasm.NoiseHandshake.newInitiator(noisePrivHex, peerNoiseHex) : wasm.NoiseHandshake.newResponder(noisePrivHex);
-  if (isCaller) {
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-  } else {
-    hs.readMessage(await readFramed(stream, CHANNEL_OPEN_TIMEOUT_MS));
-    await writeFramed(stream, hs.writeMessage(new Uint8Array(0)));
-  }
-  if (!hs.isFinished()) throw new Error('Noise handshake did not finish after 2 messages');
-  return { stream, noiseTransport: hs.intoTransport() };
+  return { stream, noiseTransport: await noiseHandshake(stream, { peerNoiseHex, noisePrivHex, isCaller, peerEmail }) };
 }
 
 // Flushes this identity's own outbox, then listens for up to
@@ -331,9 +324,10 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
           send(JSON.stringify({ ack: seq }));
           if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage(recorded);
           refreshContacts();
-          notifyIfHidden(peerEmail, `📎 ${name || 'Sent a file'}`); // CADS-webconference-demo#55/#56
+          notifyIfHidden(peerEmail, `📎 ${name || t('A file')}`); // CADS-webconference-demo#55/#56
           postArrived();
-          keepInGallery(name, mimeType, fileBytes);
+          noteStranger(peerEmail.toLowerCase());
+          keepInGallery(peerEmail.toLowerCase(), name, mimeType, fileBytes);
           playMessageSound();
         }
         continue;
@@ -366,6 +360,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true });
         send(JSON.stringify({ ack: seq })); // CADS-webconference-demo#21 -- see createAckWaiter's comment
         if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage({ from: 'peer', text, pending: false });
+        noteStranger(peerEmail.toLowerCase());
         refreshContacts(); // updates the list-pane preview text
         postArrived();
         notifyIfHidden(peerEmail, text); // CADS-webconference-demo#55/#56
@@ -425,12 +420,20 @@ async function sendMessage(identity, peerEmail, { text, blob, name }) {
   return !(await dialerChatStore.pendingOutbox(email)).some((m) => m.seq === seq);
 }
 
-// Received pictures and videos also go into the phone's gallery, unless switched off in the settings. Never on a child's tablet.
+// Received pictures and videos also go into the phone's gallery, unless switched off in the settings. Never on a child's
+// tablet, and never from somebody who is not a contact.
 const GALLERY_OFF_KEY = 'ct-webconference-gallery-off';
-function keepInGallery(name, said, bytes) {
+function keepInGallery(from, name, said, bytes) {
   const mime = fileType(said, name);
-  if (!inFamilyApp || kidMode() || localStorage.getItem(GALLERY_OFF_KEY) === '1') return;
+  if (!inFamilyApp || kidMode() || !myContacts.has(from) || localStorage.getItem(GALLERY_OFF_KEY) === '1') return;
   if (/^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime || '')) void saveToDevice(new Blob([bytes], { type: mime }), name);
+}
+
+// The list of chats shows contacts only. Somebody else who has written shows up under the requests, to be added or not.
+function noteStranger(from) {
+  if (myContacts.has(from) || pendingRequests.some((r) => r.email === from)) return;
+  pendingRequests.push({ email: from });
+  renderRequests();
 }
 
 let pickingUp = null;
@@ -453,8 +456,8 @@ async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
     peerEmail: from, from: 'peer', seq, ts, received: true,
     ...(bytes ? { kind: 'file', fileName: name, fileMimeType: mime, fileSize: bytes.length, fileBytes: bytes } : { text }),
   };
+  noteStranger(from);
   if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) { // same rule as for calls (dialer.js showIncoming)
-    if (!pendingRequests.some((r) => r.email === from)) { pendingRequests.push({ email: from }); renderRequests(); }
     // Kept without a word: chats and the child's post show contacts only, so it appears once somebody has added them.
     await dialerChatStore.record(message);
     return;
@@ -463,8 +466,8 @@ async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
   if (currentConversationEmail === from) appendConvMessage(recorded);
   refreshContacts();
   postArrived();
-  if (bytes) keepInGallery(name, mime, bytes);
-  notifyIfHidden(from, bytes ? `📎 ${name || 'Sent a file'}` : text);
+  if (bytes) keepInGallery(from, name, mime, bytes);
+  notifyIfHidden(from, bytes ? `📎 ${name || t('A file')}` : text);
   if (!document.hidden) playMessageSound();
 }
 
@@ -521,7 +524,7 @@ async function tryBackgroundDeliver(identity, peerEmail) {
       });
       if (!accepted) return;
     }
-    const { stream, noiseTransport } = await connectBackgroundChannel(resp.ws, resp.grant, identity.holderPriv, identity.noisePriv, true);
+    const { stream, noiseTransport } = await connectBackgroundChannel(resp.ws, resp.grant, identity.holderPriv, identity.noisePriv, true, peerEmail);
     await backgroundChatSession(stream, noiseTransport, true, dialerChatStore, peerEmail);
   } catch (e) {
     log(`background chat delivery to ${peerEmail} failed (will retry next sweep): ${e.message || e}`);
@@ -565,7 +568,7 @@ async function autoAcceptChatDelivery(incoming, identity) {
       });
       if (!accepted) return;
     }
-    const { stream, noiseTransport } = await connectBackgroundChannel(incoming.ws, incoming.grant, identity.holderPriv, identity.noisePriv, false);
+    const { stream, noiseTransport } = await connectBackgroundChannel(incoming.ws, incoming.grant, identity.holderPriv, identity.noisePriv, false, incoming.fromEmail);
     await backgroundChatSession(stream, noiseTransport, false, dialerChatStore, incoming.fromEmail);
   } catch (e) {
     log(`background chat delivery from ${incoming.fromEmail} failed: ${e.message || e}`);
@@ -609,7 +612,7 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
   channel.addEventListener('open', () => {
     chatInput.disabled = false;
     chatSend.disabled = false;
-    addChatMessage('chat connected (real WebRTC data channel, DTLS-encrypted)', 'system');
+    addChatMessage(t('You can write to each other here.'), 'system');
     if (!localHasCamera) channel.send(NO_CAMERA_SENTINEL);
     flushOutbox(chatStore, peerEmail, (payload) => channel.send(payload), ackWaiter);
   });
@@ -626,8 +629,7 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
   });
   channel.addEventListener('message', async (ev) => {
     if (ev.data === NO_CAMERA_SENTINEL) {
-      addChatMessage('Your peer joined without a working camera/microphone -- that\'s why you can\'t see or hear them, not a bug.', 'system');
-      remoteEmpty.textContent = 'peer has no camera';
+      showPeerNotice(t('Camera and microphone are off on the other side.'));
       return;
     }
     // JSON envelope carries the sender's Lamport seq so record({received:true})
@@ -646,7 +648,7 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
     }
     const { seq, text } = parsed;
     addChatMessage(text, 'peer');
-    if (chatStore && peerEmail && seq != null) {
+    if (chatStore && peerEmail && isValidSeq(seq) && typeof text === 'string') { // #167, see backgroundChatSession
       // CADS-webconference-demo#43 (finding 2) -- see backgroundChatSession's
       // matching comment. Used to send the ack (and not even await record()
       // at all) before persisting; persist first now, ack only once that

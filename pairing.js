@@ -11,16 +11,14 @@
 // still requires both devices online within the pairing window.
 //
 // What the pairing code protects against, and what it does not: the 8-character code is shown on the new
-// device and typed on the already-paired one, so it travels out of band between the two people's screens. The
-// derived AES key is bound to the code and to both public keys (HKDF), so the identity can only be decrypted by
-// the device that published that exact key under that exact code, and a different code or a substituted public key
-// derives a different key and fails instead of silently succeeding. It does NOT hide anything from the bridge:
-// the bridge relays the code (it looks the offer up by it) and both public keys, so a malicious or compromised
-// bridge that actively substitutes keys can still run the exchange with each side. The protection is against
-// passive observers and against a second, different offer for a code already in use -- not against the relay.
+// device and typed on the already-paired one, so it travels out of band between the two people's screens. It is a
+// slow hash of the new device's public key (pairingCodeFor), and the old device computes it again from the key the
+// bridge hands it before it encrypts anything. A bridge that puts its own key there would have to find one with the
+// same code within the pairing window. What the bridge still can do is to hand the NEW device an identity of its
+// own making: the new device has nothing to compare it with except the e-mail address.
 //
-// Version skew: both devices must run the same version of this page. A page that was loaded before the HKDF
-// binding (or one from after it) derives a different key, and the decrypt then fails -- see pairAsNewDevice.
+// Version skew: the old device refuses the random code of a new device whose page is from before pairingCodeFor;
+// reloading that page helps. The other way round works, the old page just does not check.
 //
 // Split out of app.js as part of the client-code consolidation
 // (CADS-webconference-demo#91); every function/const here is a verbatim
@@ -30,14 +28,18 @@
 
 import { storageKeyFor, loadOrCreateIdentity, loadStoredIdentity, saveStoredIdentity, identityCreatedAt } from './identity.js';
 import { api } from './contacts.js';
-import { showConfirmOverlay, showAlertOverlay } from './ui-dom.js';
+import { t } from './texts.js';
+import { showConfirmOverlay, showAlertOverlay, closeConfirmOverlay, idEntry, log } from './ui-dom.js';
 
 const PAIRING_CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789'; // matches the bridge's PAIRING_CODE_RE
-function generatePairingCode() {
-  const bytes = crypto.getRandomValues(new Uint8Array(8));
-  let code = '';
-  for (let i = 0; i < 8; i++) code += PAIRING_CODE_ALPHABET[bytes[i] % PAIRING_CODE_ALPHABET.length];
-  return code;
+const PAIRING_CODE_ROUNDS = 600000; // about a second on a phone; makes searching a second key for a code hopeless
+// The e-mail address is the salt, otherwise one table made in advance would serve every pairing.
+async function pairingCodeFor(pubJwk, email) {
+  const encode = (s) => new TextEncoder().encode(s);
+  const key = await crypto.subtle.importKey('raw', encode(`${pubJwk.x}.${pubJwk.y}`), 'PBKDF2', false, ['deriveBits']);
+  const salt = encode(`ct-webconference-pairing-code-v1:${email.toLowerCase()}`);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PAIRING_CODE_ROUNDS }, key, 64);
+  return Array.from(new Uint8Array(bits), (b) => PAIRING_CODE_ALPHABET[b % PAIRING_CODE_ALPHABET.length]).join('');
 }
 async function pairingKeyPair() {
   // CADS-webconference-demo#173: 'deriveBits' is required now too --
@@ -46,18 +48,11 @@ async function pairingKeyPair() {
   return crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits']);
 }
 // CADS-webconference-demo#173: the AES key used to be the raw ECDH shared
-// secret directly -- the 8-char pairing code (PAIRING_CODE_RE's own ~37-bit
-// estimate) only ever selected WHICH offer to look up; nothing bound the
-// derived key itself to the code or to the specific pair of public keys
-// involved, so a relay that could substitute a public key in transit (the
-// bridge itself only ever sees public keys and an opaque ciphertext -- see
-// this file's header comment -- but a compromised relay or client bug is
-// exactly the threat model worth hardening against here) left the comment's
-// claim ("an opaque ciphertext it cannot decrypt") true only against a
-// passive observer. Deriving through HKDF with both public keys' coordinates
-// AND the code as `info` binds the result to this exact pairing session --
-// a substituted key or a different code changes the derived key outright
-// instead of silently succeeding.
+// secret directly. Deriving through HKDF with both public keys' coordinates
+// AND the code as `info` binds the result to this exact pairing session: a
+// mixed-up offer or a different code gives a different key. This alone does
+// NOT stop a relay that runs the exchange with each side using its own keys
+// (it knows the code) -- pairingCodeFor does.
 async function pairingSharedKey(myPrivateKey, myPubJwk, theirPubJwk, code, usage) {
   const theirPublicKey = await crypto.subtle.importKey('jwk', theirPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   const sharedBits = await crypto.subtle.deriveBits({ name: 'ECDH', public: theirPublicKey }, myPrivateKey, 256);
@@ -88,36 +83,37 @@ async function pairingDecrypt(sharedKey, iv, ciphertext) {
 // NEW device side: generates an ephemeral keypair, publishes it under a
 // fresh code, shows the code to the user, and polls until an
 // already-paired device delivers the real identity encrypted to it (or
-// the 5-minute window lapses). Applies the Bully-style tie-break
+// the 5-minute window lapses, or the person cancels: null). Applies the Bully-style tie-break
 // (#87: oldest createdAt wins) against any identity this browser may
 // already hold for the same email, so pairing can never silently discard
 // a genuinely older, real local identity in favor of a newer one.
 async function pairAsNewDevice(email) {
   const keyPair = await pairingKeyPair();
   const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
-  const code = generatePairingCode();
+  const code = await pairingCodeFor(pubJwk, email);
   const offerResp = await api('/pair/offer', { body: { email, code, tempPubKeyJwk: pubJwk } });
-  if (offerResp.error) throw new Error(offerResp.error);
-  // Live-reported: this used to be a native alert() -- see loadOrPairIdentity's
-  // own comment for the same fix on the confirm() just below it.
-  await showAlertOverlay({
-    title: 'Pairing code',
-    body:
-      `${code}\n\nOn your OTHER (already set up) device: open the menu -> ` +
-      `"Pair a new device" and enter this code. This continues automatically once paired ` +
-      `-- times out in 5 minutes.`,
-  });
+  if (offerResp.error) { log(`pairing offer: ${offerResp.error}`); throw new Error(t('Please try again later.')); }
+  // The code stays on the screen while this waits; it is needed until the other device has it.
+  let cancelled = false;
+  const cancel = showConfirmOverlay({
+    title: t('Pairing code'),
+    body: `${code}\n\n${t('On your other device, open the menu, tap "Add another device" and enter this code. Then it goes on here by itself.')}`,
+    confirmLabel: null,
+  }).then(() => { cancelled = true; });
   const deadline = Date.now() + 5 * 60 * 1000;
-  while (Date.now() < deadline) {
+  while (!cancelled && Date.now() < deadline) {
     const poll = await api(`/pair/poll?code=${encodeURIComponent(code)}`);
     if (poll.ready) {
+      if (!cancelled) closeConfirmOverlay();
       const sharedKey = await pairingSharedKey(keyPair.privateKey, pubJwk, poll.oldDevicePubKeyJwk, code, 'decrypt');
       let receivedIdentity;
       try {
         receivedIdentity = await pairingDecrypt(sharedKey, poll.iv, poll.ciphertext);
       } catch (e) {
-        throw new Error('The other device sent its account, but this page could not read it. The two devices are most likely running different versions of the app, or the code was typed wrong. Reload the page on BOTH devices and pair again');
+        throw new Error(t('Please close and open the app on both devices and try again.'));
       }
+      // The bridge must not be able to slip in the account of somebody else.
+      if (receivedIdentity.email?.toLowerCase() !== email.toLowerCase()) throw new Error(t('The other device is signed in with a different e-mail address.'));
       const key = storageKeyFor(email);
       // CADS-webconference-demo#119 follow-up: this reads-then-writes the
       // SAME localStorage key identity.js's loadOrCreateIdentity does, so it
@@ -146,9 +142,11 @@ async function pairAsNewDevice(email) {
       if (typeof navigator === 'undefined' || !navigator.locks) return merge();
       return navigator.locks.request(`ct-webconference-identity-lock:${key}`, merge);
     }
-    await new Promise((r) => setTimeout(r, 2000));
+    await Promise.race([cancel, new Promise((r) => setTimeout(r, 2000))]);
   }
-  throw new Error('pairing timed out -- the other device never delivered within 5 minutes');
+  if (cancelled) return null;
+  closeConfirmOverlay();
+  throw new Error(t('The code was not entered within 5 minutes.'));
 }
 
 // Offers pairing ONLY when this browser has no local identity for this
@@ -160,20 +158,20 @@ async function loadOrPairIdentity(email) {
   // Live-reported: this used to be a native browser confirm() -- replaced
   // with an in-page overlay (ui-dom.js's showConfirmOverlay/#confirm-overlay)
   // explaining the choice instead of a jarring browser popup.
-  const wantsPairing = await showConfirmOverlay({
-    title: 'No account on this device yet',
-    body: `No account found on this device yet for ${email}. Pair with an already-set-up device instead of starting a brand-new, empty account here?`,
-    confirmLabel: 'Pair with another device',
-    cancelLabel: 'Start fresh on this device',
-  });
-  if (wantsPairing) {
+  idEntry.hidden = true; // whoever gets here has an address already
+  // Whatever goes wrong or is cancelled leads back to the question: a new, empty account is only made on request.
+  while (!await showConfirmOverlay({
+    title: t('Welcome!'),
+    body: t('You are new on this device as {email}. If you already use another device, your older chats stay there unless you connect the two.', { email }),
+    confirmLabel: t('Start fresh on this device'),
+    cancelLabel: t('I already have another device'),
+  })) {
     try {
-      return await pairAsNewDevice(email);
+      const identity = await pairAsNewDevice(email);
+      if (identity) return identity;
     } catch (e) {
-      await showAlertOverlay({
-        title: 'Pairing failed',
-        body: `${e.message || e}. Starting a new, empty account on this device instead.`,
-      });
+      log(`pairing: ${e.message || e}`);
+      await showAlertOverlay({ title: t('That did not work'), body: e.message || String(e) });
     }
   }
   return loadOrCreateIdentity(email);
@@ -181,7 +179,7 @@ async function loadOrPairIdentity(email) {
 
 export {
   PAIRING_CODE_ALPHABET,
-  generatePairingCode,
+  pairingCodeFor,
   pairingKeyPair,
   pairingSharedKey,
   pairingEncrypt,

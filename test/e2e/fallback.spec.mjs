@@ -17,17 +17,18 @@ const metrics = {};
 
 test.beforeAll(async () => { h = await startHarness(); });
 test.afterAll(async () => {
-  await h?.close();
+  await Promise.race([h?.close(), new Promise((r) => setTimeout(r, 2000))]); // a failed test leaves its pages connected
   const out = process.env.E2E_METRICS_FILE || path.join('test-results', 'fallback-metrics.json');
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, JSON.stringify(metrics, null, 2));
 });
 
-async function openPeer(browser, url, role, blockIce, holeMs = 0) {
+async function openPeer(browser, url, role, blockIce, holeMs = 0, init = null) {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
   page.on('console', (m) => { if (process.env.E2E_VERBOSE) console.log(`[${role}] ${m.text()}`); });
   await page.addInitScript(probe, { tone: TONE[role], blockIce, holeAfterSwitchMs: holeMs });
+  if (init) await page.addInitScript(init);
   await page.addInitScript(() => {
     // timestamps for the transport badge and every chat line, set up as soon as the DOM exists
     document.addEventListener('DOMContentLoaded', () => {
@@ -49,11 +50,11 @@ async function openPeer(browser, url, role, blockIce, holeMs = 0) {
   return { ctx, page, t0 };
 }
 
-async function call(browser, { blockIce, holeMs = 0 }) {
+async function call(browser, { blockIce, holeMs = 0, init = {} }) { // init: {caller, callee}, functions that run in the page before the app
   const links = await h.newCall();
   const [callee, caller] = await Promise.all([
-    openPeer(browser, links.callee, 'callee', blockIce, holeMs),
-    openPeer(browser, links.caller, 'caller', blockIce, holeMs),
+    openPeer(browser, links.callee, 'callee', blockIce, holeMs, init.callee),
+    openPeer(browser, links.caller, 'caller', blockIce, holeMs, init.caller),
   ]);
   return { caller, callee, t0: Math.min(caller.t0, callee.t0) };
 }
@@ -154,7 +155,7 @@ for (const timeoutMs of [10000, 4000]) {
     expect(sinceIce).toBeGreaterThanOrEqual(timeoutMs - 1000);
     expect(sinceIce).toBeLessThan(timeoutMs + 5000);
     // the switch is visible: badge + a short system line in the chat
-    await expect(c.caller.page.locator('.chat-msg.system', { hasText: /direct channel/i }).first()).toBeVisible();
+    await expect(c.caller.page.locator('.chat-msg.system', { hasText: 'takes another way' }).first()).toBeVisible();
     const m = await expectMediaAndChat(c, `fallback${timeoutMs}`);
     metrics[`fallback${timeoutMs}`] = { switchAfterIceStartMs: sinceIce, switchAfterPageLoadMs: switchAt - c.t0, ...m };
     await c.caller.ctx.close(); await c.callee.ctx.close();
@@ -185,7 +186,7 @@ test('ICE blocked, no account: no automatic switch, also not via the late post-r
   const c = await call(browser, { blockIce: true });
   // the old path runs to its end: ICE failed (~16 s) -> restart -> failed again (~33 s) ->
   // instead of switching, the call ends with a pointer to the manual switch
-  await expect(c.caller.page.locator('.chat-msg.system', { hasText: 'needs a signed-in account' })).toBeVisible({ timeout: 70000 });
+  await expect(c.caller.page.locator('.chat-msg.system', { hasText: 'Please sign in' })).toBeVisible({ timeout: 70000 });
   for (const p of [c.caller, c.callee]) {
     const badges = await p.page.evaluate(() => window.__e2e.badge.map((b) => b.text)).catch(() => []);
     expect(badges.some((t) => t.includes('direct-channel'))).toBe(false);
@@ -310,7 +311,170 @@ test('broken: whoever is muted stays muted after the switch to the direct channe
   const c = await call(browser, { blockIce: true });
   await c.caller.page.waitForFunction(() => document.getElementById('local-video').srcObject);
   const first = await c.caller.page.evaluate(() => { document.getElementById('btn-mic').click(); return document.getElementById('local-video').srcObject.id; });
-  await c.caller.page.waitForFunction((id) => document.getElementById('status-text')?.textContent === 'in-call' && document.getElementById('local-video').srcObject.id !== id, first, { timeout: 30000 });
+  await c.caller.page.waitForFunction((id) => document.getElementById('status').dataset.status === 'in-call' && document.getElementById('local-video').srcObject.id !== id, first, { timeout: 30000 });
   expect(await c.caller.page.evaluate(() => [document.getElementById('btn-mic').dataset.off, document.getElementById('local-video').srcObject.getAudioTracks()[0].enabled])).toEqual(['1', false]);
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+// Runs in the page: every WebSocket is kept in window.sockets, and window.silence() makes them swallow everything, as a
+// network does that has forgotten the connection.
+const watchSockets = () => {
+  window.sockets = [];
+  window.WebSocket = class extends WebSocket {
+    constructor(...a) { super(...a); window.sockets.push(this); }
+    addEventListener(type, fn, o) { super.addEventListener(type, type === 'message' ? (ev) => { if (!this.dead) fn(ev); } : fn, o); }
+    send(data) { if (!this.dead) super.send(data); }
+    close(...a) { if (!this.dead) super.close(...a); }
+  };
+  window.silence = () => window.sockets.forEach((s) => { s.dead = true; });
+};
+const onChannel = async (c, ms = 20000) => { for (const p of [c.caller, c.callee]) await expect(p.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: ms }); };
+const stillSees = async (p, since, ms) => {
+  try {
+    await expect.poll(async () => (await e2eOf(p)).seen.filter((s) => s.t > since).length, { timeout: ms }).toBeGreaterThanOrEqual(4);
+  } catch (e) { console.log('no picture:', JSON.stringify(await videoState(p))); throw e; }
+};
+
+test('broken: camera and microphone forbidden: the switch still works, and both sides are told', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 3000 };
+  const c = await call(browser, { blockIce: true, init: { caller: () => {
+    window.sent = [];
+    window.familyApp = { postMessage: (m) => window.sent.push(JSON.parse(m)) };
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no', 'NotAllowedError'));
+  } } });
+  await onChannel(c);
+  for (const p of [c.caller, c.callee]) await expect(p.page.locator('#status')).toHaveText('in-call', { timeout: 10000 });
+  await expect(c.callee.page.locator('#remote-empty')).toHaveText('Camera and microphone are off on the other side.');
+  const notice = c.caller.page.getByRole('alert').filter({ hasText: 'not allowed' });
+  await expect(notice).toHaveCount(1);
+  await notice.getByRole('button', { name: 'Allow' }).click();
+  expect(await c.caller.page.evaluate(() => window.sent.some((m) => m.type === 'open-settings' && m.what === 'app'))).toBe(true);
+  await stillSees(c.caller, Date.now(), 15000);
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+// The callee reads the offer only after its camera prompt.
+test('a slow camera prompt does not use up the time of WebRTC', async ({ browser }) => {
+  test.setTimeout(80000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const slow = () => { const get = navigator.mediaDevices.getUserMedia; let first = true; navigator.mediaDevices.getUserMedia = async () => { if (first) { first = false; await new Promise((r) => setTimeout(r, 12000)); } return get(); }; };
+  const c = await call(browser, { blockIce: true, init: { callee: slow } });
+  await c.caller.page.waitForTimeout(9000);
+  await expect(c.caller.page.locator('#transport-badge')).toHaveText('webrtc');
+  await onChannel(c);
+  await expectMediaAndChat(c, 'slow');
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+test('an answer long after the switch does not reach the player', async ({ browser }) => {
+  test.setTimeout(80000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const slow = () => { const get = navigator.mediaDevices.getUserMedia; let first = true; navigator.mediaDevices.getUserMedia = async () => { if (first) { first = false; await new Promise((r) => setTimeout(r, 12000)); } return get(); }; };
+  const hasty = () => { const later = window.setTimeout; window.setTimeout = (fn, ms, ...a) => later(fn, ms === 45000 ? 2000 : ms, ...a); };
+  const c = await call(browser, { blockIce: true, init: { callee: slow, caller: hasty } });
+  await expect(c.caller.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: 6000 });
+  await onChannel(c);
+  await expectMediaAndChat(c, 'late');
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+for (const [what, spoil] of [
+  ['a damaged chunk', () => { const add = SourceBuffer.prototype.appendBuffer; let n = 0; SourceBuffer.prototype.appendBuffer = function (b) { return add.call(this, ++n === 15 ? b.slice(0, b.length >> 1) : b); }; }],
+  ['a full buffer', () => { const add = SourceBuffer.prototype.appendBuffer; let n = 0; SourceBuffer.prototype.appendBuffer = function (b) { if (++n === 15) throw new DOMException('full', 'QuotaExceededError'); return add.call(this, b); }; }],
+]) {
+  test(`direct channel: the picture comes back after ${what}`, async ({ browser }) => {
+    test.setTimeout(80000);
+    h.config.fallback = { enabled: true, timeoutMs: 3000 };
+    const c = await call(browser, { blockIce: true, init: { callee: spoil } });
+    await onChannel(c);
+    await expect.poll(() => c.callee.page.evaluate(() => document.getElementById('log').textContent.includes('going on with the next cluster')), { timeout: 15000 }).toBe(true);
+    await stillSees(c.callee, Date.now(), 20000);
+    await expectMediaAndChat(c, 'resync');
+    await c.caller.ctx.close(); await c.callee.ctx.close();
+  });
+}
+
+test('direct channel: no switching of the camera, which would end picture and sound', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 3000 };
+  const c = await call(browser, { blockIce: true, init: { caller: () => {
+    navigator.mediaDevices.enumerateDevices = async () => [1, 2].map((n) => ({ kind: 'videoinput', deviceId: String(n) }));
+  } } });
+  await expect(c.caller.page.locator('#btn-switch-camera')).toBeVisible();
+  await onChannel(c);
+  await expect(c.caller.page.locator('#status')).toHaveText('in-call', { timeout: 10000 });
+  await expect(c.caller.page.locator('#btn-switch-camera')).toBeHidden();
+  await c.caller.page.evaluate(() => document.getElementById('btn-switch-camera').click());
+  await stillSees(c.callee, Date.now() + 1000, 15000);
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+test('direct channel: a connection that dies without a word is replaced', async ({ browser }) => {
+  test.setTimeout(95000);
+  h.config.fallback = { enabled: true, timeoutMs: 3000 };
+  const c = await call(browser, { blockIce: true, init: { caller: watchSockets } });
+  await onChannel(c);
+  await stillSees(c.callee, 0, 15000);
+  await c.caller.page.evaluate(() => window.silence());
+  await expect.poll(() => c.caller.page.evaluate(() => window.sockets.length), { timeout: 50000 }).toBeGreaterThan(1);
+  const again = Date.now();
+  for (const p of [c.caller, c.callee]) await stillSees(p, again + 1000, 30000);
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+test('the edge closes the first joins of a second call without a word', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 3000 };
+  const c = await call(browser, { blockIce: true, init: { caller: () => {
+    let n = 0;
+    window.WebSocket = class extends WebSocket { constructor(...a) { super(...a); this.bad = ++n <= 4; } send(d) { if (this.bad) this.close(); else super.send(d); } };
+  } } });
+  await onChannel(c, 30000);
+  await stillSees(c.callee, 0, 15000);
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+test('an ICE restart uses fresh TURN logins on both sides', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 60000 };
+  const c = await call(browser, { blockIce: true });
+  const { iceServers } = h.config;
+  const login = (p) => p.page.evaluate(() => window.__e2e.pc.getConfiguration().iceServers.find((s) => s.username)?.username);
+  for (const p of [c.caller, c.callee]) await expect.poll(() => p.page.evaluate(() => !!window.__e2e.pc?.remoteDescription), { timeout: 15000 }).toBe(true);
+  h.config.iceServers = iceServers.map((s) => (s.username ? { ...s, username: 'fresh' } : s));
+  try {
+    // the watchdog leaves restarts to the established call, so make this one look like it
+    await c.caller.page.evaluate(async () => {
+      const { pc } = window.__e2e;
+      let ice = 'connected', all = 'connected';
+      Object.defineProperty(pc, 'iceConnectionState', { configurable: true, get: () => ice });
+      Object.defineProperty(pc, 'connectionState', { configurable: true, get: () => all });
+      pc.dispatchEvent(new Event('iceconnectionstatechange'));
+      all = 'failed';
+      pc.dispatchEvent(new Event('connectionstatechange'));
+    });
+    for (const p of [c.caller, c.callee]) await expect.poll(() => login(p), { timeout: 10000 }).toBe('fresh');
+  } finally { h.config.iceServers = iceServers; }
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+test('a connected WebRTC call survives an ICE restart', async ({ browser }) => {
+  const c = await call(browser, { blockIce: false });
+  const connected = async (p) => (await e2eOf(p)).conn.filter((x) => x.s === 'connected').length;
+  await expect.poll(() => connected(c.caller), { timeout: 20000 }).toBeGreaterThan(0);
+  const before = await c.caller.page.evaluate(() => window.__e2e.pc.localDescription.sdp.match(/a=ice-ufrag:(\S+)/)[1]);
+  await c.caller.page.evaluate(() => { // only looks failed, the restart is real
+    const { pc } = window.__e2e;
+    Object.defineProperty(pc, 'connectionState', { configurable: true, get: () => 'failed' });
+    pc.dispatchEvent(new Event('connectionstatechange'));
+    delete pc.connectionState;
+  });
+  await expect.poll(() => c.caller.page.evaluate((old) => {
+    const { pc } = window.__e2e;
+    return pc.signalingState === 'stable' && pc.connectionState === 'connected' && !pc.currentLocalDescription.sdp.includes(`a=ice-ufrag:${old}`);
+  }, before), { timeout: 15000 }).toBe(true);
+  await expectMediaAndChat(c, 'restart');
+  await expect(c.caller.page.locator('#transport-badge')).toHaveText('webrtc');
   await c.caller.ctx.close(); await c.callee.ctx.close();
 });

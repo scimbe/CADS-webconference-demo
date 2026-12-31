@@ -6,7 +6,8 @@ const start = `/api/device/app-login?c=${encodeURIComponent(challenge)}`;
 document.getElementById('other').href =
   `https://bunsenbrenner.org/gate/start?host=${encodeURIComponent(location.host)}&return=${encodeURIComponent(start)}`;
 
-function fail(text) {
+function fail(text, e) {
+  console.error('app login:', e.message);
   note.textContent = text;
   note.hidden = false;
 }
@@ -27,7 +28,7 @@ button.addEventListener('click', async () => {
     });
     location.href = `intent://login?code=${code}#Intent;scheme=familienruf;package=org.bunsenbrenner.webconference.family;end`;
   } catch (e) {
-    fail(`Das hat nicht geklappt. Bitte in der App neu beginnen. (${e.message})`);
+    fail('Das hat nicht geklappt. Bitte in der App neu beginnen.', e);
   }
   button.disabled = false;
 });
@@ -36,4 +37,4 @@ call('/api/whoami').then(({ email }) => {
   if (!email) throw new Error('no account');
   document.getElementById('who').textContent = email;
   button.disabled = false;
-}).catch((e) => fail(`Die Anmeldung ist nicht erreichbar. (${e.message})`));
+}).catch((e) => fail('Die Anmeldung ist gerade nicht erreichbar. Bitte später noch mal versuchen.', e));

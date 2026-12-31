@@ -49,8 +49,9 @@ the live production site, not inferred from reading the code.
 
 - **Automatic WebRTC→direct-channel switch — signed-in accounts only, verified
   in the E2E harness, not yet re-verified live.** A call that has no nominated
-  ICE candidate pair after 10 s (or whose ICE reports `failed` earlier) switches
-  to the direct-channel transport on its own; the badge then reads
+  ICE candidate pair 10 s after the other side's answer (or whose ICE reports
+  `failed` earlier, or that gets no answer for 45 s) switches to the
+  direct-channel transport on its own; the badge then reads
   `direct-channel (auto)` and the chat shows one line saying so. The limit comes
   from `/api/media-fallback` (`WEBCONFERENCE_ICE_FALLBACK_TIMEOUT_MS`, clamped
   3–60 s; see `ice-watchdog.js` for why 10 s). Without a gate-verified login there
@@ -63,18 +64,18 @@ the live production site, not inferred from reading the code.
 - **Manual switch**: **"Use direct-channel media (experimental)"** in the menu,
   ticked *before* dialing, still works for anyone and skips the wait. It isn't
   persisted across sessions (read fresh from the checkbox at dial time).
-- **No TURN relay** ([#18](https://github.com/scimbe/CADS-webconference-demo/issues/18),
-  closed — the STUN-addition scope of it, not the full gap). `RTCPeerConnection`
-  now uses a public STUN server (`iceServers` used to be empty), which resolves
-  ordinary NAT — each side discovers its own reflexive address — but STUN alone
-  can't traverse symmetric NAT or a locked-down corporate network. That needs a
-  real TURN relay, which this demo has no infrastructure/credentials to offer.
-  TURN is offered on 3478 (UDP/TCP) only, not on 443: on a network that allows
-  only TCP/443, WebRTC cannot connect at all and the direct-channel transport
-  (one WSS connection to this host, port 443) is the only path.
-- **Identity keys live in browser storage in the clear until you explicitly
+- **TURN only on port 3478** ([#18](https://github.com/scimbe/CADS-webconference-demo/issues/18),
+  closed). Signed-in accounts get a public STUN server and short-lived logins for
+  the plane's TURN relay (`/api/ice-config`, `WEBCONFERENCE_TURN_SHARED_SECRET`);
+  without a login or that secret there is only STUN, which cannot traverse
+  symmetric NAT. TURN is offered on 3478 (UDP/TCP), not on 443: on a network that
+  allows only TCP/443, WebRTC cannot connect at all and the direct-channel
+  transport (one WSS connection to this host, port 443) is the only path.
+- **Identity keys stay in browser storage until you explicitly
   remove them** ([#42](https://github.com/scimbe/CADS-webconference-demo/issues/42),
-  closed). Each identity's holder/Noise private keys persist in `localStorage`
+  closed). Each identity's holder/Noise private keys persist in `localStorage`,
+  encrypted with a key the browser does not hand out (in the clear only where that
+  is unavailable, see `identity.js`),
   across reloads and tab closes by design (that's what lets a reload keep an
   in-progress call alive), cleared only via "Forget this identity" (or "Log out,"
   which forgets it too) — independently re-verified live: the action removes
@@ -82,8 +83,8 @@ the live production site, not inferred from reading the code.
   the same browser. Contacts, blocked list, and message *metadata* (who/when/
   direction, not body content — chatStore only encrypts bodies,
   [#22](https://github.com/scimbe/CADS-webconference-demo/issues/22)) are
-  similarly unencrypted at rest. Anyone who can read this browser profile's
-  storage for this origin has the private keys themselves — don't use this demo
+  unencrypted at rest. Anyone who can use this browser profile can act as this
+  identity — don't use this demo
   on a shared/kiosk machine and walk away without forgetting your identity first.
 - **Bridge trust model** ([#9](https://github.com/scimbe/CADS-webconference-demo/issues/9),
   closed): every mutating bridge endpoint now checks the caller's identity against
@@ -172,21 +173,57 @@ Merging to `main` deploys nothing; an update is done by hand on the host, in thi
    `cargo build --release --manifest-path video-call-grant/Cargo.toml`, or without a local toolchain
    `docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim-bookworm cargo build --release`
    (bookworm like the bridge image: a binary built on a newer Debian does not start there, "GLIBC_2.38 not found").
+   The bridge hands the CLI the key as a file (`--operator-private-file`); with a binary too old to know that, every call
+   fails with "grant minting failed".
    v0.5.3 renamed `channel::verify` to `verify_stateless` (only used by the CLI's own tests); minting is
    byte-identical to the previous v0.4.13 build for the same keys, so grants and the edge are unaffected.
-4. `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d`
-   (`./run-demo.sh up` for the base file). The Caddyfile is bind-mounted, the client JavaScript is baked into the
-   origin image: both change together, so the origin container is recreated by this command. The one-time
-   `webconference-demo-bridge-init` service runs first and gives the bridge's state volume to the unprivileged
-   `node` user (uid 1000); it is safe to run again at any time. The bridge refuses to start, with a message naming
+4. `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d --no-deps
+   webconference-demo-origin webconference-demo-bridge`. The client JavaScript and the Caddyfile are both part of the
+   origin image, so a change of either recreates that container; a Caddyfile with a mistake already fails the build.
+   The tunnel agent stays as it is; for a new `ct-agent` version or changed agent settings run the same command with
+   `webconference-demo-agent` (the site is away for some seconds). On a first installation leave out `--no-deps` and the
+   names: the one-time `webconference-demo-bridge-init` service then runs first and gives the bridge's state volume to
+   the unprivileged `node` user (uid 1000); it is safe to run again at any time. The bridge refuses to start, with a message naming
    the directory, if it still cannot write its state.
 5. Check `docker compose ... logs webconference-demo-bridge` shows `listening`, then place a test call.
 
 **Rollback:** `git checkout <rollback commit>`, repeat steps 2-4 from that commit (rebuild `pkg/` and the grant CLI
 there, they are build outputs and not in git), or, if the images were kept, `docker tag` them back and run
-`docker compose ... up -d --no-build`. Nothing needs undoing in the data: the volume stays owned by uid 1000, which
-the previous root-running bridge image can still write, and the sync store and access-request files keep their format.
+`docker compose ... up -d --no-build`. An origin image from before the Caddyfile moved into it (December 2026) has none: use it only with the
+compose file of its own commit, which mounts it. Nothing needs undoing in the data: the volume stays owned by uid 1000, which
+the previous root-running bridge image can still write, and the state files keep their format. One exception: a bridge from
+before December 2026 reads only `sync-store.json`, the synced history as it was at the update. What came later waits in
+`sync-store.json.d` and is merged when the newer bridge is back.
 Clients that were loaded after the update only need a page reload once the old version is back.
+
+### The bridge's state
+
+Everything is in the volume at `/srv/data`; always back up all of it. The synced history is one file per account in
+`sync-store.json.d/`. The first start takes the older single `sync-store.json` over (it needs about its size in free space)
+and leaves it as a copy for a rollback; delete it by hand once none is wanted. `<name>.bak` is the version before the last
+change. A file that cannot be read is kept as `<name>.damaged-<time>` and the `.bak` is used. `GET /healthz`, only reachable
+inside the compose network, answers 503 when something could not be saved or less than 200 MB is free.
+
+### Backup, restore and monitoring
+
+- `scripts/backup.sh -k <key file> <target folder>` saves the bridge's state while it runs, checks the archive and keeps
+  the last 14. Daily by cron, with an [age](https://age-encryption.org) recipient as key file: then not even this host can
+  read the backups. The target belongs on another machine or disk.
+- `scripts/restore.sh -k <key file> <backup file>` puts one back; what was there is kept next to it.
+- `scripts/check-host.sh https://<hostname> <target folder>` every five minutes by cron reports when the page, a container,
+  the disk or the backup needs somebody, and when all is well again.
+- `docker compose ... ps` shows origin and bridge as `healthy` or `unhealthy`. Docker itself does nothing about the latter.
+
+Each script's header explains its options. What is protected how, and what is not: [docs/SICHERHEIT.md](docs/SICHERHEIT.md)
+(German).
+
+### Two settings that keep strangers out
+
+- `WEBCONFERENCE_REQUIRE_LOGIN=1` is set in the self-service compose file: the bridge serves nobody without the identity
+  the login gate confirmed, even if "Require login" was switched off in the portal by mistake.
+- `WEBCONFERENCE_PROXY_SECRET` in `.env.selfservice` (optional, recommended, `openssl rand -hex 32`): Caddy sends it with
+  every request to the bridge, and the bridge refuses requests without it, so no other container can claim an identity.
+  After setting or changing it, run step 4 above: origin and bridge must get it together.
 
 ### Kids' mode and updates of the Android family app
 
@@ -195,7 +232,8 @@ buttons in a call, ten filters and a mirror. It rings only for contacts and is l
 can start calls and the mirror through the app, see `android/family/README.md` in CADS-webconference-android.
 
 `WEBCONFERENCE_APP_RELEASE_DIR` (default `./app-release`, not in git) is served as `/app/` without login. The app's
-`release.sh` fills it with the signed APK and `latest.json`; installed apps update themselves from there.
+`release.sh` fills it with the signed APK and `latest.json`; installed apps update themselves from there. The files must be
+readable for everybody (`chmod -R a+rX app-release`): Caddy has no right to read others' private files.
 
 ### Ringing in the Android family app while it is closed
 
@@ -243,6 +281,30 @@ Kept for 30 days, 4 MB at most. Reading them:
 
 ## Self-hosting: running your own instance (not on the operator's host)
 
+**Which variant.** Only `compose.webconference-demo.selfservice.yml` with `Caddyfile.selfservice` is supported: it is what
+the family product runs. `compose.webconference-demo.yml` with `Caddyfile` and `run-demo.sh` is the older demo for an
+operator's own hostname. It starts, but has no sign-in for the family app, no mailbox, no error reports and no TURN relay.
+
+The supported variant needs an account with a tunnel on a CADS-Tunnel plane and these values in `.env.selfservice` (not in
+git; compose stops with the name of a missing one, except for the last three rows):
+
+| Variable | What it is |
+|---|---|
+| `CT_AGENT_HOSTNAME`, `CT_AGENT_TOKEN`, `CT_AGENT_JOIN_TOKEN`, `CT_AGENT_EDGE`, `CT_AGENT_EDGE_CERT_URL`, `CT_AGENT_CP_URL` | the tunnel, from the portal's Install page |
+| `WEBCONFERENCE_EDGE_WS` | `<plane host>:<channel port>`, e.g. port 4437 |
+| `WEBCONFERENCE_OPERATOR_KEY` | from `ct-agent channel operator-init`; signs the call permits |
+| `WEBCONFERENCE_TURN_SHARED_SECRET` | the shared secret of the plane's coturn |
+| `WEBCONFERENCE_OIDC_CLIENT_ID`, `WEBCONFERENCE_OIDC_CLIENT_SECRET` | service account from the portal; without it no call can be registered |
+| `WEBCONFERENCE_ADMIN_EMAILS`, `WEBCONFERENCE_TUNNEL_ID` | who may admit people, and to which tunnel |
+| `WEBCONFERENCE_PROXY_SECRET`, `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH`, `WEBCONFERENCE_APP_RELEASE_DIR` | optional, see above |
+
+Then `./build-wasm.sh`, the grant CLI (step 3 of the update above) and
+`docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d`.
+On a plane other than `bunsenbrenner.org` that name must also be replaced by hand in `Caddyfile.selfservice` (login gate
+and TURN), and `WEBCONFERENCE_TURN_URLS` added to the bridge's environment. That has not been tried.
+
+The rest of this section describes the older variant.
+
 This demo needs a **CADS-Tunnel plane you control** (an edge + control-plane you
 can reach and admin) — it isn't a standalone service. If you don't already run
 one, that's the actual first step, not something specific to this repo:
@@ -275,8 +337,12 @@ one, that's the actual first step, not something specific to this repo:
 
    ```bash
    ./build-wasm.sh   # builds pkg/ from the pinned scimbe/ct-agent commit
+   # the grant CLI, which the bridge image copies in
+   docker run --rm -v "$PWD/video-call-grant":/work -w /work rust:1-slim-bookworm cargo build --release
 
    HOSTNAME_FQDN=webconference.yourdomain.tld \
+   WEBCONFERENCE_OPERATOR_KEY=<from ct-agent channel operator-init> \
+   WEBCONFERENCE_PROXY_SECRET=$(openssl rand -hex 32) \
    WEBCONFERENCE_CERT_DIR=/path/to/your/cert-dir \
    WEBCONFERENCE_EDGE_WS=<your-plane-host>:<CT_EDGE_WS_CHANNEL_LISTEN port, default 4437> \
    CP_URL=http://<your-plane-host>:8090 \
@@ -291,10 +357,9 @@ one, that's the actual first step, not something specific to this repo:
    (see the script's own header comment for the full var list).
 
    **Set `WEBCONFERENCE_ADMIN_EMAILS`** (comma-separated, on the bridge service)
-   **to your own email** once your instance is gated. Left unset, the admin-only
-   endpoints that *grant* tunnel access (`/api/access-requests/approve`,
-   `/api/allowlist/add`) refuse to run at all (`503`) rather than silently
-   trusting every gate-admitted caller.
+   **to your own email** once your instance is gated. Left unset, all admin
+   endpoints (seeing and answering access requests, admitting and removing
+   people) answer `503`.
 
 4. **Verify it's real**, the same way the operator's instance was verified: mint
    two grants (`video-call-grant/`), open the page as two browser tabs, and

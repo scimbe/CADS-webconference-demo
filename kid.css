@@ -4,7 +4,7 @@
  -webkit-user-select:none;user-select:none}
 .kid-screen[hidden]{display:none}
 #kid-ring{z-index:120}
-.kid-screen h1{margin:0;font:800 clamp(2rem,7vmin,3.4rem)/1.1 inherit;font-family:inherit;color:inherit;max-width:90vw;overflow-wrap:anywhere}
+.kid-screen h1{margin:0;font:inherit;font-weight:800;font-size:clamp(2rem,7vmin,3.4rem);line-height:1.1;color:inherit;max-width:90vw;overflow-wrap:anywhere}
 .kid-screen p{margin:0;font-size:1.4rem;color:inherit}
 .kid-portrait{width:min(17rem,38vmin);aspect-ratio:1;border-radius:50%;object-fit:cover;background:#f5cf7a;color:#3b2314;
  display:grid;place-items:center;font:800 min(8rem,18vmin)/1 ui-rounded,Nunito,Roboto,sans-serif}
@@ -90,11 +90,13 @@
 .sticker-tabs{display:flex;gap:.3rem;overflow-x:auto;flex-shrink:0;padding-bottom:.4rem}
 .sticker-tab{flex:1 0 auto;border:0;border-radius:1rem;background:transparent;font-size:1.6rem;line-height:1;padding:.5rem;cursor:pointer;touch-action:manipulation}
 .sticker-tab[aria-pressed="true"]{background:#e4a72e}
-.sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(5rem,1fr));gap:.4rem;overflow-y:auto;overscroll-behavior:contain}
+.sticker-grid{display:grid;grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(5rem,1fr));gap:.4rem;overflow-y:auto;overscroll-behavior:contain}
 .sticker-choice{border:0;border-radius:1.2rem;background:transparent;padding:.4rem .1rem;cursor:pointer;touch-action:manipulation;min-width:0;overflow:hidden}
 .sticker-choice:active{transform:scale(.92)}
 .sticker-choice .sticker{max-width:100%}
 .sticker-choice .sticker-picture{font-size:2.4rem;max-width:100%}
+.sticker-choice [data-pictures="2"]{font-size:1.6rem;line-height:1.725}
+.sticker-choice [data-pictures="3"]{font-size:1.15rem;line-height:2.4}
 .sticker-choice .sticker-caption{font-size:.72rem;padding:.1rem .4rem}
 .msg-sticker-panel{flex-shrink:0;height:min(19rem,42vh);display:flex;flex-direction:column;padding:.6rem .9rem 0;border-top:1px solid var(--line)}
 .msg-sticker-panel[hidden]{display:none}
@@ -119,6 +121,8 @@
 #kid-post .sticker-grid{grid-template-columns:repeat(auto-fill,minmax(min(9rem,28vmin),1fr));gap:.8rem}
 #kid-post .sticker-choice{background:#fff6df;padding:1rem .2rem}
 #kid-post .sticker-choice .sticker-picture{font-size:min(4.2rem,12vmin)}
+#kid-post .sticker-choice [data-pictures="2"]{font-size:min(2.9rem,8.4vmin)}
+#kid-post .sticker-choice [data-pictures="3"]{font-size:min(2.1rem,6vmin)}
 #kid-post .sticker-choice .sticker-caption{font-size:min(1.1rem,3.4vmin)}
 #kid-post>.sticker .sticker-picture{font-size:min(9rem,24vmin);animation:sticker-in .5s ease-out}
 #kid-post>.sticker .sticker-caption{font-size:min(2.4rem,7vmin)}
@@ -145,3 +149,16 @@
 #media-viewer .media-close{position:fixed;top:1rem;right:1rem;width:3.2rem;height:3.2rem;border:0;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:1.4rem;cursor:pointer}
 #media-viewer .media-note{display:grid;gap:1rem;padding:2rem;color:#fff;text-align:center}
 @media (prefers-reduced-motion:reduce){.sticker-picture,#simple-post-btn .simple-tile-icon{animation:none!important}}
+
+/* The ringing card outside the kids' mode, above everything a call can surprise (.kid-screen is 110). The address in the
+   paragraph is only there for the Android app. */
+#incoming-card{z-index:120}
+#incoming-card p{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%)}
+#incoming-who{display:grid;justify-items:center;gap:.8rem;margin-bottom:1.4rem;font-size:1.8rem;font-weight:700;overflow-wrap:anywhere}
+#incoming-who .kid-portrait{width:8rem;font-size:4rem}
+#incoming-card .row{display:grid;grid-template-columns:1fr 1fr;gap:1.6rem}
+#incoming-card .row button{min-height:76px;border:0;border-radius:1.2rem;padding:.4rem;font-size:1.25rem;font-weight:700;color:#fff;touch-action:manipulation}
+#btn-accept{background:#1f7d49}#btn-decline{background:#c8322b}
+
+.silent-banner{flex-shrink:0;width:100%;margin:0 0 .8rem;padding:1rem;border:0;border-radius:.8rem;background:#c8322b;color:#fff;font:inherit;font-weight:700;font-size:1.15rem;line-height:1.3;cursor:pointer}
+.silent-banner[hidden],.kid .silent-banner{display:none}

@@ -74,7 +74,8 @@ async function family(browser, fn, kidContacts = { [PAPA]: 'Papa' }, papaHasApp 
         sites.push(await siteFor(email, bridge, shared, wire));
         return person(browser, email, sites.at(-1).url, { contacts: {}, app: true });
       };
-      await fn({ kid, papa, join, shared, wire, waiting: () => fs.readdirSync(dir).filter((f) => f.endsWith('.bin')) });
+      const papaAgain = () => person(browser, PAPA, sites[1].url, { contacts: { [KID]: 'Mia' } });
+      await fn({ kid, papa, papaAgain, join, sites, shared, wire, waiting: () => fs.readdirSync(dir).filter((f) => f.endsWith('.bin')) });
     } finally { sites.forEach((s) => s.close()); }
   });
 }
@@ -90,7 +91,7 @@ test('a photo and a long video from the camera reach Papa, who was not there', a
     await expect(tablet.locator('#simple-screen')).toBeVisible();
     for (const [url, name, size] of [['/shared-by-app/1', 'Foto.png', PNG.length], ['/shared-by-app/2', 'Film.mp4', film.length]]) {
       await share(tablet, { url, name, size });
-      await expect(tablet.locator('#kid-post')).toContainText('Geschickt!', { timeout: 20000 }); // only one person: no question
+      await expect(tablet.locator('#kid-post')).toContainText('Sent!', { timeout: 20000 }); // only one person: no question
       await expect(tablet.locator('#kid-post')).toBeHidden();
     }
     expect(await tablet.evaluate(() => window.sent.filter((m) => ['share-taken', 'kid-leave'].includes(m.type)).length)).toBe(4);
@@ -111,25 +112,90 @@ test('a photo and a long video from the camera reach Papa, who was not there', a
   });
 });
 
+test('Papa is signed in twice, each with an own key: no copy blocks the readable one', async ({ browser }) => {
+  await family(browser, async ({ kid, papa, papaAgain, shared, waiting }) => {
+    shared['/shared-by-app/1'] = { type: 'image/png', body: PNG };
+    const computer = await (await papaAgain()).open();
+    const tablet = await kid.open();
+    await expect(tablet.locator('#simple-screen')).toBeVisible();
+    for (const name of ['Eins.png', 'Zwei.png']) {
+      await share(tablet, { url: '/shared-by-app/1', name, size: PNG.length });
+      await expect(tablet.locator('#kid-post')).toContainText('Sent!', { timeout: 20000 });
+      await expect(tablet.locator('#kid-post')).toBeHidden();
+    }
+    await computer.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // there is no push in this test
+    await openChat(computer);
+    await expect(computer.locator('#conv-messages img.chat-file-image')).toHaveCount(2, { timeout: 20000 });
+    const sync = (page) => page.evaluate(async () => (await import('./sync.js')).syncNow());
+    await sync(computer);
+    expect(waiting()).toHaveLength(2); // the phone has not been there yet
+
+    // the phone syncs before it gets its mail: rows with the other key are not taken over
+    const phone = await papa.open();
+    await phone.route('**/api/mailbox/inbox**', (r) => r.fulfill({ json: { items: [] } }));
+    await phone.reload();
+    await expect(phone.locator('#messenger-shell')).toBeVisible();
+    await sync(phone);
+    const rows = () => phone.evaluate(async (KID) => (await (await import('./chat-glue.js')).dialerChatStore.history(KID)).map((m) => !!m.corrupted), KID);
+    expect(await rows()).toEqual([]);
+
+    // a phone that took one over with an earlier version: the readable copy replaces it, and the next message follows
+    await phone.evaluate(async (PAPA) => {
+      const { messages } = await (await fetch(`/api/sync/pull?email=${encodeURIComponent(PAPA)}&since=0`)).json();
+      const db = await new Promise((r) => { const q = indexedDB.open('ct-webconference-chat'); q.onsuccess = () => r(q.result); });
+      const { rev, ...row } = messages.find((m) => m.fileName === 'Eins.png');
+      await new Promise((r) => { const tx = db.transaction('messages', 'readwrite'); tx.objectStore('messages').add({ ...row, peerEmail: row.conversation.split('->')[1], pending: false }); tx.oncomplete = r; });
+      db.close();
+    }, PAPA);
+    await openChat(phone);
+    await expect(phone.locator('#conv-messages')).toContainText('could not be decrypted');
+    await phone.unroute('**/api/mailbox/inbox**');
+    await phone.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(phone.locator('#conv-messages img.chat-file-image')).toHaveCount(2, { timeout: 20000 });
+    await expect(phone.locator('#conv-messages')).not.toContainText('could not be decrypted');
+    await expect.poll(() => waiting().length).toBe(0);
+    expect(await rows()).toEqual([false, false]);
+  });
+});
+
+// Every sticker of every group that does not fit into its button.
+const cutOff = (page) => page.evaluate(() => [...document.querySelectorAll('.sticker-tab')].flatMap((tab) => {
+  tab.click();
+  return [...document.querySelectorAll('.sticker-choice')].filter((b) => {
+    const box = b.getBoundingClientRect();
+    return [...b.querySelectorAll('.sticker-picture, .sticker-caption')].some((e) => {
+      const range = document.createRange(); range.selectNodeContents(e);
+      const r = range.getBoundingClientRect();
+      return r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1;
+    });
+  }).map((b) => b.getAttribute('aria-label'));
+}));
+
 test('stickers both ways, and the child sees its post', async ({ browser }, info) => {
   await family(browser, async ({ kid, papa }) => {
     const tablet = await kid.open();
     await tablet.locator('#simple-sticker-btn').click();
     await expect(tablet.locator('.sticker-choice').first()).toBeVisible();
     await tablet.screenshot({ path: info.outputPath('sticker-kind.png') });
-    await tablet.getByRole('button', { name: 'Sprüche' }).click();
+    expect(await cutOff(tablet)).toEqual([]);
+    await tablet.getByRole('button', { name: 'Sayings' }).click();
     await tablet.getByRole('button', { name: 'Hab dich lieb 🥰' }).click();
-    await expect(tablet.locator('#kid-post')).toContainText('An wen?');
+    await expect(tablet.locator('#kid-post')).toContainText('Who gets it?');
     await tablet.screenshot({ path: info.outputPath('an-wen.png') });
-    await tablet.getByRole('button', { name: 'An Papa schicken' }).click();
-    await expect(tablet.locator('#kid-post')).toContainText('Geschickt!');
+    await tablet.getByRole('button', { name: 'Send to Papa' }).click();
+    await expect(tablet.locator('#kid-post')).toContainText('Sent!');
     await tablet.screenshot({ path: info.outputPath('geschickt.png') });
 
     const phone = await papa.open();
     await openChat(phone);
     await expect(phone.locator('.chat-msg.peer .sticker-caption')).toHaveText('Hab dich lieb');
+    const { width, height } = phone.viewportSize();
+    await phone.setViewportSize({ width: 412, height: 915 });
     await phone.locator('#msg-sticker-btn').click();
     await phone.screenshot({ path: info.outputPath('sticker-papa.png') });
+    expect(await cutOff(phone)).toEqual([]);
+    await phone.setViewportSize({ width, height });
+    await phone.locator('.sticker-tab').first().click();
     await phone.getByRole('button', { name: '🥰', exact: true }).click();
     await expect(phone.locator('#msg-sticker-panel')).toBeHidden();
     await expect(phone.locator('.chat-msg.me .sticker')).toBeVisible();
@@ -140,7 +206,7 @@ test('stickers both ways, and the child sees its post', async ({ browser }, info
     await tablet.locator('#simple-post-btn').click();
     await expect(tablet.locator('#kid-post > .sticker')).toHaveText('🥰');
     await tablet.screenshot({ path: info.outputPath('post.png') });
-    await tablet.getByRole('button', { name: 'Zurück' }).last().click();
+    await tablet.getByRole('button', { name: 'Back' }).last().click();
     await expect(tablet.locator('#simple-post-btn[data-news]')).toHaveCount(0);
     await tablet.screenshot({ path: info.outputPath('start.png') });
     expect(tablet.errors.concat(phone.errors)).toEqual([]);
@@ -159,8 +225,8 @@ test('grandma writes to the child first: a request, and her message once a grown
     const tablet = await kid.open();
     await expect.poll(() => waiting().length, { timeout: 20000 }).toBe(0);
     await tablet.locator('#simple-post-btn').click();
-    await expect(tablet.locator('#kid-post')).toContainText('Noch keine Post'); // the child sees nothing of a stranger
-    await tablet.getByRole('button', { name: 'Zurück' }).last().click();
+    await expect(tablet.locator('#kid-post')).toContainText('No mail yet'); // the child sees nothing of a stranger
+    await tablet.getByRole('button', { name: 'Back' }).last().click();
     await tablet.locator('#simple-exit-btn').click(); // no PIN set in this test
     await tablet.locator('#tab-requests').click();
     await tablet.locator('#requests-list li', { hasText: OMA }).getByRole('button', { name: 'Add' }).click();
@@ -176,9 +242,108 @@ test('somebody who never opened the app: it waits on this device and says so', a
     const tablet = await kid.open();
     await tablet.locator('#simple-sticker-btn').click();
     await tablet.locator('.sticker-choice').first().click();
-    await expect(tablet.locator('#kid-post')).toContainText('Kommt bald an', { timeout: 20000 });
+    await expect(tablet.locator('#kid-post')).toContainText('Will arrive soon', { timeout: 20000 });
     expect(waiting()).toHaveLength(0);
   }, { [OMA]: 'Oma' });
+});
+
+test('a new device and an unsigned message get one quiet line, nothing is held back', async ({ browser }) => {
+  await family(browser, async ({ kid, papa, sites, shared }) => {
+    const NEW = 'is using a new device', DOUBT = 'not certain that this really came from';
+    shared['/shared-by-app/1'] = { type: 'image/png', body: PNG };
+    await (await papa.open()).close(); // Papa's keys are known now
+    const tablet = await kid.open();
+    await expect(tablet.locator('#simple-screen')).toBeVisible();
+    await share(tablet, { url: '/shared-by-app/1', name: 'Foto.png', size: PNG.length });
+    await expect(tablet.locator('#kid-post')).toContainText('Sent!', { timeout: 20000 });
+    const phone = await papa.open();
+    await openChat(phone);
+    const note = phone.locator('.peer-note'), pictures = phone.locator('#conv-messages img.chat-file-image');
+    await expect(pictures).toHaveCount(1, { timeout: 20000 });
+    await expect(note).toHaveCount(0); // the first keys are taken as they are
+
+    // Somebody has the child's login, but not its keys: a new tablet, or the server itself.
+    const other = await (await person(browser, KID, sites[0].url, { contacts: { [PAPA]: 'Papa' } })).open();
+    await other.evaluate(async (to) => {
+      const { loadOrCreateIdentity } = await import('./identity.js');
+      const { sendMail } = await import('./mailbox.js');
+      await sendMail(await loadOrCreateIdentity('kind@x.com'), to, { seq: 5000000001, text: 'vom neuen Tablet' });
+    }, PAPA);
+    const look = () => phone.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await look();
+    await expect(phone.locator('.chat-msg.peer').last()).toContainText('vom neuen Tablet');
+    await expect(note).toHaveCount(1);
+    await expect(note).toContainText(`Mia ${NEW}`);
+    await openChat(phone);
+    await expect(note).toHaveCount(0); // said once
+
+    // Not signed, or signed for somebody else: arrives as well, with a doubt.
+    for (const [seq, proof] of [[5000000002, 'none'], [5000000003, 'wrong']]) {
+      await other.evaluate(async ({ to, seq, proof }) => {
+        const wasm = await import('./pkg/ct_agent_wasm.js');
+        const own = wasm.NoiseHandshake.prototype.writeMessage;
+        wasm.NoiseHandshake.prototype.writeMessage = function (bytes) {
+          const header = JSON.parse(new TextDecoder().decode(bytes));
+          if (proof === 'none') delete header.proof; else header.proof.sig = header.proof.sig.replace(/^../, (x) => (x === '00' ? '11' : '00'));
+          return own.call(this, new TextEncoder().encode(JSON.stringify(header)));
+        };
+        const { loadOrCreateIdentity } = await import('./identity.js');
+        const { sendMail } = await import('./mailbox.js');
+        await sendMail(await loadOrCreateIdentity('kind@x.com'), to, { seq, text: `Nummer ${seq}` });
+        wasm.NoiseHandshake.prototype.writeMessage = own;
+      }, { to: PAPA, seq, proof });
+      await look();
+      await expect(phone.locator('.chat-msg.peer', { hasText: `Nummer ${seq}` })).toBeVisible();
+      await expect(note.last()).toContainText(DOUBT);
+      await openChat(phone);
+      await expect(note).toHaveCount(0);
+    }
+    expect(phone.errors.concat(tablet.errors)).toEqual([]);
+  });
+});
+
+test('calls: both sides know each other again, somebody in between is noticed', async ({ browser }) => {
+  await family(browser, async ({ papa }) => {
+    const page = await papa.open();
+    const notes = await page.evaluate(async () => {
+      const wasm = await import('./pkg/ct_agent_wasm.js');
+      const { WsByteStream } = await import('./call-transport-shared.js');
+      const { noiseHandshake, signAs, takeNote } = await import('./peer-keys.js');
+      const device = (email) => {
+        const h = wasm.generate_holder_identity(), n = wasm.generate_noise_identity();
+        return { email, holderPub: h.public_hex, holderPriv: h.private_hex, noisePub: n.public_hex, noisePriv: n.private_hex };
+      };
+      const wire = () => {
+        const ends = [new EventTarget(), new EventTarget()];
+        ends.forEach((end, i) => Object.assign(end, { readyState: 1, bufferedAmount: 0, close() {}, send(data) {
+          const bytes = new Uint8Array(data).slice().buffer;
+          setTimeout(() => { const e = new MessageEvent('message', { data: bytes }); ends[1 - i].onmessage?.(e); ends[1 - i].dispatchEvent(e); });
+        } }));
+        return ends.map((end) => new WsByteStream(end));
+      };
+      // signs: false is an older client, which has nothing to sign with
+      const call = async (caller, callee, { signs = true } = {}) => {
+        const [a, b] = wire();
+        signAs(signs ? caller : null);
+        const one = noiseHandshake(a, { peerNoiseHex: callee.noisePub, noisePrivHex: caller.noisePriv, isCaller: true, peerEmail: callee.email });
+        signAs(callee);
+        const two = noiseHandshake(b, { peerNoiseHex: caller.noisePub, noisePrivHex: callee.noisePriv, isCaller: false, peerEmail: caller.email });
+        const [x, y] = await Promise.all([one, two]);
+        if (new TextDecoder().decode(y.decrypt(x.encrypt(new TextEncoder().encode('hallo')))) !== 'hallo') throw new Error('no channel');
+        await new Promise((r) => setTimeout(r, 200));
+        return [takeNote(caller.email, callee.email), takeNote(callee.email, caller.email)];
+      };
+      const oma = device('oma@x.com'), mia = device('mia@x.com');
+      return {
+        first: await call(oma, mia), again: await call(oma, mia), back: await call(mia, oma),
+        unsigned: await call(oma, mia, { signs: false }),
+        newPhone: await call(device('oma@x.com'), mia), between: await call(oma, device('mia@x.com')),
+      };
+    });
+    expect(notes).toEqual({
+      first: [null, null], again: [null, null], back: [null, null], unsigned: [null, 'unproven'], newPhone: [null, 'new'], between: ['new', null],
+    });
+  });
 });
 
 test('the plus in the chat offers camera and attachment; photo and video arrive', async ({ browser }, info) => {
@@ -249,11 +414,11 @@ test('the plus in the chat offers camera and attachment; photo and video arrive'
     await tablet.locator('#simple-post-btn').click(); // maybe before anything has come in: then it appears by itself
     await expect(tablet.locator('#kid-post .kid-post-from')).toBeVisible({ timeout: 20000 });
     await expect.poll(() => waiting().length, { timeout: 20000 }).toBe(0);
-    await tablet.getByRole('button', { name: 'Zurück' }).click();
+    await tablet.getByRole('button', { name: 'Back' }).click();
     await tablet.locator('#simple-post-btn').click();
     await expect(tablet.locator('#kid-post video')).toBeVisible();
     await expect.poll(() => tablet.locator('#kid-post video').evaluate((v) => v.videoWidth)).toBeGreaterThan(0);
-    await tablet.getByRole('button', { name: 'Älter' }).click();
+    await tablet.getByRole('button', { name: 'Older' }).click();
     await expect.poll(() => tablet.locator('#kid-post img.kid-post-media').evaluate((i) => i.naturalWidth)).toBeGreaterThan(300);
     expect(phone.errors.concat(tablet.errors)).toEqual([]);
   });
@@ -266,7 +431,7 @@ test('in the app a photo goes to the gallery by itself, a document on a tap', as
     const tablet = await kid.open();
     await expect(tablet.locator('#simple-screen')).toBeVisible();
     await share(tablet, { url: '/shared-by-app/1', name: 'Foto.png', size: photo.length });
-    await expect(tablet.locator('#kid-post')).toContainText('Geschickt!', { timeout: 20000 });
+    await expect(tablet.locator('#kid-post')).toContainText('Sent!', { timeout: 20000 });
 
     await papa.context.addInitScript(() => {
       window.saved = [];
@@ -291,6 +456,7 @@ test('in the app a photo goes to the gallery by itself, a document on a tap', as
     await phone.locator('#msg-menu-toggle').evaluate((b) => b.click());
     await expect(phone.locator('#app-version')).toHaveText('Familienruf 0.6.3');
     await expect(phone.locator('#app-muted')).toBeVisible();
+    await expect(phone.locator('.msg-list-pane .silent-banner')).toBeVisible();
     await expect(phone.locator('#gallery-toggle')).toBeChecked();
     expect(phone.errors).toEqual([]);
   }, undefined, true);
@@ -315,7 +481,7 @@ for (const count of [2, 5]) {
         expect(b.y).toBeGreaterThanOrEqual(list.y - 1);
         expect(b.y + b.height).toBeLessThanOrEqual(Math.min(608, list.y + list.height) + 1);
       }
-      const home = await tablet.locator('#kid-post').getByRole('button', { name: 'Zurück' }).boundingBox();
+      const home = await tablet.locator('#kid-post').getByRole('button', { name: 'Back' }).boundingBox();
       expect(home.y).toBeGreaterThanOrEqual(list.y + list.height - 1);
       expect(home.y + home.height).toBeLessThanOrEqual(608);
       expect((await tablet.locator('.kid-post-media').boundingBox()).height).toBeGreaterThan(60);
