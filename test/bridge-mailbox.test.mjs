@@ -288,6 +288,25 @@ test('one sender cannot fill a mailbox or the whole store, and texts still arriv
   assert.ok(start(m, MAMA, PAPA, 1).id);
 });
 
+test('quiet items, such as reactions, leave room for messages', () => {
+  const m = createMailbox({ dir: tmp(), now: () => 1e12 });
+  const people = Array.from({ length: 8 }, (_, i) => `p${i}@x.com`);
+  for (const p of [PAPA, ...people]) m.sawKey(p, 'h', K1);
+  const sealed = [{ noisePub: K1, data: 'x' }];
+  const send = (from, quiet) => {
+    const { id, status } = m.start(from, { to: [{ email: PAPA, sealed }], parts: 1, quiet });
+    if (id) m.part(from, id, 0, Buffer.from('x'));
+    return status || 200;
+  };
+  const fill = (from, quiet) => { let n = 0; while (send(from, quiet) === 200) n++; return n; };
+  assert.equal(fill(KID, true), 75);
+  assert.equal(send(KID, true), 507);
+  assert.equal(fill(KID, false), 75); // as many messages as reactions
+  // several people together: half of the mailbox stays for messages
+  assert.equal(people.reduce((n, p) => n + fill(p, true), 0), 100);
+  assert.equal(send(OTHER, false), 200);
+});
+
 test('a film that breaks off again and again does not lock its own sender out', () => {
   let t = 1e12;
   const dir = tmp();

@@ -59,9 +59,15 @@ async function keysOf(identity, to) {
   return keys;
 }
 
+// What the signature of an item covers, and its kind. A reaction has everything it says in the header, so all of that counts:
+// nobody can move it to another message, chat or group.
+const proofOf = (from, to, { seq, size, key, noise, about, react, group }) => (about === 'react'
+  ? ['react', [...facts(from, to, null, size, key, noise), group?.id ?? null, group?.owner ?? null, react.n, react.author, react.seq, react.emoji, react.at]]
+  : ['mail', facts(from, to, seq, size, key, noise)]);
+
 // The header for every device of one recipient.
 function seal(identity, to, keys, { seq, size, key, ...rest }) {
-  const proof = sign(identity, 'mail', facts(identity.email, to, seq, size, key, identity.noisePub));
+  const proof = sign(identity, ...proofOf(identity.email, to, { ...rest, seq, size, key, noise: identity.noisePub }));
   const header = new TextEncoder().encode(JSON.stringify({ seq, size, ...rest, key, noise: identity.noisePub, proof }));
   return keys.map((noisePub) => ({
     noisePub, data: base64(wasm.NoiseHandshake.newInitiator(identity.noisePriv, noisePub).writeMessage(header)),
@@ -116,20 +122,21 @@ async function sendMail(identity, to, { seq, text, blob = new Blob([text]), name
 
 // The same for a group: uploaded once, with an own header for every recipient. recipients: [{email, tag}], message as above
 // plus `group` (its signed state), or {about, group} for a change. Older clients show it in the private chat, so the text
-// begins with the name of the group. -> {sent, missed}: missed have no device yet or no room.
-async function sendMailTo(identity, recipients, { seq, text, blob, name, mime, group, about }) {
+// begins with the name of the group. A reaction is {about: 'react', react}, with `group` if it is for one: it has no `seq`,
+// which makes older clients drop it. -> {sent, missed}: missed have no device yet or no room.
+async function sendMailTo(identity, recipients, { seq, text, blob, name, mime, group, about, react }) {
   await ensureWasmInit();
-  const mark = `${group.emoji} ${group.name}: ${GROUP_MARK}`;
+  const mark = group ? `${group.emoji} ${group.name}: ${GROUP_MARK}` : '';
   const body = checked(blob || new Blob([about ? '.' : mark + text]));
   const head = {
     ...(blob ? { name: mark + String(name || '').slice(0, 120), mime: String(mime || '').slice(0, 100) } : { text: true }),
-    group, ...(about && { about }),
+    ...(group && { group }), ...(about && { about }), ...(react && { react }),
   };
   const emails = recipients.map((r) => r.email);
   const nobody = { sent: [], missed: emails };
   let up;
   try {
-    up = await upload(JSON.stringify([emails, seq, body.size, group.id, group.v, about]), body, async (raw, parts) => {
+    up = await upload(JSON.stringify([emails, seq, body.size, group?.id, group?.v, about]), body, async (raw, parts) => {
       const to = [];
       for (const { email, tag, keys } of await Promise.all(recipients.map(async (r) => ({ ...r, keys: await keysOf(identity, r.email) })))) {
         if (keys.length) to.push({ email, tag, sealed: seal(identity, email, keys, { seq, size: body.size, ...head, key: hex(raw) }) });
@@ -160,16 +167,18 @@ function openHeader(identity, item) {
     m = JSON.parse(new TextDecoder().decode(wasm.NoiseHandshake.newResponder(identity.noisePriv).readMessage(unbase64(item.sealed))));
   } catch (_) { /* not readable with this key: nothing will ever change that */ }
   if (!m || typeof m !== 'object') return { wrong: 'not for this key' };
-  const { seq, size, group, about } = m;
-  const what = about === undefined ? isValidSeq(seq) : !!group && ['state', 'leave'].includes(about); // changes of a group have no number
+  const { seq, size, group, about, react } = m;
+  const what = about === undefined ? isValidSeq(seq)
+    : about === 'react' ? !!react && typeof react === 'object' && size === 1 && isKey(m.proof?.holder)
+      : !!group && ['state', 'leave'].includes(about); // changes of a group have no number
   if (!what || !Number.isInteger(size) || size <= 0 || size > MAX_MAIL_BYTES || Math.ceil(size / PART) !== item.parts
     || !isKey(m.key) || !isTextOrNone(m.name) || !isTextOrNone(m.mime)) return { wrong: `invalid (seq ${JSON.stringify(seq)}, size ${JSON.stringify(size)})` };
   return { message: m };
 }
 
 // Picks up everything that waits. use(from, message) stores one message ({seq, ts, text} or {seq, ts, name, mime, bytes}, from
-// a group also {group}, or {group, about}); if it throws, the bridge keeps the message for the next time. One that cannot be
-// stored or read right now is left out for this round: it must not keep the others waiting.
+// a group also {group}, or {group, about}; a reaction is {about, react}); if it throws, the bridge keeps the message for the
+// next time. One that cannot be stored or read right now is left out for this round: it must not keep the others waiting.
 async function receiveMail(identity, use) {
   await ensureWasmInit();
   const me = identity.noisePub, install = installId();
@@ -180,7 +189,7 @@ async function receiveMail(identity, use) {
     const later = (why) => { log(`mailbox: an item from ${item.from} has to wait: ${why}`); skipped.push(item.id); };
     let { message, wrong } = openHeader(identity, item);
     if (message) {
-      const { seq, size, name, mime, noise, group, about } = message;
+      const { seq, size, name, mime, noise, group, about, react } = message;
       const key = await aesKey(unhex(message.key), 'decrypt');
       const bytes = new Uint8Array(size);
       try {
@@ -194,15 +203,15 @@ async function receiveMail(identity, use) {
         later(e.message);
         continue;
       }
-      const holder = wrong ? null : await signer(message.proof, 'mail', facts(item.from, identity.email, seq, size, message.key, noise));
-      // Whoever knows groups signs properly. So this is one member's message, delivered under the name of another.
-      if (group && holder === false) wrong = 'wrong signature';
+      const holder = wrong ? null : await signer(message.proof, ...proofOf(item.from, identity.email, message));
+      // Whoever knows groups or reactions signs properly. So this is one member's message, delivered under the name of another.
+      if ((group || about) && holder === false) wrong = 'wrong signature';
       if (!wrong) {
         met(identity.email, item.from, { holder, noises: isKey(noise) ? [noise] : [] });
         const clean = (s) => (group && s ? splitMark(s).rest : s);
         try {
           await use(item.from, {
-            seq, ts: item.ts, ...(group && { group, about }),
+            seq, ts: item.ts, ...(group && { group }), ...(about && { about }), ...(about === 'react' && { react }),
             ...(message.text ? { text: clean(new TextDecoder().decode(bytes)) } : { name: clean(name), mime, bytes }),
           });
         } catch (e) {

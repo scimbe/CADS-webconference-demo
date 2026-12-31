@@ -228,6 +228,13 @@
  .chat-msg.me{align-self:flex-end;background:rgba(95,184,171,.14);border-color:rgba(95,184,171,.3)}
  .chat-msg .meta{font-size:.875rem;color:var(--muted);margin-top:.15rem}
  .chat-msg .not-yet{display:block;font-size:.875rem}
+ .chat-msg.can-react{position:relative;max-width:min(85%,calc(100% - 48px))}
+ .react-btn,.reaction{display:grid;place-items:center;min-width:44px;min-height:44px;padding:0;border:0;background:none;color:var(--text);font:inherit;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+ .react-btn{position:absolute;left:calc(100% + 2px);bottom:-1px}
+ .react-btn span{display:grid;place-items:center;width:min(2rem,44px);height:min(2rem,44px);border:1px solid var(--line);border-radius:50%;background:var(--panel);font-size:1.05rem}
+ .reactions{display:flex;flex-wrap:wrap;row-gap:.1rem;margin:-.2rem -.4rem -.5rem}
+ .reaction span{padding:.3rem .55rem;border:1px solid var(--line);border-radius:99px;background:var(--panel);font-size:1rem;white-space:nowrap}
+ .reaction.mine span{border-color:var(--accent2);box-shadow:inset 0 0 0 1px var(--accent2)}
  .chat-author{font-size:.9rem;font-weight:700;color:var(--accent2);margin-bottom:.1rem}
  .voice-player{display:flex;align-items:center;gap:.8rem;min-height:3.4rem;padding:.3rem 1.1rem .3rem .4rem;border:0;border-radius:99px;background:#1b2233;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}
  .voice-player span[aria-hidden]{display:grid;place-items:center;width:2.8rem;height:2.8rem;flex-shrink:0;border-radius:50%;background:rgba(255,255,255,.18);font-size:1.3rem;line-height:1}
@@ -389,12 +396,19 @@
 
  .sheet-scrim{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;justify-content:center}
  .sheet-scrim[hidden]{display:none}
- .sheet{background:var(--panel);width:100%;max-width:30rem;border-radius:18px 18px 0 0;padding:.6rem 0 calc(.6rem + env(safe-area-inset-bottom));animation:sheet-in .18s ease-out}
+ .sheet{box-sizing:border-box;max-height:90vh;max-height:90dvh;overflow-y:auto;background:var(--panel);width:100%;max-width:30rem;border-radius:18px 18px 0 0;padding:.6rem 0 calc(.6rem + env(safe-area-inset-bottom));animation:sheet-in .18s ease-out}
  .sheet-title{padding:.7rem 1.3rem;color:var(--muted);font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .sheet button{width:100%;min-height:3.2rem;display:flex;align-items:center;gap:1.1rem;padding:0 1.3rem;background:none;border:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
  .sheet button span{width:1.5rem;text-align:center;flex-shrink:0}
  .sheet button:hover,.sheet button:focus-visible{background:var(--panel2)}
  .sheet button.danger{color:var(--danger)}
+ .react-row{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;padding:.2rem 12px .5rem}
+ .sheet .react-row button{width:auto;min-height:3.4rem;padding:0;justify-content:center;border:2px solid transparent;border-radius:14px;font-size:min(1.8rem,9vw);line-height:1}
+ .sheet .react-row button span{width:auto}
+ .sheet .react-row button[aria-pressed="true"]{border-color:var(--accent2);background:var(--panel2)}
+ .react-hint,.react-who{margin:0;padding:.2rem 1.3rem .5rem}
+ .react-hint{color:var(--muted);font-size:.95rem}
+ .react-who{font-size:1.05rem;overflow-wrap:anywhere}
  @keyframes sheet-in{from{transform:translateY(100%)}}
  @keyframes page-in{from{transform:translateX(30%);opacity:0}}
  @media (min-width:860px){.sheet-scrim{align-items:center}.sheet{border-radius:14px;max-width:22rem;animation:none}}

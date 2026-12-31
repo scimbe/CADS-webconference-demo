@@ -160,6 +160,19 @@ body:has(.kid-stuck:not([hidden])) #confirm-overlay{z-index:115}
 .kid-post-from{display:flex;align-items:center;gap:1rem}
 #kid-post .kid-post-from .kid-portrait{width:min(5.5rem,14vmin);font-size:min(2.8rem,7vmin)}
 .kid-screen .kid-post-text{font-size:min(2.4rem,6vmin);font-weight:700;overflow-y:auto;max-width:90vw;overflow-wrap:anywhere}
+/* Reactions: six large buttons under a message, and the card with what somebody put on the child's own message */
+.kid-reactions{display:flex;justify-content:center;gap:min(1rem,1.5vw);flex-shrink:0}
+.kid-react{width:max(44px,min(5rem,13vmin));aspect-ratio:1;border:0;border-radius:50%;background:#fff6df;font-size:max(26px,min(3rem,7.8vmin));line-height:1;
+ display:grid;place-items:center;cursor:pointer;padding:0;touch-action:manipulation}
+.kid-react:active{transform:scale(.92)}
+.kid-react[aria-pressed="true"]{background:#2a9d5c;animation:kid-hop .45s ease-out}
+@keyframes kid-hop{40%{transform:translateY(-22%) scale(1.15)}}
+.kid-answer{flex-shrink:0;font-size:min(9rem,24vmin);line-height:1.15;animation:sticker-in .5s ease-out}
+.kid-card .kid-post-media{max-height:34vh}
+.kid-card .kid-post-text{padding:.6rem 1.4rem;border-radius:1.6rem;background:#fff6df}
+#kid-post.kid-card>.sticker .sticker-picture{font-size:min(5rem,14vmin)}
+#kid-post.kid-card>.sticker .sticker-caption{font-size:min(1.5rem,5vmin)}
+@media (prefers-reduced-motion:reduce){.kid-react,.kid-answer{animation:none!important}}
 #media-viewer{position:fixed;inset:0;z-index:105;background:#000;display:grid;place-items:center}
 #media-viewer[hidden]{display:none}
 #media-viewer :is(img,video){max-width:100vw;max-height:100vh;object-fit:contain}

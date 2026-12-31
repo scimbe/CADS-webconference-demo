@@ -73,6 +73,7 @@ import {
   openConversation,
   formatFileSize,
   closeConversation,
+  messageOf,
 } from './messenger-ui.js';
 import {
   sendMessage,
@@ -82,6 +83,7 @@ import { runIdentityScreen } from './dialer.js';
 import { setupNavigation } from './navigation.js';
 import { kidCallScreen } from './kid.js';
 import { showActions, onHold, onSwipe } from './touch.js';
+import { openReactions } from './reaction-ui.js';
 import { inFamilyApp, signOutFamilyApp, reportCallWith } from './native-app.js';
 import { callStarted, callWentWrong } from './reports.js';
 import { TAG_BYE } from './call-protocol.js';
@@ -387,10 +389,7 @@ msgBackBtn.addEventListener('click', closeConversation);
 msgCallBtn.addEventListener('click', () => dialForm.requestSubmit());
 convTitle.addEventListener('click', () => { if (currentConversationEmail) showContactActions(currentConversationEmail); });
 onHold(contactsList, 'li[data-email]', (li) => showContactActions(li.dataset.email));
-onHold(convMessages, '.chat-msg', (bubble) => {
-  const text = bubble.querySelector('.text')?.textContent;
-  if (text) showActions(text, [{ icon: '📋', label: t('Copy'), run: () => navigator.clipboard.writeText(text).catch((e) => log(`copy failed: ${e.message || e}`)) }]);
-});
+onHold(convMessages, '.chat-msg', (bubble) => { const message = messageOf(bubble); if (message) openReactions(message); });
 onSwipe(document.querySelector('.msg-list-pane'), { left: () => tabRequests.click(), right: () => tabChats.click() });
 msgSearchInput.addEventListener('input', filterContacts);
 msgComposeForm.addEventListener('submit', async (ev) => {

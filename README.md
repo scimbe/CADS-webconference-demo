@@ -283,6 +283,8 @@ the sender's device until both are online. With it the sender's client encrypts 
 bridge sees who sends whom how much and when, not what. An item is deleted once all of the recipient's devices have it,
 three days after the first of them fetched it, or after 30 days. Limits: 500 MB and 500 items waiting per person, 3 GB
 altogether; from one sender 260 MB and 150 items per person and 1.5 GB altogether. A little room on top is kept for texts.
+Quiet items (reactions, changes of a group) are refused from half of the limits in items on, so that messages keep room; they
+wait on the sender's device. A bridge from before reactions does not do that: update it together with the client.
 
 A message to a group (up to 20 people) is uploaded and stored once; everybody has an item of their own that points to the
 same file (a hard link), and the last one to fetch it frees the space.

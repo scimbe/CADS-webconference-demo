@@ -25,6 +25,7 @@ import { postArrived } from './kid-post.js';
 import { isValidSeq, fileType, isGroup } from './chatStore.js';
 import { sendMail, sendMailTo, receiveMail } from './mailbox.js';
 import { groupAt, isMember, shownGroups, recipientsOf, authorShown, takeGroup, isMuted, addressOf, stateOf, tagOf, GROUPS_OUT } from './groups.js';
+import { takeReaction } from './reactions.js';
 import { showPeerNotice } from './call-notices.js';
 import { t } from './texts.js';
 
@@ -358,9 +359,9 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         // this side never actually stored it, a narrow window where #21's
         // "ack implies persisted" guarantee didn't fully hold. Persist
         // first, ack only once that succeeds.
-        await storing(() => chatStore.record({ peerEmail, from: 'peer', text, seq, received: true }));
+        const recorded = await storing(() => chatStore.record({ peerEmail, from: 'peer', text, seq, received: true }));
         send(JSON.stringify({ ack: seq })); // CADS-webconference-demo#21 -- see createAckWaiter's comment
-        if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage({ from: 'peer', text, pending: false });
+        if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage(recorded);
         noteStranger(peerEmail.toLowerCase());
         refreshContacts(); // updates the list-pane preview text
         postArrived();
@@ -573,6 +574,11 @@ const receivedRow = (peerEmail, { seq, ts, text, name, mime, bytes }) => ({
 
 async function keepMail(from, m) {
   if (blockedEmails.has(from)) return;
+  if (m.about === 'react') { // quiet: no sound, no notification, no unread chat; only the child's post shows a dot
+    const place = await takeReaction(from, m);
+    if (place && kidMode()) postArrived(isGroup(place) ? place : null);
+    return;
+  }
   if (m.group) { await keepGroupMail(from, m); return; }
   const { text, name, mime, bytes } = m;
   const message = receivedRow(from, m);

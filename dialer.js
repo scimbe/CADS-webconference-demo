@@ -34,6 +34,7 @@ import { renderBlockedList, openConversation, closeConversation, showGroupHeader
 import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore, dialerChatStore, sendMessage, deliverGroup, placeOf, pickUpMail, deliveryInFlight, GALLERY_OFF_KEY } from './chat-glue.js';
 import { setupPost, openShare, openPost } from './kid-post.js';
 import { setupGroups, allGroups, listedGroups, shownGroups, authorShown, GROUPS_OUT } from './groups.js';
+import { setupReactions, loadReactions, cardsIn, deliverReactions } from './reactions.js';
 import { offerGroups } from './group-ui.js';
 import { enterPracticeMode } from './practice-mode.js';
 import { inFamilyApp, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate, openAppSettings } from './native-app.js';
@@ -168,6 +169,7 @@ async function runDialer(identity, { verified = false } = {}) {
   setOnlyAcceptFromContacts(localStorage.getItem(`ct-webconference-settings:${identity.email.toLowerCase()}`) === '1');
   onlyContactsToggle.checked = onlyAcceptFromContacts;
   setupGroups(identity, { onChange: () => { showGroupHeader(); refreshContacts(); } });
+  setupReactions(identity);
   renderBlockedList();
   myEmailEl.textContent = identity.email + (verified ? t(' (verified via login)') : '');
   // Revoke-access is admin-only -- hidden until proven otherwise. is-admin
@@ -238,9 +240,13 @@ async function runDialer(identity, { verified = false } = {}) {
     people: () => (kidMode() ? pinnedContacts() : [...new Set([...pinnedContacts(), ...myContacts.all().filter(mayCall)])]),
     groups: shownGroups,
     send: (to, content) => sendMessage(identity, to, content),
+    // messages, and what others put on the own ones
     received: async (address) => (await Promise.all((address ? [address] : [...myContacts.all().filter(mayCall), ...shownGroups().map((g) => g.address)])
-      .map((to) => dialerChatStore.history(to)))).flat()
-      .filter((m) => m.from === 'peer' && !m.corrupted && (!m.author || authorShown(m.author))).sort((a, b) => b.ts - a.ts),
+      .map(async (to) => {
+        await loadReactions(to);
+        const rows = await dialerChatStore.history(to);
+        return [...rows.filter((m) => m.from === 'peer' && !m.corrupted && (!m.author || authorShown(m.author))), ...cardsIn(rows)];
+      }))).flat().sort((a, b) => b.ts - a.ts),
   });
   dialForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -659,6 +665,7 @@ async function runDialer(identity, { verified = false } = {}) {
   pollEvery(() => {
     for (const email of myContacts.all()) tryBackgroundDeliver(identity, email);
     for (const to of [GROUPS_OUT, ...allGroups().map((g) => g.address)]) deliverGroup(identity, to);
+    deliverReactions(identity);
   }, 10000);
 
   // The socket says when something arrives; this is for what came while it was down.

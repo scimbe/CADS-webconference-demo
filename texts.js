@@ -274,6 +274,17 @@ export const GERMAN = {
   'Not a contact on this tablet, so invisible for the child: {names}.': 'Auf diesem Tablet kein Kontakt und darum für das Kind unsichtbar: {names}.',
   'Open {name}': '{name} öffnen',
 
+  // ---- reactions
+  'Heart': 'Herz',
+  'Thumbs up': 'Daumen hoch',
+  'Laughing': 'Lachen',
+  'Surprised': 'Staunen',
+  'Sad': 'Traurig',
+  'Party': 'Feiern',
+  'Send a heart or a thumbs up': 'Herz oder Daumen schicken',
+  'Tap it again to take it back.': 'Nochmal antippen nimmt es zurück.',
+  '{name} answers your message: {what}': '{name} antwortet auf deine Nachricht: {what}',
+
   // ---- voice messages
   'Voice message': 'Sprachnachricht',
   'Start recording': 'Aufnahme starten',

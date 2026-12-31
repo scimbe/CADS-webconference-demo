@@ -26,6 +26,8 @@ import { kidMode } from './kid-store.js';
 import { isGroup, splitMark } from './chatStore.js';
 import { groupAt, isMember, authorShown, takeJoined } from './groups.js';
 import { authorName, namesOf } from './group-ui.js';
+import { loadReactions, onReaction, isSameMessage } from './reactions.js';
+import { drawReactions } from './reaction-ui.js';
 import { voicePlayer, stopVoice } from './chat-camera.js';
 import { t } from './texts.js';
 
@@ -118,6 +120,17 @@ function ensureLiveUpdatesRegistered() {
   dialerChatStore.onMessage((msg) => {
     if (msg.peerEmail === currentConversationEmail) appendConvMessage(msg);
   });
+  onReaction((which) => redrawReactions((message) => isSameMessage(message, which)));
+}
+const messages = new WeakMap(); // bubble -> its message
+const messageOf = (bubble) => messages.get(bubble);
+function redrawReactions(wanted) {
+  const atEnd = convMessages.scrollHeight - convMessages.scrollTop - convMessages.clientHeight < 8;
+  for (const bubble of convMessages.children) {
+    const message = messageOf(bubble);
+    if (message && wanted(message)) drawReactions(bubble, message);
+  }
+  if (atEnd) convMessages.scrollTop = convMessages.scrollHeight;
 }
 // Name, members and what is possible in the open group; again whenever the group changes.
 function showGroupTitle(group) {
@@ -133,7 +146,9 @@ function showGroupHeader() {
   const member = isMember(group);
   const over = !member || group.members.length === 1; // left, taken out or dissolved
   if (over && !msgComposeForm.hidden) systemLine(member ? t('Nobody can write in it any more. The messages stay.') : t('You are no longer in this group.'));
+  const changed = over !== msgComposeForm.hidden;
   msgComposeForm.hidden = over;
+  if (changed) redrawReactions(() => true); // whoever cannot write cannot react either
   const joined = takeJoined(group.address);
   if (joined.length) systemLine(t('New in the group: {names}', { names: namesOf(joined) }));
 }
@@ -173,9 +188,10 @@ async function openConversation(email) {
   revokeConvBlobUrls(); // #59 -- release the previous render's file-attachment blob URLs before creating new ones
   convMessages.innerHTML = '';
   if (dialerChatStore) {
-    const history = await dialerChatStore.history(email);
+    const [history] = await Promise.all([dialerChatStore.history(email), loadReactions(email)]);
     if (myGeneration !== conversationGeneration) return; // superseded again during the history load -- don't render into a pane a newer call already owns
-    for (const m of history) appendConvMessage(m);
+    for (const m of history) appendConvMessage(m, false);
+    convMessages.scrollTop = convMessages.scrollHeight; // once, not for every message: that takes long
     if (group) { showGroupHeader(); group.members.forEach(showPeerNote); } else showPeerNote(email);
   }
   await refreshContacts(); // updates the .active row highlight
@@ -302,7 +318,8 @@ function appendDayLine(ts) {
     : new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
   convMessages.appendChild(line);
 }
-function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load, author, todo, of }) {
+function appendConvMessage(message, scroll = true) {
+  let { from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load, author, todo, of } = message;
   // Robustness audit finding (round 3 spot-check, not yet live-reproduced --
   // needs a message to arrive via background chat delivery (chat-glue.js's
   // backgroundChatSession, the only caller of this function outside this
@@ -456,9 +473,11 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
   const time = new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   if (from === 'me' && of !== 0) setDelivery(meta, time, { waiting: pending, todo, of }); else setMeta(meta, time);
   div.append(body, meta);
+  messages.set(div, message);
+  drawReactions(div, message);
   if (shown) { shown.replaceWith(div); return; } // the readable copy came after all
   convMessages.appendChild(div);
-  convMessages.scrollTop = convMessages.scrollHeight;
+  if (scroll) convMessages.scrollTop = convMessages.scrollHeight;
 }
 
 // CADS-webconference-demo#49: flips a specific "sending…" bubble to
@@ -514,6 +533,7 @@ export {
   showGroupHeader,
   formatFileSize,
   appendConvMessage,
+  messageOf,
   markConvMessageDelivered,
   closeConversation,
   peerNoteText,

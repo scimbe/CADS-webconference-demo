@@ -21,6 +21,8 @@ Klingeln, Postfach). Bild und Ton laufen möglichst direkt zwischen den Geräten
   von der Änderung weiß. Name, Symbol und Mitglieder sind von der Person unterschrieben, die die Gruppe angelegt hat; nur sie
   kann etwas ändern. Eine unehrliche Brücke könnte sich mit einem neuen Schlüssel als sie ausgeben, so wie bei jedem Kontakt;
   das ergibt die Zeile aus Punkt 2 unten.
+- **Reaktionen** (Herz, Daumen hoch und so weiter) sind versiegelt und unterschrieben wie Nachrichten. Ohne gültige
+  Unterschrift werden sie verworfen. Die Brücke sieht nur Zeit, Größe und wer sie wem schickt.
 - **Kinder und Gruppen:** Eine Gruppe erscheint auf dem Kinder-Tablet erst, wenn ein Erwachsener sie dort hinter der PIN
   erlaubt hat. Auch dann sieht das Kind nur Nachrichten von Kontakten dieses Tablets und schreibt nur an sie. Das wird jedes
   Mal geprüft: Kommt später eine fremde Person in die Gruppe, erreicht sie das Kind nicht. Die Erlaubnis gilt nur für dieses

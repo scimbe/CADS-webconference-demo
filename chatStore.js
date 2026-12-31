@@ -51,6 +51,9 @@ const STORE = 'messages';
 // decrypted only on demand (load()) and not copied to the own other devices -- those get them from the sender themselves.
 const BIG_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGES_PER_CONVERSATION = 2000;
+// The reactions to a chat are a conversation of their own (reactions.js): small rows, one per person and message.
+export const REACTIONS_TO = 'reactions:';
+const MAX_REACTIONS_PER_CONVERSATION = 10000;
 
 // Some cameras name the codec instead of the container ("video/avc" for an .mp4), or nothing at all. The name then says
 // what it is. Only ever yields a film type, never one that could run as a page. Rows keep the type they came with: it is
@@ -645,7 +648,8 @@ export class ChatStore {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
-    const overflow = count - MAX_MESSAGES_PER_CONVERSATION;
+    const most = conversation.startsWith(conversationKey(this.identity.email, REACTIONS_TO)) ? MAX_REACTIONS_PER_CONVERSATION : MAX_MESSAGES_PER_CONVERSATION;
+    const overflow = count - most;
     if (overflow <= 0) return;
     const tx = db.transaction(STORE, 'readwrite');
     let deleted = 0;
@@ -677,6 +681,30 @@ export class ChatStore {
       };
       tx.onerror = () => reject(tx.error);
     });
+  }
+
+  // Is there such a message? Without decrypting anything.
+  async holds(peerEmail, seq, from) {
+    const db = await this._getDb();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(STORE, 'readonly').objectStore(STORE).index('byConversation')
+        .getAll(IDBKeyRange.only([conversationKey(this.identity.email, peerEmail), seq]));
+      req.onsuccess = () => resolve(req.result.some((r) => r.from === from));
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // Deletes own rows by their numbers.
+  async drop(peerEmail, seqs) {
+    const db = await this._getDb();
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    for (const seq of seqs) {
+      store.index('byConversation').getAll(IDBKeyRange.only([conversationKey(this.identity.email, peerEmail), seq])).onsuccess = (ev) => {
+        for (const r of ev.target.result) if (r.from === 'me') store.delete(r.id);
+      };
+    }
+    await written(tx);
   }
 
   async _highestSeq() {

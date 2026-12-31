@@ -50,6 +50,8 @@ COPY stickers.js /srv/stickers.js
 COPY chat-camera.js /srv/chat-camera.js
 COPY groups.js /srv/groups.js
 COPY group-ui.js /srv/group-ui.js
+COPY reactions.js /srv/reactions.js
+COPY reaction-ui.js /srv/reaction-ui.js
 COPY kid-post.js /srv/kid-post.js
 COPY navigation.js /srv/navigation.js
 COPY touch.js /srv/touch.js

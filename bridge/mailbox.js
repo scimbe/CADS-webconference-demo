@@ -27,6 +27,7 @@ const MAX_BYTES_PER_RECIPIENT = 500 * MB;
 const MAX_BYTES_TOTAL = 3 * 1024 * MB;
 // One sender alone cannot fill a mailbox, or the whole store, for everybody else.
 const MAX_ITEMS_PER_SENDER = 150; // to one recipient
+const QUIET_SHARE = 0.5; // of both limits in items, for quiet ones: reactions must leave room for messages
 const MAX_BYTES_PER_SENDER = 260 * MB; // to one recipient: four of the largest films
 const MAX_BYTES_SENT = 1536 * MB; // to all of them
 const MAX_OPEN_UPLOADS = 8;
@@ -148,7 +149,7 @@ function createMailbox({ dir, now = Date.now }) {
   const keysOf = (email) => (Object.hasOwn(keys, email) ? keys[email] : []).filter((k) => now() - k.seenAt < KEY_UNUSED_MS);
 
   // null if `to` can be sent this, else {error, status}, with `full` if a limit is in the way (`of`: that recipient's)
-  function refusal(from, to, parts, sealed) {
+  function refusal(from, to, parts, sealed, quiet) {
     const known = new Set(keysOf(to).map((k) => k.noisePub));
     const list = Array.isArray(sealed) ? sealed : [];
     if (!list.length || list.length > KEYS_PER_EMAIL
@@ -164,7 +165,8 @@ function createMailbox({ dir, now = Date.now }) {
     if (own(open).length >= MAX_OPEN_UPLOADS * (small ? 2 : 1)) return { status: 429, error: 'too many uploads at once', full: true };
     const over = (l, limit) => sum(l.map((i) => (i.readyAt ? sum(i.bytes) : i.parts * PART_BYTES))) + parts * PART_BYTES > limit + (small ? SMALL_RESERVE : 0);
     const theirs = waiting.filter((i) => (i.recipients ? i.recipients.some((r) => r.to === to) : i.to === to));
-    if (theirs.length >= MAX_ITEMS_PER_RECIPIENT || own(theirs).length >= MAX_ITEMS_PER_SENDER
+    const share = quiet ? QUIET_SHARE : 1;
+    if (theirs.length >= MAX_ITEMS_PER_RECIPIENT * share || own(theirs).length >= MAX_ITEMS_PER_SENDER * share
       || over(theirs, MAX_BYTES_PER_RECIPIENT) || over(own(theirs), MAX_BYTES_PER_SENDER)) return { status: 507, error: 'mailbox full', full: true, of: to };
     const bodies = [...new Map(waiting.map((i) => [i.of || i.id, i])).values()]; // a shared one counts once
     if (over(bodies, MAX_BYTES_TOTAL) || over(own(bodies), MAX_BYTES_SENT)) return { status: 507, error: 'mailbox full', full: true };
@@ -190,7 +192,7 @@ function createMailbox({ dir, now = Date.now }) {
     if (!all.length || all.length > MAX_RECIPIENTS || new Set(all.map((r) => r?.email)).size !== all.length
       || !all.every((r) => r && typeof r.email === 'string' && (r.tag === undefined || ID.test(r.tag)))) return { status: 400, error: 'bad recipients' };
     let refusals;
-    do refusals = all.map((r) => refusal(from, r.email, parts, r.sealed)); while (refusals.some((r) => r?.full && dropStalled(from, r.of)));
+    do refusals = all.map((r) => refusal(from, r.email, parts, r.sealed, quiet === true)); while (refusals.some((r) => r?.full && dropStalled(from, r.of)));
     const recipients = all.filter((r, i) => !refusals[i]).map((r) => ({
       to: r.email, sealed: Object.fromEntries(r.sealed.map((s) => [s.noisePub, s.data])), tag: r.tag, quiet: quiet === true,
     }));

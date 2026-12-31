@@ -13,6 +13,7 @@ import { kidLayer } from './kid.js';
 import { postLayer } from './kid-post.js';
 import { cameraLayer } from './chat-camera.js';
 import { groupLayer } from './group-ui.js';
+import { closeActions } from './touch.js';
 
 const confirmOverlay = document.getElementById('confirm-overlay');
 const confirmCancel = document.getElementById('confirm-overlay-cancel');
@@ -27,7 +28,7 @@ const messenger = () => !messengerShell.hidden && callScreen.hidden;
 // topmost first
 const LAYERS = [
   { open: () => !confirmOverlay.hidden, close: () => (confirmCancel.hidden ? confirmOk : confirmCancel).click() },
-  { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
+  { open: () => !actionSheet.hidden, close: closeActions },
   { open: () => !mediaViewer.hidden, close: () => mediaViewer.click() },
   cameraLayer,
   groupLayer,

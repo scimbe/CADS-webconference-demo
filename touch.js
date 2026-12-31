@@ -3,8 +3,16 @@ const actionSheet = document.getElementById('action-sheet');
 const sheetTitle = document.getElementById('action-sheet-title');
 const sheetItems = document.getElementById('action-sheet-items');
 
-// actions: [{icon, label, danger, run}]
-function showActions(title, actions) {
+let opener = null; // the button that had the focus gets it back; a text field would bring up the keyboard
+function closeActions() {
+  if (actionSheet.hidden) return;
+  actionSheet.hidden = true;
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
+}
+
+// actions: [{icon, label, danger, run}]. top: an element above them; a button in it with data-close closes the sheet.
+function showActions(title, actions, top) {
+  opener = document.activeElement?.closest('button');
   sheetTitle.textContent = title;
   sheetItems.replaceChildren(...actions.filter(Boolean).map(({ icon, label, danger, run }) => {
     const btn = document.createElement('button');
@@ -14,14 +22,15 @@ function showActions(title, actions) {
     glyph.textContent = icon;
     glyph.setAttribute('aria-hidden', 'true');
     btn.append(glyph, label);
-    btn.onclick = () => { actionSheet.hidden = true; run(); };
+    btn.onclick = () => { closeActions(); run(); };
     return btn;
   }));
+  if (top) sheetItems.prepend(top);
   actionSheet.hidden = false;
-  sheetItems.firstElementChild?.focus({ preventScroll: true });
+  sheetItems.querySelector('button')?.focus({ preventScroll: true });
 }
-actionSheet.addEventListener('click', (ev) => { if (ev.target === actionSheet) actionSheet.hidden = true; });
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') actionSheet.hidden = true; });
+actionSheet.addEventListener('click', (ev) => { if (ev.target === actionSheet || ev.target.closest('[data-close]')) closeActions(); });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeActions(); });
 
 const HOLD_MS = 500;
 const STILL_PX = 10;
@@ -70,4 +79,4 @@ function onSwipe(el, { left, right }) {
   }, { passive: true });
 }
 
-export { showActions, onHold, onSwipe };
+export { showActions, closeActions, onHold, onSwipe };

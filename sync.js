@@ -5,7 +5,7 @@
 // once THIS device already holds the real holderPriv/noisePriv, letting
 // multiple already-paired devices reconcile chat history + contacts/
 // blocklist without needing to be online at the same time. Scoped to
-// conversations in myContacts.all() and the family groups -- a conversation with someone who was
+// conversations in myContacts.all(), the family groups and the reactions in both -- a conversation with someone who was
 // never added as a contact isn't covered by this pass (rare in practice;
 // flagged, not silently pretended to be complete). nameMapFor's per-
 // contact display-name labels are also out of scope for this pass -- see
@@ -24,6 +24,7 @@
 import { myEmail, myContacts, blockedEmails, api, refreshContacts } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
 import { syncAddresses } from './groups.js';
+import { reactionAddresses } from './reactions.js';
 
 function syncCursorKeyFor(email) {
   return `ct-webconference-sync-cursor:${email.toLowerCase()}`;
@@ -125,7 +126,7 @@ async function doSyncNow() {
     }
     return true;
   }
-  for (const peerEmail of [...myContacts.all(), ...syncAddresses()]) {
+  for (const peerEmail of [...myContacts.all(), ...syncAddresses(), ...reactionAddresses()]) {
     const sinceId = cursor.pushedId[peerEmail] || 0;
     const rows = await dialerChatStore.rowsSince(peerEmail, sinceId);
     if (!rows.length) continue;

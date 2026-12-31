@@ -8,6 +8,8 @@ import { openStickerPicker, stickerNode } from './stickers.js';
 import { openChatCamera, openVoice, voicePlayer, stopVoice } from './chat-camera.js';
 import { splitMark } from './chatStore.js';
 import { MAX_MAIL_BYTES } from './mailbox.js';
+import { log } from './ui-dom.js';
+import { REACTIONS, canReact, reactionsTo, react, onReaction, isSameMessage } from './reactions.js';
 import { t } from './texts.js';
 
 const stage = document.getElementById('kid-post');
@@ -17,12 +19,13 @@ const LATER_MS = 4000;
 const SHOWN_MAX = 40;
 
 // {email, people() -> [email], groups() -> [{address, name, emoji}], send(email or address, {text} | {blob, name}) -> delivered?,
-//  received(address?) -> newest first; without an address everything}
+//  received(address?) -> newest first; without an address everything. Messages, and cards: what others put on the own ones}
 let me = null;
 let urls = [];
 let timer = null;
 let onClose = null;
 let empty = false;    // "No mail yet" is on the screen, of this group or, with null, of everybody
+let reactionRow = null; // {message, draw()} under the message on the screen
 let round_ = 0;      // which screen is up; a slow answer for an earlier one is ignored
 
 const newsKey = () => `ct-webconference-post-news:${me.email.toLowerCase()}`;
@@ -49,6 +52,7 @@ function clean() {
   clearTimeout(timer);
   round_++;
   empty = false;
+  reactionRow = null;
   stopVoice();
   stage.querySelectorAll('video').forEach((v) => v.pause());
   urls.forEach((u) => URL.revokeObjectURL(u));
@@ -165,6 +169,35 @@ function groupTools(address) {
   return tools;
 }
 
+// The hearts and thumbs under somebody's message. What is tapped shows at once; storing it follows.
+function reactionButtons(m) {
+  const box = document.createElement('div');
+  box.className = 'kid-reactions';
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', t('Send a heart or a thumbs up'));
+  let storing = 0;
+  const mark = (mine) => { for (const b of box.children) b.setAttribute('aria-pressed', String(b.textContent === mine)); };
+  const draw = () => { if (!storing) mark(reactionsTo(m).find((r) => r.mine)?.emoji); };
+  box.append(...REACTIONS.map(([emoji, name]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'kid-react';
+    b.textContent = emoji;
+    b.setAttribute('aria-label', name);
+    b.onclick = async () => {
+      mark(b.getAttribute('aria-pressed') === 'true' ? '' : emoji);
+      storing++;
+      await react(m, emoji).catch((e) => log(`reaction not stored: ${e.message || e}`));
+      storing--;
+      draw();
+    };
+    return b;
+  }));
+  draw();
+  reactionRow = { message: m, draw };
+  return box;
+}
+
 // With an address the screen of that group, otherwise everything that came in.
 async function openPost({ leave = false, address = null } = {}) {
   if (address && !groupOf(address)) { close(); return; } // gone meanwhile
@@ -190,14 +223,16 @@ async function openPost({ leave = false, address = null } = {}) {
     clean();
     const turn = round_;
     const m = all[i];
-    const who = person(m.author || m.peerEmail, me.email);
-    const group = m.author && groupOf(m.peerEmail);
+    const card = !!m.reaction;
+    const message = card ? m.message : m;
+    const who = person(card ? m.by : m.author || m.peerEmail, me.email);
+    const group = groupOf(m.peerEmail);
     if (group) setGroupNews(m.peerEmail, false);
     // from somebody whose group this device does not know, or knew nothing of then: the name is in the message
-    const { mark, rest } = splitMark((m.kind === 'file' ? m.fileName : m.text) || '');
+    const { mark, rest } = splitMark((message.kind === 'file' ? message.fileName : message.text) || '');
     let what;
-    if (m.kind === 'file') {
-      const blob = m.blob || await m.load().catch(() => null);
+    if (message.kind === 'file') {
+      const blob = message.blob || await message.load().catch(() => null);
       if (turn !== round_) return;
       if (blob && /^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/|audio\/)/.test(blob.type)) what = media(blob);
       else { what = document.createElement('p'); what.textContent = `📎 ${rest || t('file')}`; }
@@ -208,11 +243,24 @@ async function openPost({ leave = false, address = null } = {}) {
     const from = document.createElement('div');
     from.className = 'kid-post-from';
     from.append(...who.parts);
-    if (!address && (group || mark)) {
+    if (!address && (group || (mark && !card))) {
       const where = document.createElement('small');
       where.textContent = group ? `${group.emoji} ${group.name}` : mark;
       who.parts[1].append(where);
     }
+    const parts = [from, what];
+    let label = t('From {name}', { name: who.name });
+    if (card) {
+      const name = REACTIONS.find(([emoji]) => emoji === m.reaction)[1];
+      label = t('{name} answers your message: {what}', { name: who.name, what: name });
+      const big = document.createElement('span');
+      big.className = 'kid-answer';
+      big.textContent = m.reaction;
+      big.setAttribute('role', 'img');
+      big.setAttribute('aria-label', name);
+      parts.splice(1, 0, big);
+    } else if (canReact(m)) parts.push(reactionButtons(m));
+    const kind = card ? 'kid-post kid-card' : 'kid-post';
     const newer = round('◀', t('Newer'), 'light', () => at(i - 1));
     const older = round('▶', t('Older'), 'light', () => at(i + 1));
     newer.disabled = i === 0;
@@ -220,10 +268,10 @@ async function openPost({ leave = false, address = null } = {}) {
     if (address) {
       from.prepend(newer);
       from.append(older);
-      show(stage, 'kid-post kid-group', t('From {name}', { name: who.name }), from, what, groupTools(address));
+      show(stage, `${kind} kid-group`, label, ...parts, groupTools(address));
       return;
     }
-    show(stage, 'kid-post', t('From {name}', { name: who.name }), from, what, row(newer, home(), older));
+    show(stage, kind, label, ...parts, row(newer, home(), older));
   };
   at(0);
 }
@@ -248,6 +296,7 @@ function setupPost(wiring) {
     choosePerson({ blob, name }, media(blob, { controls: false }));
   });
   openBtn.onclick = () => openPost();
+  onReaction((which) => { if (reactionRow && isSameMessage(reactionRow.message, which)) reactionRow.draw(); }); // from an own other device
   showNews();
 }
 
