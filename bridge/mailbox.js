@@ -2,7 +2,8 @@
 // (mailbox.js of the web client), so this only ever holds ciphertext. What it does learn: who sends whom how much, when.
 //
 // An item is a small header per recipient device, sealed to that device's Noise key, plus the body in numbered parts.
-// It is deleted as soon as every device it was sealed for has it, at the latest after ITEM_TTL_MS.
+// It is deleted as soon as every device it was sealed for has it, at the latest after ITEM_TTL_MS. Paired devices share
+// a key; each names itself with a random installation id, and the key counts as served once all of them have the item.
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -23,12 +24,14 @@ const KEY_UNUSED_MS = 90 * DAY_MS;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const ID = /^[0-9a-f]{32}$/;
+const INSTALL_UNUSED_MS = 30 * DAY_MS; // longer away: then it counts as given up
+const INSTALLS_PER_KEY = 5;
 
 // Without `dir` the mailbox is off and every route answers 503.
 function createMailbox({ dir, now = Date.now }) {
   const enabled = !!dir;
-  const items = new Map(); // id -> {id, from, to, parts, sealed: {noisePub: base64}, got: [noisePub], received, bytes, createdAt, readyAt, pickedUpAt}
-  let keys = {}; // email -> [{noisePub, holderPub, seenAt, by: [device pass id or 'login']}], newest last
+  const items = new Map(); // id -> {id, from, to, parts, sealed: {noisePub: base64}, got: [noisePub], has: {noisePub: [installation]}, received, bytes, createdAt, readyAt, pickedUpAt}
+  let keys = {}; // email -> [{noisePub, holderPub, seenAt, by: [device pass id or 'login'], installs: {id: seenAt}}], newest last
   const keysFile = enabled && path.join(dir, 'keys.json');
   const metaFile = (id) => path.join(dir, `${id}.json`);
   const bodyFile = (id) => path.join(dir, `${id}.bin`);
@@ -73,13 +76,15 @@ function createMailbox({ dir, now = Date.now }) {
 
   // Only for a verified email: whoever is listed here can read what is sent to it from now on.
   // passId: the device pass it came with, none after a login in a browser.
-  function sawKey(email, holderPub, noisePub, passId = 'login') {
+  function sawKey(email, holderPub, noisePub, passId = 'login', install = '') {
     if (!enabled) return;
     const list = Object.hasOwn(keys, email) ? keys[email] : [];
     const known = list.find((k) => k.noisePub === noisePub && k.holderPub === holderPub);
-    if (known?.by?.includes(passId) && now() - known.seenAt < DAY_MS) return;
+    const seen = Object.entries(known?.installs || {}).filter(([id, at]) => id !== install && now() - at < INSTALL_UNUSED_MS);
+    if (known?.by?.includes(passId) && now() - known.seenAt < DAY_MS && (!ID.test(install) || now() - (known.installs?.[install] || 0) < DAY_MS)) return;
+    const installs = Object.fromEntries([...seen, ...(ID.test(install) ? [[install, now()]] : [])].slice(-INSTALLS_PER_KEY));
     const by = [...(known?.by || []).filter((id) => id !== passId), passId].slice(-10);
-    keys[email] = [...list.filter((k) => k !== known && now() - k.seenAt < KEY_UNUSED_MS), { noisePub, holderPub, seenAt: now(), by }].slice(-KEYS_PER_EMAIL);
+    keys[email] = [...list.filter((k) => k !== known && now() - k.seenAt < KEY_UNUSED_MS), { noisePub, holderPub, seenAt: now(), by, installs }].slice(-KEYS_PER_EMAIL);
     try { saveJson(keysFile, keys); } catch (e) { console.error(`bridge: could not persist mailbox keys: ${e.message}`); }
   }
 
@@ -156,20 +161,21 @@ function createMailbox({ dir, now = Date.now }) {
     return { ready: !!item.readyAt };
   }
 
-  const mine = (email, id, noisePub) => {
+  const mine = (email, id, noisePub, install) => {
     const item = items.get(id);
-    return item?.readyAt && item.to === email && Object.hasOwn(item.sealed, noisePub) && !item.got.includes(noisePub) ? item : null;
+    return item?.readyAt && item.to === email && Object.hasOwn(item.sealed, noisePub) && !item.got.includes(noisePub)
+      && !(Object.hasOwn(item.has || {}, noisePub) && item.has[noisePub].includes(install)) ? item : null;
   };
 
-  function inbox(email, noisePub) {
+  function inbox(email, noisePub, install) {
     sweep();
-    return [...items.values()].filter((i) => mine(email, i.id, noisePub)).sort((a, b) => a.readyAt - b.readyAt)
+    return [...items.values()].filter((i) => mine(email, i.id, noisePub, install)).sort((a, b) => a.readyAt - b.readyAt)
       .slice(0, 1) // the client asks again after each
       .map((i) => ({ id: i.id, from: i.from, parts: i.parts, sealed: i.sealed[noisePub], ts: i.readyAt }));
   }
 
-  function read(email, noisePub, id, n) {
-    const item = mine(email, id, noisePub);
+  function read(email, noisePub, id, n, install) {
+    const item = mine(email, id, noisePub, install);
     if (!item || !Number.isInteger(n) || n < 0 || n >= item.parts) return null;
     const bytes = Buffer.alloc(item.bytes[n]);
     const fd = fs.openSync(bodyFile(id), 'r');
@@ -177,10 +183,18 @@ function createMailbox({ dir, now = Date.now }) {
     return bytes;
   }
 
-  function done(email, noisePub, id) {
-    const item = mine(email, id, noisePub);
+  // Without an installation id (an older client) the key counts as served at once.
+  function done(email, noisePub, id, install) {
+    const item = mine(email, id, noisePub, install);
     if (!item) return;
-    item.got.push(noisePub);
+    let all = true;
+    if (ID.test(install)) {
+      const has = [...((item.has ||= {})[noisePub] || []), install];
+      item.has[noisePub] = has;
+      const installs = keysOf(email).find((k) => k.noisePub === noisePub)?.installs || {};
+      all = Object.entries(installs).every(([other, at]) => has.includes(other) || now() - at >= INSTALL_UNUSED_MS);
+    }
+    if (all) item.got.push(noisePub);
     item.pickedUpAt ??= now();
     if (item.got.length === Object.keys(item.sealed).length) remove(id);
     else writeJson(metaFile(id), item);

@@ -247,6 +247,39 @@ test('somebody who never opened the app: it waits on this device and says so', a
   }, { [OMA]: 'Oma' });
 });
 
+test('a film of 3 MB reaches both paired devices, a text comes once', async ({ browser }) => {
+  await family(browser, async ({ kid, papa, papaAgain, shared, waiting }) => {
+    const film = Buffer.alloc(3 * 1024 * 1024, 'FILM ');
+    shared['/shared-by-app/1'] = { type: 'video/mp4', body: film };
+    const first = await papa.open();
+    const keys = await first.evaluate(async () => (await import('./identity.js')).loadOrCreateIdentity('papa@x.com'));
+    const second = await papaAgain();
+    let tablet2 = await second.open(); // paired: the same keys on both
+    await tablet2.evaluate(async (k) => { const i = await import('./identity.js'); await i.saveStoredIdentity(i.storageKeyFor('papa@x.com'), k); }, keys);
+    await tablet2.close();
+    await first.close();
+    tablet2 = await second.open();
+    await expect(tablet2.locator('#contacts-list li[data-email]')).toBeVisible();
+    await tablet2.close();
+    const phone0 = await papa.open();
+    await expect(phone0.locator('#contacts-list li[data-email]')).toBeVisible();
+    await phone0.close();
+
+    const child = await kid.open();
+    await expect(child.locator('#simple-screen')).toBeVisible();
+    await share(child, { url: '/shared-by-app/1', name: 'Film.mp4', size: film.length });
+    await expect(child.locator('#kid-post')).toContainText('Sent!', { timeout: 20000 });
+    for (const device of [papa, second]) {
+      const page = await device.open();
+      await openChat(page);
+      await expect(page.getByRole('button', { name: /^Play video Film\.mp4/ })).toHaveCount(1, { timeout: 20000 });
+      expect(page.errors).toEqual([]);
+      await page.waitForTimeout(500);
+      if (device === papa) expect(waiting().length).toBeGreaterThan(0);
+    }
+  });
+});
+
 test('a new device and an unsigned message get one quiet line, nothing is held back', async ({ browser }) => {
   await family(browser, async ({ kid, papa, sites, shared }) => {
     const NEW = 'is using a new device', DOUBT = 'not certain that this really came from';

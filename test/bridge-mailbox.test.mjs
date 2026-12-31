@@ -106,3 +106,39 @@ test('survives a restart, forgets half uploads, old items and old devices', () =
   t += 60 * DAY;
   assert.deepEqual(m.keysOf(PAPA), []);
 });
+
+test('paired devices share a key, and each of them gets everything', () => {
+  let t = 1e12;
+  const m = createMailbox({ dir: tmp(), now: () => t });
+  const [PHONE, TABLET] = ['a'.repeat(32), 'b'.repeat(32)];
+  const send = () => {
+    const { id } = m.start(KID, { to: PAPA, parts: 1, sealed: [{ noisePub: K1, data: 'x' }] });
+    m.part(KID, id, 0, Buffer.from('film'));
+    return id;
+  };
+  const waits = (install) => m.inbox(PAPA, K1, install).length;
+  m.sawKey(PAPA, 'h', K1, 'p1', PHONE);
+  m.sawKey(PAPA, 'h', K1, 'p2', TABLET);
+  const film = send();
+  m.done(PAPA, K1, film, PHONE);
+  m.done(PAPA, K1, film, PHONE); // said twice is still one device
+  assert.deepEqual([waits(PHONE), waits(TABLET)], [0, 1]);
+  assert.equal(m.read(PAPA, K1, film, 0, PHONE), null);
+  assert.equal(m.read(PAPA, K1, film, 0, TABLET).toString(), 'film');
+  m.done(PAPA, K1, film, TABLET);
+  assert.equal(m.recipientOf(film), undefined); // gone
+
+  m.done(PAPA, K1, send(), ''); // an older client names no installation
+  assert.deepEqual([waits(PHONE), waits(TABLET)], [0, 0]);
+
+  const kept = send();
+  m.done(PAPA, K1, kept, PHONE);
+  t += 4 * DAY;
+  assert.equal(waits(TABLET), 0); // not for ever
+
+  t += 31 * DAY; // the tablet is in a drawer
+  m.sawKey(PAPA, 'h', K1, 'p1', PHONE);
+  const last = send();
+  m.done(PAPA, K1, last, PHONE);
+  assert.equal(m.recipientOf(last), undefined);
+});

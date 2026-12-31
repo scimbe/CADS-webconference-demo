@@ -49,6 +49,7 @@ import {
 import { goBack } from './navigation.js';
 import { kidMode, setKidMode, photosFor, portrait } from './kid-store.js';
 import { signAs } from './peer-keys.js';
+import { installId } from './mailbox.js';
 import { t } from './texts.js';
 import {
   setupKid, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
@@ -188,7 +189,7 @@ async function runDialer(identity, { verified = false } = {}) {
   // thought to reload. Retry /register on an initial failure, and
   // re-register automatically the moment the heartbeat sees the 404 that
   // means "the bridge doesn't know this email anymore".
-  const registerWithBridge = () => api('/register', { body: { email: identity.email, holderPub: identity.holderPub, noisePub: identity.noisePub } });
+  const registerWithBridge = () => api('/register', { body: { email: identity.email, holderPub: identity.holderPub, noisePub: identity.noisePub, install: installId() } });
   const initialRegister = await Promise.race([
     registerWithBridge(), new Promise((r) => setTimeout(() => r({ error: 'no answer yet' }), REGISTER_WAIT_MS)),
   ]);

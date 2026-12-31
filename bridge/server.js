@@ -1550,7 +1550,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/register') {
-      const { email, holderPub, noisePub } = await readBody(req);
+      const { email, holderPub, noisePub, install } = await readBody(req);
       if (!email || !holderPub || !noisePub) return json(res, 400, { error: 'email, holderPub, noisePub required' });
       // CADS-webconference-demo#171: only ever truthy-checked before -- the
       // play routes already apply HEX64 to the same shaped values
@@ -1570,7 +1570,7 @@ const server = http.createServer(async (req, res) => {
       directory.set(email.toLowerCase(), { holderPub, noisePub, lastSeen: Date.now() });
       if (gateVerifiedEmail(req)) {
         const pass = devicePasses.of(req);
-        mailbox.sawKey(email.toLowerCase(), holderPub, noisePub, pass?.email === email.toLowerCase() ? pass.id : undefined);
+        mailbox.sawKey(email.toLowerCase(), holderPub, noisePub, pass?.email === email.toLowerCase() ? pass.id : undefined, String(install || ''));
       }
       return json(res, 200, { ok: true });
     }
@@ -1635,16 +1635,16 @@ const server = http.createServer(async (req, res) => {
         if (r.ready && !r.again) announceMail(me, mailbox.recipientOf(q('id')));
         return json(res, 200, { ready: r.ready });
       }
-      if (what === 'GET inbox') return json(res, 200, { items: mailbox.inbox(me, q('key')) });
+      if (what === 'GET inbox') return json(res, 200, { items: mailbox.inbox(me, q('key'), q('install')) });
       if (what === 'GET read') {
-        const bytes = mailbox.read(me, q('key'), q('id'), Number(q('n')));
+        const bytes = mailbox.read(me, q('key'), q('id'), Number(q('n')), q('install'));
         if (!bytes) return json(res, 404, { error: 'gone' });
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'cache-control': 'no-store' });
         return res.end(bytes);
       }
       if (what === 'POST done') {
-        const { id, key } = await readBody(req);
-        mailbox.done(me, key, id);
+        const { id, key, install } = await readBody(req);
+        mailbox.done(me, key, id, String(install || ''));
         return json(res, 200, { ok: true });
       }
       return json(res, 404, { error: 'not found' });

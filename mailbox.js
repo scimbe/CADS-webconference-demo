@@ -76,13 +76,21 @@ async function sendMail(identity, to, { seq, text, blob = new Blob([text]), name
   }
 }
 
+// Names this installation to the bridge: devices paired with each other have the same keys, and each has to get everything.
+function installId() {
+  const key = 'ct-webconference-install';
+  const id = localStorage.getItem(key) || hex(crypto.getRandomValues(new Uint8Array(16)));
+  localStorage.setItem(key, id);
+  return id;
+}
+
 // Picks up everything that waits. use(from, message) stores one message ({seq, ts, text} or {seq, ts, name, mime, bytes});
 // if it throws, the bridge keeps the message for the next time.
 async function receiveMail(identity, use) {
   await ensureWasmInit();
-  const me = identity.noisePub;
+  const me = identity.noisePub, install = installId();
   for (;;) {
-    const { items: [item] } = await (await request(`inbox?key=${me}`)).json();
+    const { items: [item] } = await (await request(`inbox?key=${me}&install=${install}`)).json();
     if (!item) return;
     let message = null;
     try {
@@ -96,7 +104,7 @@ async function receiveMail(identity, use) {
       const key = await aesKey(unhex(message.key), 'decrypt');
       const bytes = new Uint8Array(size);
       for (let n = 0; n < item.parts && intact; n++) {
-        const body = await (await request(`read?key=${me}&id=${item.id}&n=${n}`)).arrayBuffer();
+        const body = await (await request(`read?key=${me}&install=${install}&id=${item.id}&n=${n}`)).arrayBuffer();
         const piece = await crypto.subtle.decrypt(partRules(n, item.parts), key, body).catch(() => null);
         intact = piece?.byteLength === Math.min(PART, size - n * PART);
         if (intact) bytes.set(new Uint8Array(piece), n * PART);
@@ -109,8 +117,8 @@ async function receiveMail(identity, use) {
       if (intact) await use(item.from, message.text ? { seq, ts: item.ts, text: new TextDecoder().decode(bytes) } : { seq, ts: item.ts, name, mime, bytes });
     }
     if (!intact) log(`mailbox: dropped an item from ${item.from}: ${message ? valid ? 'damaged' : `invalid (seq ${message.seq}, size ${size})` : 'not for this key'}`);
-    await post('done', { id: item.id, key: me });
+    await post('done', { id: item.id, key: me, install });
   }
 }
 
-export { sendMail, receiveMail, MAX_MAIL_BYTES };
+export { sendMail, receiveMail, installId, MAX_MAIL_BYTES };

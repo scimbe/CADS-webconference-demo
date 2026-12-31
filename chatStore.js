@@ -559,7 +559,7 @@ export class ChatStore {
     });
     if (duplicateRow) {
       try {
-        return await this._decodeRecord(duplicateRow);
+        return { ...await this._decodeRecord(duplicateRow), known: true };
       } catch {
         // Synced from another device of this account that has a key of its own (see mergeEncryptedRow): it can never be
         // read here, and used to make this throw for ever, so the mailbox stayed stuck on this message.

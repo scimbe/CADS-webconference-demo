@@ -464,6 +464,7 @@ async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
   }
   const recorded = await dialerChatStore.record(message);
   if (currentConversationEmail === from) appendConvMessage(recorded);
+  if (recorded.known) return; // came from a paired device already
   refreshContacts();
   postArrived();
   if (bytes) keepInGallery(from, name, mime, bytes);
