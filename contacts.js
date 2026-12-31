@@ -16,13 +16,15 @@
 
 import {
   callNote, contactsList, contactsEmpty, requestsList, requestsEmpty, requestsBadge,
-  dialForm, dialEmailInput, convName, convStatus, msgSearchInput, showConfirmOverlay, log,
+  dialForm, dialEmailInput, convName, convStatus, msgSearchInput, showConfirmOverlay, showAlertOverlay, log,
   simpleTiles, simpleTilesEmpty,
 } from './ui-dom.js';
 import { formatMsgTime, openConversation, closeConversation, currentConversationEmail, renderBlockedList } from './messenger-ui.js';
 import { showActions } from './touch.js';
 import { dialerChatStore } from './chat-glue.js';
-import { shareContacts } from './native-app.js';
+import { inFamilyApp, shareContacts } from './native-app.js';
+import { kidMode, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
+import { kidCall } from './kid.js';
 
 function setCallNote(kind, text) {
   callNote.className = kind ? `call-note ${kind}` : '';
@@ -427,10 +429,12 @@ async function doRefreshContacts() {
   // data, at zero extra request cost.
   renderSimpleScreen(contacts);
   renderRequests();
+  const photos = photosFor(myEmail).all();
   shareContacts({
-    contacts: mine.map((email) => ({ email, name: myNames?.get(email) || '' })),
+    contacts: mine.map((email) => ({ email, name: myNames?.get(email) || '', photo: photos[email] })),
     blocked: blockedEmails ? blockedEmails.all() : [],
-    onlyContacts: onlyAcceptFromContacts,
+    onlyContacts: onlyAcceptFromContacts || kidMode(),
+    kid: kidMode(),
   });
   // The open conversation's own header used to be set once, in
   // openConversation(), and never touched again -- if the peer's presence
@@ -570,6 +574,18 @@ function showContactActions(email) {
       icon: '📌', label: pinned ? 'Remove from the simple view' : 'Show in the simple view',
       run: () => { if (pinned) simplePins.remove(email); else simplePins.add(email); refreshContacts(); },
     },
+    { icon: '🖼', label: 'Choose a photo', run: () => choosePhoto(email) },
+    photosFor(myEmail).get(email) && { icon: '✖', label: 'Remove the photo', run: () => { photosFor(myEmail).set(email, null); refreshContacts(); } },
+    pinned && inFamilyApp && {
+      icon: '🏠', label: 'Start code for the tablet\'s home page', run: async () => {
+        const code = startCodesFor(myEmail).of(email);
+        const copied = await navigator.clipboard.writeText(code).then(() => true, () => false);
+        showAlertOverlay({
+          title: `Start code for ${name}`,
+          body: `${code}\n\n${copied ? 'Copied. ' : ''}Whoever has this code can start a call to ${name} from this tablet in kids' mode. It does nothing on other devices.`,
+        });
+      },
+    },
     {
       icon: '🚫', label: 'Block', danger: true, run: async () => {
         if (!await showConfirmOverlay({ title: `Block ${name}?`, body: 'They can no longer call or write to you. You can undo this in the settings.', confirmLabel: 'Block' })) return;
@@ -592,6 +608,24 @@ function showContactActions(email) {
 }
 
 // Until when each chat has been read, on this device. Chats from before this existed count as read.
+// The photo stays on this device, like the name.
+function choosePhoto(email) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.onchange = async () => {
+    if (!input.files[0]) return;
+    try {
+      photosFor(myEmail).set(email, await photoFromFile(input.files[0]));
+      refreshContacts();
+    } catch (e) {
+      log(`photo not usable: ${e.message || e}`);
+      showAlertOverlay({ title: 'This photo does not work', body: 'Please choose another picture.' });
+    }
+  };
+  input.click();
+}
+
 function readMarks() {
   const key = `ct-webconference-read:${myEmail.toLowerCase()}`;
   let marks = null;
@@ -629,10 +663,8 @@ function renderSimpleScreen(contacts) {
     const dot = document.createElement('span');
     dot.className = 'simple-tile-online-dot';
     dot.dataset.online = byEmail.get(email) ? '1' : '0';
-    const icon = document.createElement('span');
-    icon.className = 'simple-tile-icon';
-    icon.textContent = '👤';
-    icon.setAttribute('aria-hidden', 'true');
+    const photo = photosFor(myEmail).get(email);
+    const icon = portrait('👤', photo, 'simple-tile-icon');
     const name = document.createElement('span');
     name.className = 'simple-tile-name';
     // Same fallback as the normal contacts list -- the display name if one's
@@ -646,6 +678,7 @@ function renderSimpleScreen(contacts) {
       // dial-form's target and submits it for real, same ringing/accept
       // flow, same error handling, zero duplicated call-setup logic. Skips
       // openConversation() (messenger-UI-specific, not needed here).
+      if (kidMode()) { kidCall(email); return; }
       dialEmailInput.value = email;
       dialForm.requestSubmit();
     });

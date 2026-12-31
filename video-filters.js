@@ -13,6 +13,8 @@
 import { btnVideoFilters, filterMenu, log, addChatMessage } from './ui-dom.js';
 import { getActiveSession } from './call-session.js';
 import { createFilterPicker } from './filters/picker.js';
+import { createKidPicker } from './filters/kid-picker.js';
+import { kidMode } from './kid-store.js';
 
 // Being offline once must not block a later retry. Browsers remember a failed import until the page is reloaded, also that
 // of a file deep inside. So plain requests for the whole tree go first: they fail without that memory.
@@ -281,7 +283,7 @@ function attachPicker(root, media) {
   let entry = pickers.get(root);
   if (!entry) {
     entry = { media, picker: null };
-    entry.picker = createFilterPicker(root, {
+    entry.picker = (kidMode() ? createKidPicker : createFilterPicker)(root, {
       load: listVideoFilters,
       onPick: (id) => selectFilterStyle(entry.media, id).catch((e) => log(`filter selection failed: ${e.message || e}`)),
     });

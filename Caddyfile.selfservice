@@ -299,6 +299,9 @@
 	# The models of the video filters: no registered type, and nosniff is on. .wasm and .mjs are known to Caddy.
 	@filter-models path /vendor/mediapipe/*.task /vendor/mediapipe/*.tflite
 	header @filter-models Content-Type application/octet-stream
+	# The family app's updates (its release.sh fills the folder). Without login: Android checks the signature itself.
+	@app-release path /app/*.apk
+	header @app-release Content-Type application/vnd.android.package-archive
 	header {
 		X-Content-Type-Options "nosniff"
 		# app.js/index.html ship no explicit Cache-Control at all -- Chrome

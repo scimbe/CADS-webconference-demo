@@ -55,7 +55,7 @@ const option = (root, name) => root.getByRole('option', { name, exact: true });
 
 test('nothing but the small picker loads before the picker opens, and no model before a choice', async ({ app, log }) => {
   const loaded = () => [...log.files.keys()].filter((f) => /mediapipe|\/filters\//.test(f) && !f.startsWith('/test/')).sort();
-  expect(loaded()).toEqual(['/filters/picker.css', '/filters/picker.js']);
+  expect(loaded()).toEqual(['/filters/kid-picker.js', '/filters/picker.css', '/filters/picker.js']);
   await app.evaluate(() => T.call());
   await app.locator('#btn-video-filters').click();
   await expect(option(app.locator('#filter-menu'), 'Hase')).toBeVisible();

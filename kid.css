@@ -1,0 +1,69 @@
+/* Kids' mode, see kid.js. Colours and sizes follow the approved draft for the tablet's home page. */
+.kid-screen{position:fixed;inset:0;z-index:110;display:flex;flex-direction:column;align-items:center;justify-content:center;
+ gap:min(1.6rem,3vh);padding:1rem;background:#ffe9b8;color:#3b2314;font-family:ui-rounded,Nunito,Roboto,sans-serif;text-align:center;
+ -webkit-user-select:none;user-select:none}
+.kid-screen[hidden]{display:none}
+#kid-ring{z-index:120}
+.kid-screen h1{margin:0;font:800 clamp(2rem,7vmin,3.4rem)/1.1 inherit;font-family:inherit;color:inherit;max-width:90vw;overflow-wrap:anywhere}
+.kid-screen p{margin:0;font-size:1.4rem;color:inherit}
+.kid-portrait{width:min(17rem,38vmin);aspect-ratio:1;border-radius:50%;object-fit:cover;background:#f5cf7a;color:#3b2314;
+ display:grid;place-items:center;font:800 min(8rem,18vmin)/1 ui-rounded,Nunito,Roboto,sans-serif}
+.kid-row{display:flex;gap:min(7.5rem,14vw)}
+.kid-round{width:min(10.5rem,26vmin);aspect-ratio:1;border:0;border-radius:50%;font-size:min(5rem,12vmin);line-height:1;color:#fff;
+ display:grid;place-items:center;cursor:pointer;padding:0;touch-action:manipulation}
+.kid-round.red{background:#c8322b}.kid-round.green{background:#2a9d5c}.kid-round.light{background:#fff6df}
+.kid-round:active,.kid-filter:active{transform:scale(.95)}
+.kid-pulse .kid-portrait,.kid-pulse .green{animation:kid-pulse 1s infinite}
+@keyframes kid-pulse{50%{transform:scale(1.06)}}
+
+.kid-filters{display:flex;gap:.6rem;justify-content:center}
+.kid-filter{width:min(7rem,16.5vmin);aspect-ratio:1;border:0;border-radius:28%;background:#fff6df;font-size:min(3.7rem,8.8vmin);line-height:1;
+ display:grid;place-items:center;cursor:pointer;padding:0;touch-action:manipulation}
+.kid-filter[hidden]{display:none}
+.kid-filter[aria-pressed="true"]{background:#2a9d5c}
+.kid-filter[data-loading]{animation:kid-pulse .8s infinite}
+.kid-filter[data-failed],.kid-filter:disabled{opacity:.35}
+
+.kid-mirror-picker{display:contents}
+.kid-glass{position:relative;flex:1 1 0;min-height:0;width:100%;border-radius:2.4rem;border:.8rem solid #e4a72e;background:#bcdff0;overflow:hidden;
+ display:grid;place-items:center}
+.kid-glass video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.kid-glass .kid-round{position:absolute;right:1rem;bottom:1rem;width:min(7.5rem,18vmin);font-size:min(3.7rem,9vmin)}
+@media (orientation:landscape){
+ .kid-mirror{flex-direction:row;gap:1.6rem}
+ .kid-mirror .kid-filters{flex-direction:column}
+ .kid-mirror .kid-filters:first-child{order:-1}
+ .kid-glass{height:100%;width:auto}
+}
+
+/* The call screen: the other person fills it, oneself small in the corner, two big buttons. */
+#kid-peer{display:none}
+.kid #call-screen{position:fixed;inset:0;z-index:40;margin:0;padding:0;background:#26344a;overflow:hidden}
+.kid #call-screen[hidden]{display:none}
+.kid #call-screen :is(.call-header>div:first-of-type,h1,.tile-label,.tile-empty,details.tech,.chat-panel,#btn-mic,#btn-cam,#btn-switch-camera,.ctl-label,#connecting-banner){display:none!important} /* one of them has an inline display */
+.kid #call-screen .call-header{position:absolute;inset:1rem auto auto 1rem;z-index:4;background:none;border:0;padding:0;margin:0}
+.kid #call-screen :is(.call-grid,.call-grid>div,.video-grid){display:block;position:static;margin:0;padding:0}
+.kid #call-screen #remote-tile{position:absolute;inset:0;width:auto;max-width:none;aspect-ratio:auto;border:0;border-radius:0;background:#26344a;z-index:0}
+.kid #call-screen #remote-tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:transparent}
+.kid #kid-peer{position:absolute;inset:0;display:grid;place-items:center}
+.kid #call-screen #local-tile{position:absolute;inset:1.2rem 1.2rem auto auto;width:min(15rem,30vw);max-width:none;aspect-ratio:4/3;border:3px solid #fff6df;border-radius:1.5rem;z-index:3;pointer-events:none}
+.kid #call-screen #local-tile video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.kid #call-screen .controls{position:absolute;inset:auto 0 0 0;z-index:3;height:min(11rem,28vmin);margin:0;padding:0;background:none;display:block}
+.kid #call-screen button.ctl{position:absolute;bottom:1.4rem;width:min(8.5rem,22vmin);height:min(8.5rem,22vmin);padding:0;border:0;border-radius:50%;
+ font-size:min(4rem,11vmin);display:grid;place-items:center;backdrop-filter:none}
+.kid #call-screen button.ctl.hangup{left:50%;transform:translateX(-50%);background:#c8322b;color:#fff}
+.kid #call-screen button.ctl.hangup .ctl-icon{transform:rotate(135deg)}
+.kid #call-screen #btn-video-filters{right:1.4rem;background:#fff6df}
+.kid #call-screen #filter-menu{position:absolute;inset:auto 0 calc(min(8.5rem,22vmin) + 2.6rem) 0;z-index:4;width:auto;max-width:none;margin:0;padding:0 .8rem;border:0;background:none;box-shadow:none;
+ display:flex;flex-wrap:wrap;justify-content:center;gap:.6rem}
+.kid #call-screen #filter-menu[hidden]{display:none}
+.kid #call-screen #filter-menu .kid-filter{width:min(6.4rem,15vmin);font-size:min(3.3rem,8vmin)}
+.kid footer.support{display:none}
+
+.simple-tile img.simple-tile-icon{width:6.5rem;height:6.5rem;border-radius:50%;object-fit:cover}
+.kid #simple-screen{position:fixed;inset:0;overflow:auto;background:#ffe9b8;color:#3b2314;font-family:ui-rounded,Nunito,Roboto,sans-serif}
+.kid #simple-screen h1{color:inherit;font-family:inherit}
+.kid #simple-screen .simple-wrap{max-width:60rem}
+.kid #simple-screen .simple-tile{background:#fff6df;border-color:transparent;color:inherit;min-height:15rem;border-radius:2rem}
+.kid #simple-screen .simple-tile-practice{min-height:8rem}
+@media (prefers-reduced-motion:reduce){.kid-pulse *,.kid-filter[data-loading]{animation:none!important}}

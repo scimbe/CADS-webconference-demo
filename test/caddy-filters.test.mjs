@@ -3,17 +3,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('filter files behind the real Caddy', { skip: !process.env.CADDY_TEST }, async () => {
+test('static files behind the real Caddy', { skip: !process.env.CADDY_TEST }, async () => {
+  const release = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-app-'));
+  fs.writeFileSync(path.join(release, 'latest.json'), '{}');
+  fs.writeFileSync(path.join(release, 'Familienruf-1.apk'), 'x');
   const name = `wc-caddy-filters-${process.pid}`;
   const mount = (from, to) => ['-v', `${path.join(ROOT, from)}:${to}:ro`];
   execFileSync('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::80', ...mount('Caddyfile.selfservice', '/etc/caddy/Caddyfile'),
-    ...mount('filters', '/srv/filters'), ...mount('vendor', '/srv/vendor'), '-e', 'WEBCONFERENCE_BRIDGE_ADDR=127.0.0.1:9', '-e', 'WEBCONFERENCE_EDGE_WS=127.0.0.1:9', 'caddy:2']);
+    ...mount('filters', '/srv/filters'), ...mount('vendor', '/srv/vendor'), '-v', `${release}:/srv/app:ro`, '-e', 'WEBCONFERENCE_BRIDGE_ADDR=127.0.0.1:9', '-e', 'WEBCONFERENCE_EDGE_WS=127.0.0.1:9', 'caddy:2']);
   try {
     const port = execFileSync('docker', ['port', name, '80']).toString().trim().split(':').pop();
     const get = (route, headers = {}) => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port, path: route, headers }, (res) => { res.resume(); res.on('end', () => resolve(res)); }).on('error', reject));
@@ -28,5 +33,13 @@ test('filter files behind the real Caddy', { skip: !process.env.CADDY_TEST }, as
       assert.equal(r.headers['cache-control'], 'no-cache', file);
       assert.equal((await get(file, { 'accept-encoding': 'gzip', 'if-none-match': r.headers.etag })).statusCode, 304, `${file} is not sent twice`);
     }
-  } finally { execFileSync('docker', ['stop', '-t', '1', name], { stdio: 'ignore' }); }
+    for (const [file, status, type] of [['latest.json', 200, 'application/json'], ['Familienruf-1.apk', 200, 'application/vnd.android.package-archive'], ['', 404], ['none.apk', 404]]) {
+      const r = await get(`/app/${file}`); // no login, no redirect: the app asks without a cookie
+      assert.equal(r.statusCode, status, file);
+      if (type) assert.equal(r.headers['content-type'].split(';')[0], type, file);
+    }
+  } finally {
+    execFileSync('docker', ['stop', '-t', '1', name], { stdio: 'ignore' });
+    fs.rmSync(release, { recursive: true });
+  }
 });

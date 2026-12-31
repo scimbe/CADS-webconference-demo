@@ -9,6 +9,7 @@ import {
 } from './ui-dom.js';
 import { inFamilyApp, setBackAvailable } from './native-app.js';
 import { closeFilterMenu } from './video-filters.js';
+import { kidLayer } from './kid.js';
 
 const confirmOverlay = document.getElementById('confirm-overlay');
 const confirmCancel = document.getElementById('confirm-overlay-cancel');
@@ -21,6 +22,7 @@ const messenger = () => !messengerShell.hidden && callScreen.hidden;
 const LAYERS = [
   { open: () => !confirmOverlay.hidden, close: () => (confirmCancel.hidden ? confirmOk : confirmCancel).click() },
   { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
+  kidLayer,
   { open: () => !practiceScreen.hidden, close: () => practiceDoneBtn.click() },
   { open: () => !callScreen.hidden && !filterMenu.hidden, close: closeFilterMenu },
   { open: () => messenger() && !msgMenu.hidden, close: () => { msgMenu.hidden = true; } },
@@ -54,7 +56,7 @@ function setupNavigation() {
     });
   }
   const watch = new MutationObserver(sync);
-  for (const el of [confirmOverlay, actionSheet, practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
+  for (const el of [confirmOverlay, actionSheet, document.getElementById('kid-stage'), practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
     watch.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'data-conversation-open'] });
   }
   phoneLayout.addEventListener('change', sync);

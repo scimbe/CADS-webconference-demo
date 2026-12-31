@@ -7,3 +7,5 @@ target/
 node_modules/
 test-results/
 playwright-report/
+# The family app offered for updates, built from CADS-webconference-android
+/app-release/

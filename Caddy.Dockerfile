@@ -34,6 +34,9 @@ COPY practice-mode.js /srv/practice-mode.js
 COPY native-app.js /srv/native-app.js
 COPY navigation.js /srv/navigation.js
 COPY touch.js /srv/touch.js
+COPY kid.js /srv/kid.js
+COPY kid-store.js /srv/kid-store.js
+COPY kid.css /srv/kid.css
 COPY devices.js /srv/devices.js
 COPY app-login.html /srv/app-login.html
 COPY app-login.js /srv/app-login.js

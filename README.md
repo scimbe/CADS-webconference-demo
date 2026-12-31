@@ -188,6 +188,15 @@ there, they are build outputs and not in git), or, if the images were kept, `doc
 the previous root-running bridge image can still write, and the sync store and access-request files keep their format.
 Clients that were loaded after the update only need a page reload once the old version is back.
 
+### Kids' mode and updates of the Android family app
+
+Kids' mode (menu, "Kids' mode") is the simple view with pictures only: big photos to call, a large ringing screen, two
+buttons in a call, ten filters and a mirror. It rings only for contacts and is left with the PIN. A tablet's own home page
+can start calls and the mirror through the app, see `android/family/README.md` in CADS-webconference-android.
+
+`WEBCONFERENCE_APP_RELEASE_DIR` (default `./app-release`, not in git) is served as `/app/` without login. The app's
+`release.sh` fills it with the signed APK and `latest.json`; installed apps update themselves from there.
+
 ### Ringing in the Android family app while it is closed
 
 Optional. The app (`CADS-webconference-android`, module `android/family`) hands the bridge a Firebase device token; on a

@@ -469,6 +469,7 @@
 </style>
 <link rel="stylesheet" href="./theme-daily.css" />
 <link rel="stylesheet" href="./filters/picker.css" />
+<link rel="stylesheet" href="./kid.css" />
 </head>
 <body>
 <div id="boot-loading"><div class="spinner"></div><span>Loading…</span></div>
@@ -597,6 +598,9 @@
     <button type="button" id="simple-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
       👵 Einfache Ansicht (große Tasten)
     </button>
+    <button type="button" id="kid-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
+      🧒 Kinder-Modus (Kindertablet)
+    </button>
     <label class="transport-toggle">
       <input type="checkbox" id="only-contacts-toggle" style="accent-color:var(--accent2)" />
       Only contacts can reach me — everyone else lands in Requests and does not ring.
@@ -678,24 +682,6 @@
       <button type="button" class="msg-text-btn danger" id="forget-identity-btn">Forget this identity</button>
     </details>
     <a class="logout" id="logout-link" href="https://bunsenbrenner.org/portal/logout" hidden>Log out</a>
-  </div>
-
-  <!-- Live-reported: this used to be a small floating banner -- now a
-       full-screen overlay in the page's own colors (.overlay-scrim/
-       .overlay-panel, shared with the pairing confirm dialog below),
-       impossible to miss and impossible to accidentally interact with
-       whatever's underneath. id/child ids unchanged -- dialer.js's own
-       showIncoming/clearIncoming keep working exactly as before, only the
-       surrounding markup/classes changed. -->
-  <div class="overlay-scrim" id="incoming-card" hidden>
-    <div class="overlay-panel incoming-call">
-      <h3>Incoming call</h3>
-      <p>from <b id="incoming-from"></b></p>
-      <div class="row">
-        <button class="accept" id="btn-accept" type="button">Accept</button>
-        <button class="decline" id="btn-decline" type="button">Decline</button>
-      </div>
-    </div>
   </div>
 
   <div class="msg-body" id="msg-body">
@@ -814,6 +800,7 @@
             <div class="tile-label">You</div>
           </div>
           <div class="video-tile" id="remote-tile">
+            <div id="kid-peer"></div>
             <video id="remote-video" autoplay playsinline></video>
             <div class="tile-empty" id="remote-empty">waiting for peer…</div>
             <div class="tile-label">Peer</div>
@@ -879,6 +866,29 @@
     </button>
   </div>
 </section>
+
+<!-- Live-reported: this used to be a small floating banner -- now a
+     full-screen overlay in the page's own colors (.overlay-scrim/
+     .overlay-panel, shared with the pairing confirm dialog below),
+     impossible to miss and impossible to accidentally interact with
+     whatever's underneath. id/child ids unchanged -- dialer.js's own
+     showIncoming/clearIncoming keep working exactly as before, only the
+     surrounding markup/classes changed. Top level, not inside #messenger-shell: the
+     simple view hides that one, and a call could be heard there but not answered. -->
+<div class="overlay-scrim" id="incoming-card" hidden>
+  <div class="overlay-panel incoming-call">
+    <h3>Incoming call</h3>
+    <p>from <b id="incoming-from"></b></p>
+    <div class="row">
+      <button class="accept" id="btn-accept" type="button">Accept</button>
+      <button class="decline" id="btn-decline" type="button">Decline</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ KIDS' MODE (kid.js, kid.css) ============ -->
+<section id="kid-stage" class="kid-screen" lang="de" hidden></section>
+<section id="kid-ring" class="kid-screen" lang="de" role="dialog" aria-modal="true" hidden></section>
 
 <!-- ============ PRACTICE MODE (local camera + filters, no call, no peer) ============
      Live-requested: lets a kid try out the video filters before a real call. Genuinely

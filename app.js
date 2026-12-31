@@ -74,6 +74,7 @@ import {
 } from './chat-glue.js';
 import { runIdentityScreen } from './dialer.js';
 import { setupNavigation } from './navigation.js';
+import { kidCallScreen } from './kid.js';
 import { showActions, onHold, onSwipe } from './touch.js';
 import { inFamilyApp, signOutFamilyApp } from './native-app.js';
 import { setupDeviceList } from './devices.js';
@@ -546,6 +547,7 @@ async function run() {
   }
   showCallScreen();
   showConnecting(peerEmail);
+  kidCallScreen(peerEmail, myEmail);
   document.getElementById('transport-badge').textContent = transportMode === 'channel' ? 'direct-channel' : 'webrtc';
   document.getElementById('chat-transport-note').textContent =
     transportMode === 'channel' ? '— tunneled through the same Noise_IK channel' : '— over a real WebRTC data channel';

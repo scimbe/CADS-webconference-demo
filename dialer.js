@@ -38,10 +38,14 @@ import {
   setCallNote, pollEvery, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
   myContacts, blockedEmails, onlyAcceptFromContacts, pendingRequests, renderRequests,
   outgoingChannel, setOutgoingChannel, setMyEmail, setMyIdentity, setMyContacts, setSimplePins,
-  setMyNames, setBlockedEmails, setOnlyAcceptFromContacts, identityMismatchDetected, refreshContacts,
+  setMyNames, setBlockedEmails, setOnlyAcceptFromContacts, identityMismatchDetected, refreshContacts, simplePins,
 } from './contacts.js';
 
 import { goBack } from './navigation.js';
+import { kidMode, setKidMode } from './kid-store.js';
+import {
+  setupKid, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
+} from './kid.js';
 
 // Live-requested large-button call screen for kids/grandparents -- a
 // per-identity localStorage preference (like every other per-identity
@@ -55,6 +59,8 @@ function enterSimpleMode(identity) {
 }
 function exitSimpleMode(identity) {
   localStorage.setItem(simpleModeKey(identity.email), '0');
+  setKidMode(false);
+  refreshContacts(); // the app keeps its own copy of the rules
   showMessengerShell();
 }
 
@@ -165,6 +171,13 @@ async function runDialer(identity, { verified = false } = {}) {
   }, 15000);
   ensureNotificationPermission(); // CADS-webconference-demo#55
 
+  let currentDial = null;
+  const notReached = (text) => { setCallNote('warn', text); kidNobody(); };
+  setupKid({
+    email: identity.email,
+    dial: (email) => { dialEmailInput.value = email; dialForm.requestSubmit(); },
+    cancel: () => { if (currentDial) currentDial.cancelled = true; btnCancelCall.click(); },
+  });
   dialForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const toEmail = dialEmailInput.value.trim();
@@ -191,24 +204,33 @@ async function runDialer(identity, { verified = false } = {}) {
     const submitBtn = dialForm.querySelector('button[type="submit"]');
     if (submitBtn?.disabled) return;
     if (submitBtn) submitBtn.disabled = true;
+    const dial = currentDial = { cancelled: false };
     try {
       setCallNote('info', `Calling ${toEmail}…`);
       const transport = transportChannelCheckbox.checked ? 'channel' : 'webrtc';
       const resp = await api('/call', { body: { fromEmail: identity.email, toEmail, transport } });
+      if (dial.cancelled) { // hung up in the kids' mode before the bridge had answered
+        if (resp.channel) api('/cancel', { body: { channel: resp.channel } }).catch(() => {});
+        return;
+      }
       if (resp.status === 'offline') {
-        setCallNote('warn', `${toEmail} isn't online right now.`);
+        notReached(`${toEmail} isn't online right now.`);
         return;
       }
       if (resp.error) {
-        setCallNote('warn', resp.error);
+        notReached(resp.error);
         return;
       }
       const attestation = computeAttestation(resp.channel, identity.holderPriv, identity.holderPub, identity.noisePub);
       const attestResp = await api('/attest', {
         body: { channel: resp.channel, role: 'caller', holderPub: identity.holderPub, noisePub: identity.noisePub, attestation },
       });
+      if (dial.cancelled) {
+        api('/cancel', { body: { channel: resp.channel } }).catch(() => {});
+        return;
+      }
       if (attestResp.error) {
-        setCallNote('warn', `Couldn't reach ${toEmail}: ${attestResp.error}`);
+        notReached(`Couldn't reach ${toEmail}: ${attestResp.error}`);
         return;
       }
       if (attestResp.status?.state === 'accepted_and_registered') {
@@ -227,11 +249,11 @@ async function runDialer(identity, { verified = false } = {}) {
           if (ok) {
             startCallFromIdentity(identity, { role: 'caller', channel: resp.channel, grant: resp.grant, ws: resp.ws, transport: resp.transport, peerEmail: toEmail });
           } else if (status.state === 'pending_core_credential') {
-            setCallNote('warn', `Couldn't complete channel registration: ${status.detail || 'unknown reason'}`);
+            notReached(`Couldn't complete channel registration: ${status.detail || 'unknown reason'}`);
           } else if (status.state === 'declined') {
-            setCallNote('warn', `${toEmail} declined the call.`);
+            notReached(`${toEmail} declined the call.`);
           } else {
-            setCallNote('warn', `${toEmail} didn't answer.`);
+            notReached(`${toEmail} didn't answer.`);
           }
         },
       });
@@ -263,6 +285,7 @@ async function runDialer(identity, { verified = false } = {}) {
 
   function clearIncoming() {
     incomingCard.hidden = true;
+    kidRingOver();
     currentIncoming = null;
     if (currentIncomingTimer) {
       clearTimeout(currentIncomingTimer);
@@ -288,7 +311,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // window has likely already passed anyway) and hold it in Requests so
     // accepting there means "let them reach me next time," not a claim
     // this live attempt can still connect.
-    if (onlyAcceptFromContacts && !myContacts.has(from)) {
+    if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) {
       api('/decline', { body: { channel: incoming.channel } }).catch(() => {});
       if (!pendingRequests.some((r) => r.email === from)) {
         pendingRequests.push({ email: from });
@@ -356,6 +379,7 @@ async function runDialer(identity, { verified = false } = {}) {
     currentIncoming = { ...incoming, receivedAt: Date.now() };
     incomingFrom.textContent = incoming.fromEmail;
     incomingCard.hidden = false;
+    kidRing(incoming.fromEmail, { accept: () => btnAccept.click(), decline: () => btnDecline.click() });
     // CADS-webconference-demo#55/#56: a real incoming call is exactly the
     // moment a notification/sound matters most -- notifyIfHidden itself
     // no-ops if the tab is already visible+focused (you're already looking
@@ -591,6 +615,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // otherwise silently swallow every subsequent incoming call forever
     // (showIncoming() bails out early whenever currentIncoming is non-null).
     clearIncoming();
+    kidConnecting(incoming.fromEmail);
     setCallNote('info', `Connecting to ${incoming.fromEmail}…`);
     const attestation = computeAttestation(incoming.channel, identity.holderPriv, identity.holderPub, identity.noisePub);
     const attestResp = await api('/attest', {
@@ -599,6 +624,7 @@ async function runDialer(identity, { verified = false } = {}) {
     if (attestResp.error) {
       setCallNote('warn', `Couldn't accept ${incoming.fromEmail}'s call: ${attestResp.error}`);
       reportCallGone();
+      kidCallGone();
       return;
     }
     await pollCallStatus(incoming.channel, {
@@ -611,6 +637,7 @@ async function runDialer(identity, { verified = false } = {}) {
             ? `Couldn't complete channel registration: ${status.detail || 'unknown reason'}`
             : 'The call could not be established.');
           reportCallGone();
+          kidCallGone();
         }
       },
     });
@@ -632,6 +659,8 @@ async function runDialer(identity, { verified = false } = {}) {
       if (resp.incoming) showIncoming(resp.incoming);
     },
     onBack: goBack,
+    onOpen: (wanted) => openFromHome(wanted, (email) => simplePins.has(email)),
+    onBackground: closeMirror,
     onDismiss: (channel) => {
       if (currentIncoming && (!channel || currentIncoming.channel === channel)) clearIncoming();
     },
@@ -645,10 +674,15 @@ async function runDialer(identity, { verified = false } = {}) {
     if (await ensureSimplePinSet(identity)) enterSimpleMode(identity);
   };
   simpleExitBtn.onclick = () => exitSimpleModeWithPin(identity);
-  simplePracticeBtn.onclick = () => enterPracticeMode(() => showSimpleScreen());
+  simplePracticeBtn.onclick = () => (kidMode() ? openMirror() : enterPracticeMode(() => showSimpleScreen()));
+  document.getElementById('kid-mode-enter-btn').onclick = async () => {
+    if (!await ensureSimplePinSet(identity)) return;
+    setKidMode(true);
+    enterSimpleMode(identity);
+  };
   if (localStorage.getItem(simpleModeKey(identity.email)) === '1') {
     enterSimpleMode(identity);
-  }
+  } else if (kidMode()) setKidMode(false); // left over from another account
 }
 
 // CADS-webconference-demo#101 follow-up (live-reported): once the login

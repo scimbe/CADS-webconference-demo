@@ -25,6 +25,7 @@ services:
     volumes:
       - ./Caddyfile.selfservice:/etc/caddy/Caddyfile:ro
       - webconference_demo_caddy_data_ss:/data
+      - ${WEBCONFERENCE_APP_RELEASE_DIR:-./app-release}:/srv/app:ro
     expose:
       - "80"
     depends_on:

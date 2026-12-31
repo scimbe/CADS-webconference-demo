@@ -29,11 +29,11 @@ import { replaceFilterSource } from './video-filters.js';
 let currentFacingMode = 'user';
 let cameraSwitchAvailable = false;
 
-async function getLocalMedia() {
+async function getLocalMedia({ audio = true } = {}) {
   let media;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: currentFacingMode } });
-    log('real camera/microphone acquired');
+    const stream = await navigator.mediaDevices.getUserMedia({ audio, video: { facingMode: currentFacingMode } });
+    log(audio ? 'real camera/microphone acquired' : 'camera acquired');
     media = { kind: 'media', stream };
   } catch (e) {
     log(`getUserMedia unavailable (${e.name || e}); falling back to a data channel probe -- \

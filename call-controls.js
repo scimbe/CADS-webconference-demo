@@ -19,6 +19,8 @@ import {
   callScreen, offlineBanner, setCtlLabel, setStatus,
 } from './ui-dom.js';
 import { switchCamera } from './camera.js';
+import { leaveKidScreen } from './native-app.js';
+import { kidMode } from './kid-store.js';
 import { toggleFilterMenu, closeFilterMenu, stopVideoFilterCompositor } from './video-filters.js';
 
 // Set when either transport's call setup completes, cleared at the single
@@ -179,6 +181,7 @@ function returnToDialerAfterHangup(delayMs = 1200) {
   // camera's in-use indicator right away. Same choke-point reasoning as
   // activeCallBye just above: every termination path funnels through here.
   stopVideoFilterCompositor();
+  if (kidMode()) leaveKidScreen();
   setTimeout(() => {
     location.href = location.pathname;
   }, delayMs);
