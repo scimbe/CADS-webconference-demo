@@ -29,7 +29,7 @@ import { replaceFilterSource } from './video-filters.js';
 let currentFacingMode = 'user';
 let cameraSwitchAvailable = false;
 
-async function getLocalMedia({ audio = true } = {}) {
+async function getLocalMedia({ audio = true, retried = false } = {}) {
   let media;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio, video: { facingMode: currentFacingMode } });
@@ -40,6 +40,16 @@ async function getLocalMedia({ audio = true } = {}) {
 the same RTCPeerConnection/ICE machinery a real audio/video call uses, just without a \
 capture device attached in this environment`);
     media = { kind: 'probe' };
+    if (audio && !retried && e.name !== 'NotAllowedError' && e.name !== 'NotFoundError') { // the last call may still be letting go of the camera
+      await new Promise((r) => setTimeout(r, 800));
+      return getLocalMedia({ audio, retried: true });
+    }
+    if (audio) {
+      try {
+        media = { kind: 'media', stream: await navigator.mediaDevices.getUserMedia({ audio: true }) };
+        log('microphone only');
+      } catch (_) { /* neither */ }
+    }
   }
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();

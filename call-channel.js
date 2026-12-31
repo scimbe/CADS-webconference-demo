@@ -64,6 +64,7 @@ import {
 import { createAckWaiter, flushOutbox } from './chat-glue.js';
 import { isValidSeq } from './chatStore.js';
 import { getLocalMedia } from './camera.js';
+import { callWentWrong } from './reports.js';
 import { createChannelCallSession, setActiveSession } from './call-session.js';
 import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './call-controls.js';
 
@@ -186,10 +187,12 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   // consistency between the two transports' peer-loss detection latency.
   const HEARTBEAT_INTERVAL_MS = 8000;
   const HEARTBEAT_TIMEOUT_MS = 35000;
+  let ended = false; // closing the socket also wakes the receive loop, which must not take that for a lost connection
   let heartbeatLastSeen = Date.now();
   let heartbeatSendTimer = null;
   let heartbeatWatchdogTimer = null;
-  function stopHeartbeat() {
+  function stopHeartbeat() { // every way out of the call comes through here
+    ended = true;
     if (heartbeatSendTimer) clearInterval(heartbeatSendTimer);
     if (heartbeatWatchdogTimer) clearInterval(heartbeatWatchdogTimer);
     heartbeatSendTimer = null;
@@ -221,6 +224,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       }
       stopHeartbeat();
       log('heartbeat timeout -- declaring peer lost');
+      callWentWrong('heartbeat timeout on the direct channel');
       setStatus('peer-hung-up');
       addChatMessage('peer connection lost (heartbeat timeout)', 'system');
       if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval);
@@ -415,8 +419,10 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       try {
         cipher = await readFramed(byteStream);
       } catch (e) {
+        if (ended) return;
         if (channelReconnectAttempted) {
           log(`channel receive loop ended: ${e.message} (reconnect already attempted this episode)`);
+          callWentWrong(`channel closed: ${e.message}`);
           setStatus('peer-hung-up');
           addChatMessage('peer connection lost', 'system');
           if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval);
@@ -442,6 +448,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         // mid-call reconnect instead of leaving it exclusively for initial
         // connect.
         connectingBannerText.textContent = 'Reconnecting to the other side…';
+        connectingBanner.dataset.again = '1';
         connectingBanner.hidden = false;
         try {
           const fresh = await withTimeout(
@@ -449,6 +456,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
             CHANNEL_RECONNECT_GRACE_MS,
             `reconnect timed out after ${CHANNEL_RECONNECT_GRACE_MS / 1000}s`
           );
+          if (ended) { fresh.stream.ws.close(); return; }
           // Real leak found live 2026-08-24: readFramed()'s failure above is a
           // client-side read stall (STALL_TIMEOUT_MS et al), not necessarily
           // the underlying WebSocket actually closing -- on lossy links (the
@@ -483,7 +491,9 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
           hideConnecting();
           continue;
         } catch (e2) {
+          if (ended) return;
           log(`channel reconnect failed: ${e2.message}`);
+          callWentWrong(`channel reconnect failed: ${e2.message}`);
           setStatus('peer-hung-up');
           addChatMessage('peer connection lost', 'system');
           hideConnecting();
@@ -617,6 +627,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
         }
       } catch (e) {
         log(`channel receive loop: bad frame, ending call: ${e.message}`);
+        callWentWrong(`bad frame: ${e.message}`);
         setStatus('peer-hung-up');
         addChatMessage('connection lost (a corrupted or unexpected frame arrived)', 'system');
         if (activeMediaBackpressureInterval) clearInterval(activeMediaBackpressureInterval); // CADS-webconference-demo#70 (review follow-up) -- see the TAG_BYE branch's matching comment above
@@ -637,11 +648,11 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   if (media.kind === 'media') {
     localVideo.srcObject = media.stream;
     localEmpty.style.display = 'none';
-    const mimeCandidates = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'];
+    const mimeCandidates = media.stream.getVideoTracks().length ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'] : ['audio/webm;codecs=opus'];
     const mimeType = mimeCandidates.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
     if (mimeType) {
       sendText(TAG_MEDIA_INIT, mimeType);
-      recorder = new MediaRecorder(media.stream, { mimeType });
+      recorder = new MediaRecorder(media.stream, { mimeType, videoBitsPerSecond: 800_000, audioBitsPerSecond: 48_000 });
       // CADS-webconference-demo#70: this transport is a raw byte pipe over
       // one WebSocket -- unlike the webrtc path (RTP congestion control /
       // bitrate adaptation built into RTCPeerConnection), nothing here

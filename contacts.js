@@ -25,6 +25,7 @@ import { dialerChatStore } from './chat-glue.js';
 import { inFamilyApp, shareContacts } from './native-app.js';
 import { kidMode, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
 import { kidCall } from './kid.js';
+import { missedAt } from './missed-calls.js';
 
 function setCallNote(kind, text) {
   callNote.className = kind ? `call-note ${kind}` : '';
@@ -461,7 +462,7 @@ async function doRefreshContacts() {
 let lastRendered = '';
 async function renderContacts(contacts) {
   const rows = await Promise.all(contacts.map(async ({ email, online }) => ({
-    email, online, name: myNames?.get(email) || email, last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
+    email, online, missed: missedAt(email), name: myNames?.get(email) || email, last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
   })));
   if (myEmail) {
     const marks = readMarks();
@@ -471,20 +472,22 @@ async function renderContacts(contacts) {
       else row.unread = true;
     }
   }
-  rows.sort((a, b) => (b.last?.ts || 0) - (a.last?.ts || 0));
+  const latest = (r) => Math.max(r.last?.ts || 0, r.missed || 0);
+  rows.sort((a, b) => latest(b) - latest(a));
   // Redrawing under a finger loses the tap, and this runs every 5 s.
   const state = JSON.stringify([rows, currentConversationEmail, new Date().toDateString()]);
   if (state === lastRendered) return;
   lastRendered = state;
   contactsEmpty.hidden = rows.length > 0;
   const rendered = [];
-  for (const { email, online, name, last, unread } of rows) {
+  for (const { email, online, name, last, unread, missed } of rows) {
     const li = document.createElement('li');
     li.dataset.email = email;
     li.dataset.name = name;
     li.dataset.online = online ? '1' : '0';
     if (email === currentConversationEmail) li.classList.add('active');
     if (unread) li.classList.add('unread');
+    if (missed) li.classList.add('missed');
     const avatar = document.createElement('div');
     avatar.className = 'contact-avatar';
     avatar.textContent = (name[0] || '?').toUpperCase();
@@ -508,10 +511,17 @@ async function renderContacts(contacts) {
       time.className = 'msg-row-time';
       time.textContent = formatMsgTime(last.ts);
       top.appendChild(time);
-      const summary = last.kind === 'file' ? `📎 ${last.fileName || 'file'}` : last.text; // #50: a file has no text
+      const summary = last.kind === 'file' ? `${/^image/.test(last.fileMimeType) ? '📷' : /^video/.test(last.fileMimeType) ? '🎬' : '📎'} ${last.fileName || 'file'}` : last.text; // #50: a file has no text
       preview.textContent = last.from === 'me' ? `${last.pending ? '🕓' : '✓'} ${summary}` : summary;
     }
-    body.append(top, preview);
+    body.append(top);
+    if (missed) {
+      const line = document.createElement('div');
+      line.className = 'msg-row-missed';
+      line.textContent = `📞 Missed call, ${formatMsgTime(missed)}`;
+      body.append(line);
+    }
+    body.append(preview);
 
     const actions = document.createElement('div');
     actions.className = 'msg-row-actions';
@@ -671,7 +681,14 @@ function renderSimpleScreen(contacts) {
     // been set (nameMapFor, e.g. "Mama"/"Papa"), the raw email otherwise.
     name.textContent = myNames?.get(email) || email;
     tile.append(dot, icon, name);
-    tile.setAttribute('aria-label', `${name.textContent} anrufen`);
+    const missed = missedAt(email);
+    if (missed) {
+      const mark = document.createElement('span');
+      mark.className = 'simple-tile-missed';
+      mark.textContent = '📞';
+      tile.append(mark);
+    }
+    tile.setAttribute('aria-label', `${name.textContent} anrufen${missed ? ', hat angerufen' : ''}`);
     tile.addEventListener('click', () => {
       // Exact same reuse the normal contacts list's own 📞 button already
       // established (contacts.js's callBtn handler) -- sets the real

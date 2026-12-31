@@ -37,6 +37,8 @@ const path = require('path');
 const { mediaFallbackDecision } = require('./media-fallback.js');
 const { createPush } = require('./push.js');
 const { createDevicePasses } = require('./device-passes.js');
+const { createMailbox, PART_BYTES } = require('./mailbox.js');
+const { createReports } = require('./reports.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
 // secrets (the operator key can mint grants for any channel; the OIDC
@@ -354,6 +356,23 @@ if (push.enabled) assertStateDirWritable(PUSH_DEVICES_FILE, 'push devices');
 const DEVICE_PASSES_FILE = process.env.WEBCONFERENCE_DEVICE_PASSES_FILE || '';
 const devicePasses = createDevicePasses({ file: DEVICE_PASSES_FILE });
 if (devicePasses.enabled) assertStateDirWritable(DEVICE_PASSES_FILE, 'device passes');
+// Holds encrypted messages and pictures until the recipient opens the client -- see mailbox.js. Off without the variable.
+const MAILBOX_DIR = process.env.WEBCONFERENCE_MAILBOX_DIR || '';
+if (MAILBOX_DIR) assertStateDirWritable(path.join(MAILBOX_DIR, 'keys.json'), 'mailbox');
+const mailbox = createMailbox({ dir: MAILBOX_DIR });
+if (mailbox.enabled) setInterval(() => mailbox.sweep(), 3600 * 1000).unref();
+// Error reports of the clients -- see reports.js. Off without the variable.
+const REPORTS_FILE = process.env.WEBCONFERENCE_REPORTS_FILE || '';
+if (REPORTS_FILE) assertStateDirWritable(REPORTS_FILE, 'error reports');
+const reports = createReports({ file: REPORTS_FILE });
+if (reports.enabled) { reports.sweep(); setInterval(() => reports.sweep(), 24 * 3600 * 1000).unref(); }
+const MAIL_PUSH_TTL_S = 3 * 24 * 3600;
+// Tells an open client, and wakes the family app on every device that is registered with one of the recipient's keys.
+function announceMail(from, to) {
+  wsPush(to, { type: 'mail' });
+  for (const holderPub of new Set(mailbox.keysOf(to).map((k) => k.holderPub))) void push.send(to, holderPub, { type: 'mail', from }, MAIL_PUSH_TTL_S);
+}
+
 // A lost device must go silent as well: no more pushes with callers' names, no open presence socket.
 function revokeDevicePasses(match) {
   try {
@@ -372,8 +391,12 @@ function revokeDevicePasses(match) {
 // Shorter than CALL_TTL_MS: a wake-up that arrives later could no longer be answered in time.
 const PUSH_CALL_TTL_S = 45;
 // Stops the ringing on every device that was woken: answered, declined elsewhere, or the caller hung up.
-function pushRingingOver(call) {
-  if (call.kind === 'call') void push.send(call.calleeEmail, call.calleeHolderPub, { type: 'end', callId: call.callId }, PUSH_CALL_TTL_S);
+// missed: nobody took it and nobody turned it down. That is worth knowing days later, also on a phone that was off.
+function pushRingingOver(call, missed = false) {
+  if (call.kind !== 'call') return;
+  const news = missed && { missed: true, from: call.callerEmail, at: call.createdAt };
+  if (missed) wsPush(call.calleeEmail, { type: 'missed', from: news.from, at: news.at });
+  void push.send(call.calleeEmail, call.calleeHolderPub, { type: 'end', callId: call.callId, ...news }, missed ? MAIL_PUSH_TTL_S : PUSH_CALL_TTL_S);
 }
 
 function getSyncState(email) {
@@ -553,6 +576,8 @@ const accessRequestRateLimited = makeRateLimiter(ACCESS_REQUEST_RATE_LIMIT, ACCE
 const CALL_RATE_LIMIT = 20;
 const CALL_RATE_WINDOW_MS = 60 * 1000;
 const callRateLimited = makeRateLimiter(CALL_RATE_LIMIT, CALL_RATE_WINDOW_MS);
+const mailRateLimited = makeRateLimiter(60, 60 * 1000); // new items; their parts are bounded by the item
+const reportRateLimited = makeRateLimiter(10, 60 * 1000);
 const pushRegisterRateLimited = makeRateLimiter(30, 60 * 1000); // once per page load, and each one writes a file
 // CADS-webconference-demo#134/#517-V2 hardening pass: unlike /api/call above, both
 // /api/ice-config and /api/ice-outcome already REQUIRE a gate-verified identity (401
@@ -1023,6 +1048,15 @@ function readBody(req) {
   });
 }
 
+// A binary body of at most `max` bytes. Like readBody it keeps reading after the limit instead of tearing the socket down.
+async function readBytes(req, max) {
+  const parts = [];
+  let size = 0;
+  for await (const c of req) if ((size += c.length) <= max) parts.push(c);
+  if (size > max) throw new Error('request body too large');
+  return Buffer.concat(parts);
+}
+
 // CADS-webconference-demo#12 (finding 2): directory and contactRequests
 // were never swept at all -- entries only ever left on a clean
 // unregister/clear that doesn't exist for either map, so a client that
@@ -1070,6 +1104,7 @@ function sweepExpired() {
     if (now - call.createdAt > CALL_TTL_MS) {
       pendingCalls.delete(channel);
       if (incomingByEmail.get(call.calleeEmail) === channel) incomingByEmail.delete(call.calleeEmail);
+      if (call.status?.state === 'ringing') pushRingingOver(call, true);
     }
   }
   for (const [email, entry] of directory) {
@@ -1550,13 +1585,14 @@ const server = http.createServer(async (req, res) => {
       // that victim (see identityAllowed's own comment for the trust model).
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
       directory.set(email.toLowerCase(), { holderPub, noisePub, lastSeen: Date.now() });
+      if (gateVerifiedEmail(req)) mailbox.sawKey(email.toLowerCase(), holderPub, noisePub);
       return json(res, 200, { ok: true });
     }
 
     // The family app's web client hands over where its device can be woken. Unlike /api/register these two require a
     // gate-verified identity: whoever registers a device here is told who calls that account.
     if (req.method === 'POST' && (url.pathname === '/api/push/register' || url.pathname === '/api/push/unregister')) {
-      const { email, token, key, holderPub } = await readBody(req);
+      const { email, token, key, holderPub, app } = await readBody(req);
       const verified = gateVerifiedEmail(req);
       if (!verified) return json(res, 401, { error: 'login required' });
       if (!identityAllowed(req, email)) return json(res, 403, { error: 'email does not match your verified identity', code: 'identity_mismatch' });
@@ -1571,10 +1607,61 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'holderPub must be 64 hex characters, key 32 bytes in base64' });
       }
       const pass = devicePasses.of(req);
-      push.register(verified, { token, key, holderPub, passId: pass?.email === verified ? pass.id : undefined });
+      push.register(verified, { token, key, holderPub, app: typeof app === 'string' ? app.slice(0, 20) : undefined, passId: pass?.email === verified ? pass.id : undefined });
       const renewed = devicePasses.renewedCookie(req);
       if (renewed) res.setHeader('set-cookie', renewed);
       return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/report') {
+      const me = gateVerifiedEmail(req);
+      if (!me) return json(res, 401, { error: 'login required' });
+      if (!reports.enabled) return json(res, 503, { error: 'no reports' });
+      if (reportRateLimited(me)) return json(res, 429, { error: 'too many reports' });
+      const pass = devicePasses.of(req);
+      const wrong = reports.add(me, pass?.email === me ? pass.name : '', (await readBody(req)) || {});
+      return wrong ? json(res, 400, { error: wrong }) : json(res, 200, { ok: true });
+    }
+
+    // Mailbox (mailbox.js). Always needs a verified identity: it decides whose mail this is.
+    if (url.pathname.startsWith('/api/mailbox/')) {
+      const me = gateVerifiedEmail(req);
+      if (!me) return json(res, 401, { error: 'login required' });
+      if (!mailbox.enabled) return json(res, 503, { error: 'no mailbox' });
+      const what = `${req.method} ${url.pathname.slice('/api/mailbox/'.length)}`;
+      const q = (name) => url.searchParams.get(name) || '';
+      if (what === 'GET keys') {
+        return json(res, 200, { keys: mailbox.keysOf(q('email').trim().toLowerCase()).map((k) => k.noisePub) });
+      }
+      if (what === 'POST start') {
+        const { to, parts, sealed } = await readBody(req);
+        if (typeof to !== 'string') return json(res, 400, { error: 'to required' });
+        if (mailRateLimited(me)) return json(res, 429, { error: 'too many messages -- try again in a moment' });
+        const recipient = to.trim().toLowerCase();
+        const r = mailbox.start(me, { to: recipient, parts, sealed });
+        if (r.error) return json(res, r.status, { error: r.error });
+        return json(res, 200, { id: r.id });
+      }
+      if (what === 'POST part') {
+        const bytes = await readBytes(req, PART_BYTES);
+        const r = mailbox.part(me, q('id'), Number(q('n')), bytes);
+        if (r.error) return json(res, r.status, { error: r.error });
+        if (r.ready && !r.again) announceMail(me, mailbox.recipientOf(q('id')));
+        return json(res, 200, { ready: r.ready });
+      }
+      if (what === 'GET inbox') return json(res, 200, { items: mailbox.inbox(me, q('key')) });
+      if (what === 'GET read') {
+        const bytes = mailbox.read(me, q('key'), q('id'), Number(q('n')));
+        if (!bytes) return json(res, 404, { error: 'gone' });
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length, 'cache-control': 'no-store' });
+        return res.end(bytes);
+      }
+      if (what === 'POST done') {
+        const { id, key } = await readBody(req);
+        mailbox.done(me, key, id);
+        return json(res, 200, { ok: true });
+      }
+      return json(res, 404, { error: 'not found' });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/heartbeat') {
@@ -1970,10 +2057,11 @@ const server = http.createServer(async (req, res) => {
       if (call.status?.state === 'accepted_and_registered') {
         return json(res, 200, { ok: true, ignored: true, reason: 'call already accepted' });
       }
+      const unanswered = call.status?.state === 'ringing';
       call.status = { state: 'cancelled' };
       if (incomingByEmail.get(call.calleeEmail) === channel) incomingByEmail.delete(call.calleeEmail);
       wsPush(call.calleeEmail, { type: 'cancelled', channel });
-      pushRingingOver(call);
+      pushRingingOver(call, unanswered);
       return json(res, 200, { ok: true });
     }
 
@@ -1983,7 +2071,8 @@ const server = http.createServer(async (req, res) => {
       // in incomingByEmail until its 60s TTL, so the callee's own fallback
       // poll (every 3s) kept re-fetching and re-showing the same call,
       // looping regardless of whether the caller was still calling.
-      const { channel } = await readBody(req);
+      // unanswered: nobody declined, the callee's client gave up ringing or is busy with another call.
+      const { channel, unanswered } = await readBody(req);
       const call = pendingCalls.get(channel);
       if (!call) return json(res, 404, { error: 'no such pending call' });
       if (call.kind === 'play') return json(res, 404, { error: 'no such pending call' });
@@ -2009,8 +2098,9 @@ const server = http.createServer(async (req, res) => {
       if (call.status?.state === 'accepted_and_registered') {
         return json(res, 200, { ok: true, ignored: true, reason: 'call already accepted' });
       }
+      const missed = unanswered === true && call.status?.state === 'ringing';
       call.status = { state: 'declined' };
-      pushRingingOver(call);
+      pushRingingOver(call, missed);
       if (incomingByEmail.get(call.calleeEmail) === channel) incomingByEmail.delete(call.calleeEmail);
       return json(res, 200, { ok: true });
     }

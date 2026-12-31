@@ -193,6 +193,34 @@ test('ICE blocked, no account: no automatic switch, also not via the late post-r
   await c.caller.ctx.close(); await c.callee.ctx.close();
 });
 
+// The switch acquires camera and microphone anew. While that takes long (or never ends), hanging up has to work.
+test('hanging up in the middle of the switch to the direct channel ends the call on both sides', async ({ browser }) => {
+  test.setTimeout(90000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const c = await call(browser, { blockIce: true });
+  await c.caller.page.waitForFunction(() => document.getElementById('local-video').srcObject);
+  await c.caller.page.evaluate(() => { navigator.mediaDevices.getUserMedia = () => new Promise(() => {}); });
+  await expect(c.caller.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: 20000 });
+  await c.caller.page.evaluate(() => document.getElementById('btn-hangup').click());
+  for (const p of [c.caller, c.callee]) await expect(p.page).not.toHaveURL(/grant=/, { timeout: 15000 });
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+// call-health.js: the Android app copies these lines into the device's log.
+test('a running call reports its sound figures on the console', async ({ browser }) => {
+  test.setTimeout(90000);
+  h.config.fallback = { enabled: true, timeoutMs: 10000 };
+  const c = await call(browser, { blockIce: false });
+  const lines = [];
+  c.caller.page.on('console', (m) => { const at = m.text().indexOf('call-health {'); if (at >= 0) lines.push(JSON.parse(m.text().slice(at + 12))); });
+  await expect.poll(() => lines.length, { timeout: 40000 }).toBeGreaterThan(1);
+  const last = lines.at(-1);
+  expect(last.track).toBe('live');
+  for (const k of ['mic', 'sent', 'got']) expect(last[k], k).toBeGreaterThan(0);
+  console.log(JSON.stringify(last));
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
 // A hole in the sender's video (starved/throttled sender, sparse low-light frames) used to freeze the remote video for the
 // rest of the call: the audio clock ran on, no further video frame was ever decoded. Video has to resume by itself.
 test('direct channel: remote video resumes after a 600 ms hole in the sender\'s video', async ({ browser }) => {
@@ -214,5 +242,75 @@ test('direct channel: remote video resumes after a 600 ms hole in the sender\'s 
     }
   }
   await expectMediaAndChat(c, 'hole');
+  await c.caller.ctx.close(); await c.callee.ctx.close();
+});
+
+// ---- Broken calls: whatever happens, nobody is left on a dead screen
+
+const leaves = (p, ms) => expect(p.page).not.toHaveURL(/grant=/, { timeout: ms });
+
+test('broken: the other side is gone and the switch fails: the call ends by itself', async ({ browser }) => {
+  test.setTimeout(110000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const c = await call(browser, { blockIce: true });
+  await c.caller.page.waitForFunction(() => document.getElementById('local-video').srcObject);
+  await c.callee.ctx.close();
+  await expect(c.caller.page.locator('#transport-badge')).toContainText('direct-channel', { timeout: 20000 });
+  await leaves(c.caller, 60000);
+  await c.caller.ctx.close();
+});
+
+test('broken: hanging up works before the other side is there', async ({ browser }) => {
+  const links = await h.newCall();
+  const p = await openPeer(browser, links.caller, 'caller', false);
+  await expect(p.page.locator('#call-screen')).toBeVisible();
+  await p.page.evaluate(() => document.getElementById('btn-hangup').click());
+  await leaves(p, 4000);
+  await p.ctx.close();
+});
+
+test('broken: a used-up grant leads back to the start page, not to a call address without a call', async ({ browser }) => {
+  const links = await h.newCall();
+  const url = new URL(links.caller);
+  url.searchParams.set('grant', url.searchParams.get('grant').replace(/^..../, (x) => (x === 'ffff' ? '0000' : 'ffff')));
+  const p = await openPeer(browser, url.href, 'caller', false);
+  await leaves(p, 20000);
+  await p.ctx.close();
+});
+
+test('broken: without the signaling socket the call goes on, and hanging up still reaches the other side', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 10000 };
+  const links = await h.newCall();
+  const peers = await Promise.all(['callee', 'caller'].map(async (role) => {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await ctx.newPage();
+    await page.addInitScript(probe, { tone: TONE[role], blockIce: false, holeAfterSwitchMs: 0 });
+    await page.addInitScript(() => {
+      window.sockets = [];
+      window.WebSocket = class extends WebSocket { constructor(...a) { super(...a); window.sockets.push(this); } };
+    });
+    await page.goto(links[role]);
+    return { ctx, page };
+  }));
+  const [callee, caller] = peers;
+  for (const p of peers) await p.page.waitForFunction(() => document.getElementById('remote-video').currentTime > 1, null, { timeout: 20000 });
+  await caller.page.waitForTimeout(500);
+  await caller.page.evaluate(() => window.sockets.forEach((s) => s.close()));
+  await caller.page.waitForTimeout(3000);
+  for (const p of peers) expect(p.page.url()).toContain('grant=');
+  await caller.page.evaluate(() => document.getElementById('btn-hangup').click());
+  await Promise.all(peers.map((p) => leaves(p, 5000)));
+  for (const p of peers) await p.ctx.close();
+});
+
+test('broken: whoever is muted stays muted after the switch to the direct channel', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 4000 };
+  const c = await call(browser, { blockIce: true });
+  await c.caller.page.waitForFunction(() => document.getElementById('local-video').srcObject);
+  const first = await c.caller.page.evaluate(() => { document.getElementById('btn-mic').click(); return document.getElementById('local-video').srcObject.id; });
+  await c.caller.page.waitForFunction((id) => document.getElementById('status-text')?.textContent === 'in-call' && document.getElementById('local-video').srcObject.id !== id, first, { timeout: 30000 });
+  expect(await c.caller.page.evaluate(() => [document.getElementById('btn-mic').dataset.off, document.getElementById('local-video').srcObject.getAudioTracks()[0].enabled])).toEqual(['1', false]);
   await c.caller.ctx.close(); await c.callee.ctx.close();
 });

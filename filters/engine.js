@@ -389,6 +389,7 @@ export class FilterEngine {
     this.count.detections++;
     this.rtt.push(now - t0);
     if (this.rtt.length > 15) this.rtt.shift();
+    if (r.notes) this.onStatus('vision', { message: r.notes.join('; ') });
     this.feed(r, t0, vw, vh);
     if (this.rtt.length === 15) {
       const m = this.medianRtt;

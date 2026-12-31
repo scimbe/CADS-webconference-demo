@@ -189,4 +189,4 @@ const kidLayer = {
   close: () => stage.querySelector('.kid-round')?.click(),
 };
 
-export { setupKid, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };
+export { round, row, show, person, setupKid, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };

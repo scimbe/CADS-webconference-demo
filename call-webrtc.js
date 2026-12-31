@@ -77,8 +77,10 @@
 // cross-module dependency between the two transport siblings, not a
 // stopgap.
 
+import { watchCallHealth } from './call-health.js';
+import { callWentWrong } from './reports.js';
 import * as wasm from './pkg/ct_agent_wasm.js';
-import { TAG_FALLBACK } from './call-protocol.js';
+import { TAG_FALLBACK, TAG_BYE } from './call-protocol.js';
 import { writeFramed, readFramed, closeAfterFlush, withTimeout } from './call-transport-shared.js';
 import { createIceWatchdog, fetchFallbackConfig } from './ice-watchdog.js';
 import {
@@ -104,7 +106,7 @@ import { setupControls, returnToDialerAfterHangup, setActiveCallBye } from './ca
 async function fetchIceServers() {
   const fallback = [{ urls: 'stun:stun.l.google.com:19302' }];
   try {
-    const r = await fetch('/api/ice-config', { credentials: 'same-origin' });
+    const r = await fetch('/api/ice-config', { credentials: 'same-origin', signal: AbortSignal.timeout(4000) });
     if (!r.ok) {
       log(`ice-config unavailable (${r.status}) -- STUN-only`);
       return fallback;
@@ -178,6 +180,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   function endCallDueToPeerLoss(reason) {
     if (sessionEnded) return;
     sessionEnded = true;
+    callWentWrong(reason);
     setStatus('peer-hung-up');
     addChatMessage(`peer connection lost (${reason})`, 'system');
     pc.close();
@@ -205,10 +208,15 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   // never both sides, which would glare).
   const ICE_RESTART_GRACE_MS = 20000;
   let iceRestartAttempted = false;
+  let signalLost = false;
   let disconnectedGraceTimer = null;
   function attemptIceRestart(reason) {
     if (iceRestartAttempted) {
       attemptChannelFallback(`${reason} (restart already attempted this episode)`);
+      return;
+    }
+    if (signalLost && fallbackConfig.enabled) { // the new offer could not reach the other side
+      attemptChannelFallback(`${reason} (signaling connection lost as well)`);
       return;
     }
     iceRestartAttempted = true;
@@ -227,6 +235,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // existing pc.onconnectionstatechange 'connected' handler's own
     // hideConnecting() call further down, unchanged.
     connectingBannerText.textContent = 'Reconnecting…';
+    connectingBanner.dataset.again = '1';
     connectingBanner.hidden = false;
     if (isCaller) {
       log(`${reason} -- attempting an ICE restart`);
@@ -248,7 +257,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // checks over a genuinely new network path can take several seconds,
     // not just the offer/answer exchange itself.
     setTimeout(() => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      if (!sessionEnded && pc.connectionState !== 'connected') {
         attemptChannelFallback(`${reason} (no recovery within ${ICE_RESTART_GRACE_MS / 1000}s)`);
       }
     }, ICE_RESTART_GRACE_MS);
@@ -269,6 +278,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   // after the fallback itself is already running ends the call for real via
   // endCallDueToPeerLoss, same as before this fix existed.
   let channelFallbackAttempted = false;
+  let hungUpInSwitch = false;
   // peerInitiated=true means this side is reacting to the OTHER side's own
   // TAG_FALLBACK notification (see that constant's comment). This side still
   // sends its own TAG_FALLBACK back: it marks, on the peer's stream, where our
@@ -312,6 +322,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // transport is back up, instead of leaving the frozen last video frame
     // on screen with only an invisible-on-mobile chat message.
     connectingBannerText.textContent = 'Switching to the direct channel…';
+    connectingBanner.dataset.again = '1';
     connectingBanner.hidden = false;
     setStatus('connecting-media');
     // Tell the peer BEFORE tearing down pc, so it switches into channel
@@ -348,13 +359,19 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // malformed frame -- never learning the call ended, the exact "peer-
     // side detection takes too long" shape) and closeAfterFlush()-closing
     // the SAME WebSocket runChannelMediaCall's own setup is about to need.
-    // Disabling the button here (setupControls always re-enables it as
-    // part of its own unconditional per-call setup, whichever transport
-    // calls it) closes the window the same way every other "disable
-    // during a risky async step" guard this session already uses does --
-    // a click during the gap is simply not delivered at all, instead of
-    // reaching a handler that's no longer safe to run.
-    btnHangup.disabled = true;
+    // So the button gets its own handler for the gap (setupControls replaces
+    // it as part of its own unconditional per-call setup, whichever transport
+    // calls it): the direct channel's bye, which the peer reads after our
+    // TAG_FALLBACK; without it the peer would wait for us to reconnect. The
+    // button used to be disabled instead -- for up to
+    // CHANNEL_FALLBACK_TIMEOUT_MS nobody could hang up.
+    btnHangup.onclick = () => {
+      hungUpInSwitch = true;
+      setStatus('you-hung-up');
+      try { sendSignal(new Uint8Array([TAG_BYE])); } catch { /* gone already */ }
+      closeAfterFlush(stream.ws);
+      returnToDialerAfterHangup(400);
+    };
     // Release the pc-bound camera/mic tracks -- runChannelMediaCall acquires
     // its own via a fresh getLocalMedia() call, and holding both open at
     // once would leave a dangling capture session for no reason.
@@ -389,8 +406,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // fresh (a real rejoin + Noise handshake, same shape as the initial
     // connection) rather than handing off garbage.
     // Live-reported: "Hang Up does nothing." Root cause (2 of 2 -- see
-    // onHangup's own comment for the other): btnHangup.disabled is set true
-    // above, and the ONLY place it gets re-enabled is setupControls(), called
+    // onHangup's own comment for the other): btnHangup was disabled above at
+    // the time, and the ONLY place it got re-enabled was setupControls(), called
     // again deep inside runChannelMediaCall once the fallback finishes
     // setting up. Nothing before this point (establishChannelSession,
     // runChannelMediaCall's own getLocalMedia() re-acquisition) had a
@@ -401,7 +418,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     // itself was working exactly as coded. A blind re-enable-on-timeout
     // instead would race a genuinely-still-in-flight handoff (the OLD
     // transport's onHangup is unsafe to fire mid-handoff, per the comment on
-    // btnHangup.disabled above) -- bounding the whole handoff attempt and
+    // btnHangup.onclick above) -- bounding the whole handoff attempt and
     // routing a timeout through the SAME endCallDueToPeerLoss teardown every
     // other failure here already uses is the safe fix: it closes pc,
     // disconnects, and reloads back to the dialer either way, which also
@@ -426,6 +443,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
       // just silently landed back on the contact list ~2s later with zero
       // indication anything went wrong, let alone why.
       addChatMessage(`Couldn't connect over the fallback transport (${e.message}) -- your network may block it entirely. Try "Use direct-channel media" from the menu before dialling next time.`, 'system');
+      if (hungUpInSwitch) return;
+      sessionEnded = false; // set above for the switch only: the call itself ends here, not on a frozen picture
       endCallDueToPeerLoss(`channel fallback failed: ${e.message}`);
     }
   }
@@ -548,7 +567,19 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   // is still far faster than waiting for ICE/TCP-level failure detection
   // (which can take minutes), while tolerating real-world scheduling jitter.
   const HEARTBEAT_TIMEOUT_MS = 35000;
+  let heartbeat = null;
+  function peerHungUp() {
+    if (sessionEnded) return;
+    sessionEnded = true; // before pc.close(), same reasoning as the local hang-up path below
+    setStatus('peer-hung-up');
+    addChatMessage('peer hung up', 'system');
+    pc.close();
+    setActiveSession(null);
+    stream.ws.close(); // CADS-webconference-demo#38 (finding 9) -- see endCallDueToPeerLoss's matching comment
+    returnToDialerAfterHangup();
+  }
   function setupHeartbeatChannel(channel) {
+    heartbeat = channel;
     let lastSeen = Date.now();
     channel.addEventListener('open', () => {
       lastSeen = Date.now();
@@ -578,6 +609,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
         const videoAdvancing = videoTimeNow > lastHeartbeatCheckVideoTime;
         lastHeartbeatCheckVideoTime = videoTimeNow;
         if (Date.now() - lastSeen > HEARTBEAT_TIMEOUT_MS) {
+          if (iceRestartAttempted) return; // being repaired: that path has its own limits and ends the call itself
           if (videoAdvancing) {
             log('heartbeat silent but remote media still advancing -- not treating as peer loss');
             return;
@@ -588,8 +620,9 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
         }
       }, HEARTBEAT_INTERVAL_MS);
     });
-    channel.addEventListener('message', () => {
+    channel.addEventListener('message', (ev) => {
       lastSeen = Date.now();
+      if (ev.data === 'bye') peerHungUp();
     });
     channel.addEventListener('close', () => {
       // CADS-webconference-demo#38 (finding 5): a data channel can close on
@@ -670,7 +703,12 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     } catch (e) {
       log(`bye notify failed (peer likely already gone): ${e.message || e}`);
     }
-    pc.close();
+    // The signaling socket may be dead without anybody knowing. The media path is another way to the other side; clients
+    // from before take this for a ping.
+    if (heartbeat?.readyState === 'open') {
+      try { heartbeat.send('bye'); } catch { /* gone already */ }
+      setTimeout(() => pc.close(), 200);
+    } else pc.close();
     setActiveSession(null);
     // CADS-webconference-demo (live-reported): closeAfterFlush, not a bare
     // close() -- see its own comment in call-transport-shared.js. The bye
@@ -682,6 +720,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   // pagehide (tab close/navigation) while this transport's call is live.
   setActiveCallBye(onHangup);
   setupControls(media, onHangup);
+  watchCallHealth(pc, media);
 
   // Live-reported: "hangup still isn't reflected on the other side" -- an
   // explicit Hang Up (or an ICE-restart offer, or a TAG_FALLBACK notice)
@@ -714,6 +753,18 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
   // demo should ever hit, while still existing as SOME backstop (matching
   // STALL_TIMEOUT_MS's own stated purpose: a defense against an unexpected
   // JS-level stall, not a tight bound).
+  // The call can go on without the signaling socket, but nothing can be repaired over it any more.
+  const NEVER_CONNECTED_MS = 30000;
+  function signalingLost() {
+    signalLost = true;
+    log(`signaling connection lost (connection state: ${pc.connectionState})`);
+    if (pc.connectionState === 'connected') return;
+    if (iceRestartAttempted) { attemptChannelFallback('signaling connection lost during a reconnect'); return; }
+    setTimeout(() => {
+      if (!sessionEnded && !channelFallbackAttempted && pc.connectionState !== 'connected') attemptChannelFallback('signaling connection lost before the call was up');
+    }, NEVER_CONNECTED_MS);
+  }
+
   const SIGNALING_STREAM_TIMEOUT_MS = 30 * 60 * 1000;
 
   // Background loop: every subsequent signaling message (from here on the
@@ -747,13 +798,12 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
       if (sessionEnded) return;
       let cipher;
       try {
-        // Once the call has switched to the direct channel, every further
-        // frame belongs to call-channel.js's receive loop -- this read (still
-        // pending when the switch starts; both sides switching at the same
-        // moment makes that the normal case) gives up instead of taking one.
         cipher = await readFramed(stream, SIGNALING_STREAM_TIMEOUT_MS, () => channelFallbackAttempted);
       } catch {
-        return; // connection closed, or yielded to the direct-channel loop
+        if (sessionEnded || channelFallbackAttempted) return; // over, or yielded to the direct-channel loop
+        if (!stream.closed) continue; // just nothing to say for half an hour
+        signalingLost();
+        return;
       }
       // CADS-webconference-demo#20: readFramed() above is guarded, but
       // decrypt()/decode/dispatch was not -- one malformed or undecryptable
@@ -785,13 +835,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
         } else if (msg.kind === 'ice-candidate') {
           await pc.addIceCandidate({ candidate: msg.candidate, sdpMid: msg.sdpMid, sdpMLineIndex: msg.sdpMlineIndex });
         } else if (msg.kind === 'bye') {
-          sessionEnded = true; // before pc.close(), same reasoning as the local hang-up path above
-          setStatus('peer-hung-up');
-          addChatMessage('peer hung up', 'system');
-          pc.close();
-          setActiveSession(null);
-          stream.ws.close(); // CADS-webconference-demo#38 (finding 9) -- see endCallDueToPeerLoss's matching comment
-          returnToDialerAfterHangup();
+          peerHungUp();
           return;
         }
       } catch (e) {

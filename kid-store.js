@@ -58,8 +58,8 @@ async function photoFromFile(file) {
 function portrait(name, photo, className = 'kid-portrait') {
   const e = document.createElement(photo ? 'img' : 'span');
   e.className = className;
-  if (photo) { e.src = photo; e.alt = ''; } else { e.textContent = (name[0] || '?').toUpperCase(); e.setAttribute('aria-hidden', 'true'); }
+  if (photo) { e.src = photo; e.alt = ''; } else { e.textContent = ([...name][0] || '?').toUpperCase(); e.setAttribute('aria-hidden', 'true'); }
   return e;
 }
 
-export { kidMode, setKidMode, photosFor, startCodesFor, photoFromFile, portrait };
+export { mapFor, kidMode, setKidMode, photosFor, startCodesFor, photoFromFile, portrait };

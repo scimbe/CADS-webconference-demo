@@ -21,8 +21,10 @@ const PASS_PATHS = new Set([
   '/api/register', '/api/heartbeat', '/api/presence', '/api/contacts', '/api/contact-requests', '/api/contact-requests/clear',
   '/api/call', '/api/attest', '/api/cancel', '/api/decline', '/api/call-status', '/api/incoming',
   '/api/media-fallback', '/api/ice-config', '/api/ice-outcome',
+  '/api/mailbox/keys', '/api/mailbox/start', '/api/mailbox/part', '/api/mailbox/inbox', '/api/mailbox/read', '/api/mailbox/done',
   '/api/sync/push', '/api/sync/pull', '/api/push/register', '/api/push/unregister',
   '/api/pair/offer', '/api/pair/poll', // receiving an account's keys; somebody signed in elsewhere has to enter the code
+  '/api/report',
   '/api/device/sign-out',
 ]);
 

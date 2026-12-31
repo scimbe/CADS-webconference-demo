@@ -520,3 +520,12 @@ test('Tab goes from the Filters button into the open picker', async ({ app }) =>
   await expect(option(app.locator('#filter-menu'), 'Ohne')).toBeFocused();
   expect(await app.evaluate(() => getComputedStyle(document.querySelector('footer.support')).visibility)).toBe('hidden');
 });
+
+test('a face filter that finds nobody says so, and the log has the figures', async ({ app }) => {
+  await app.evaluate(async () => { (await import('/ui-dom.js')).showSimpleScreen(); const pm = await import('/practice-mode.js'); await pm.enterPracticeMode(() => {}); });
+  await option(app.locator('#practice-filter-row'), 'Hase').click();
+  await expect(app.locator('#log')).toContainText(/video filters: bunny: faces now \d.*draw errors 0/, { timeout: 25000 });
+  const line = await app.locator('#log').evaluate((l) => l.textContent.match(/faces now (\d)/)[1]);
+  expect(await app.evaluate(() => document.documentElement.classList.contains('no-face'))).toBe(line === '0');
+  await expect(app.locator('#log')).toContainText('graphics: ');
+});

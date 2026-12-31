@@ -5,27 +5,49 @@
 // To the app:   {type:'hello'}, {type:'contacts', contacts, blocked, onlyContacts, kid}, {type:'signed-out'},
 //               {type:'call-gone'}             the call answered on the app's screen cannot be joined any more
 //               {type:'layers', open}          whether a back gesture has something to close in here
+//               {type:'call-with', email}      this page is a call with this person
+//               {type:'call-over'}             it has ended, the start page is on its way
+//               {type:'missed-seen', from}     somebody has seen that this person called
+//               {type:'check-update'}          look for a new version now, answered with 'update'
+//               {type:'save', name, mime, size}, then {type:'save-part', data} in base64 until size is reached: put a
+//                                              file into the device's gallery or downloads; each answered with 'saved'
+//               {type:'share-taken'}           a shared picture is sent or dropped, url is not needed any more
 //               {type:'opened'}                the page has taken over what 'open' asked for
 //               {type:'kid-state', state}      kids' mode: 'calling', 'mirror' or 'idle'
-//               {type:'kid-leave', result}     kids' mode: done, back to where the child came from; result 'unanswered'
-//                                              if nobody could be reached
-// From the app: {type:'device', token, key}   where the bridge can wake this device
+//               {type:'kid-leave', result, home}  kids' mode: done, back to where the child came from; result 'unanswered'
+//                                              if nobody could be reached; home: the child asked to leave, so leave
+//                                              even if it opened this app itself
+// From the app: {type:'app', version, save, notify}  its version; save: it can store files on this device;
+//                                              notify: Android lets it show notifications
+//               {type:'missed', calls: [{from, at}]}  calls nobody answered while this client was not running
+//               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now) or 'failed'
+//               {type:'saved', ok}
+//               {type:'open', what:'callback', from}  a tap on "missed call"
+//               {type:'device', token, key}   where the bridge can wake this device
 //               {type:'accept', channel}      the user answered on the app's own call screen
 //               {type:'dismiss', channel}     the user declined there; the app has already told the bridge
 //               {type:'back'}                 a back gesture, only sent while layers are open
 //               {type:'open', what, contact}  kids' mode: the tablet's home page wants 'mirror', or 'call' with a start code
 //               {type:'background'}           the app is no longer on the screen
+//               {type:'open', what:'share', url, name, size}  another app shares a picture or video: fetch it from url.
+//                                              Not only in kids' mode, like the next one
+//               {type:'open', what:'mail', from}  the user tapped the message about something new from that person
+//               {type:'can-go-home'}          the app understands 'home' above (from 0.5.2)
 const app = globalThis.familyApp || null;
 const inFamilyApp = !!app;
 
 let device = null;
 let lastShared = '';
+let appInfo = null;         // {version, save}; stays null with an app from before 0.6.3
+let gotAppInfo = null;
+const appInfoCame = new Promise((r) => { gotAppInfo = r; });
+let savedAnswer = null;
 
 function post(message) {
   app?.postMessage(JSON.stringify(message));
 }
 
-function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onOpen, onBackground }) {
+function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onOpen, onBackground, onMissed, onApp, onUpdate }) {
   if (!app) return;
   app.onmessage = async (ev) => {
     let msg;
@@ -35,9 +57,14 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
     else if (msg.type === 'back') onBack();
     else if (msg.type === 'open') { post({ type: 'opened' }); onOpen(msg); }
     else if (msg.type === 'background') onBackground();
+    else if (msg.type === 'missed') onMissed(Array.isArray(msg.calls) ? msg.calls : []);
+    else if (msg.type === 'app') { appInfo = msg; gotAppInfo(); onApp(msg); }
+    else if (msg.type === 'update') onUpdate(msg.state);
+    else if (msg.type === 'saved') savedAnswer?.(msg.ok === true);
+    else if (msg.type === 'can-go-home') document.getElementById('kid-home-btn').hidden = false;
     else if (msg.type === 'device') {
       device = { token: msg.token, key: msg.key };
-      const resp = await api('/push/register', { body: { email: identity.email, holderPub: identity.holderPub, ...device } });
+      const resp = await api('/push/register', { body: { email: identity.email, holderPub: identity.holderPub, app: appInfo?.version, ...device } });
       if (resp.error) log(`push registration failed (${resp.error}) -- calls only ring while the app is open`);
     }
   };
@@ -63,6 +90,44 @@ function setBackAvailable(open) {
 
 const reportKidState = (state) => post({ type: 'kid-state', state });
 const leaveKidScreen = (result) => post({ type: 'kid-leave', result });
+const reportMissedSeen = (from) => post({ type: 'missed-seen', from });
+const checkForUpdate = () => post({ type: 'check-update' });
+
+const SAVE_PART = 384 * 1024; // a multiple of 3, so the pieces of base64 have no padding in between
+const canSave = () => appInfo?.save === true;
+const base64 = (blob) => new Promise((done, failed) => {
+  const r = new FileReader();
+  r.onload = () => done(r.result.slice(r.result.indexOf(',') + 1));
+  r.onerror = () => failed(r.error);
+  r.readAsDataURL(blob);
+});
+const askApp = (message) => new Promise((done) => {
+  const timer = setTimeout(() => savedAnswer(false), 30000);
+  savedAnswer = (ok) => { clearTimeout(timer); savedAnswer = null; done(ok); };
+  post(message);
+});
+let saving = Promise.resolve();
+// One file after the other. Says whether it is on the device now.
+function saveToDevice(blob, name) {
+  const run = async () => {
+    if (!app) return false;
+    await Promise.race([appInfoCame, new Promise((r) => setTimeout(r, 5000))]);
+    if (!canSave() || !blob.size) return false;
+    if (!await askApp({ type: 'save', name: name || 'file', mime: blob.type, size: blob.size })) return false;
+    for (let at = 0; at < blob.size; at += SAVE_PART) {
+      if (!await askApp({ type: 'save-part', data: await base64(blob.slice(at, at + SAVE_PART)) })) return false;
+    }
+    return true;
+  };
+  return (saving = saving.then(run).catch(() => false));
+}
+
+const reportShareTaken = () => post({ type: 'share-taken' });
+const goToHomePage = () => post({ type: 'kid-leave', home: true });
+
+// The call is over, the start page may still take a while. / Who this call is with.
+const reportCallOver = () => post({ type: 'call-over' });
+const reportCallWith = (email) => { if (email) post({ type: 'call-with', email }); };
 
 function reportCallGone() {
   post({ type: 'call-gone' });
@@ -78,4 +143,4 @@ async function signOutFamilyApp(email, api) {
   post({ type: 'signed-out' });
 }
 
-export { inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, setBackAvailable, signOutFamilyApp };
+export { reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };

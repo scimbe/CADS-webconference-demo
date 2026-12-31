@@ -30,10 +30,13 @@ import { loadOrPairIdentity } from './pairing.js';
 import { withTimeout, WASM_INIT_TIMEOUT_MS } from './call-transport-shared.js';
 import { syncNow } from './sync.js';
 import { refreshAccessRequests } from './access-requests.js';
-import { renderBlockedList } from './messenger-ui.js';
-import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore } from './chat-glue.js';
+import { renderBlockedList, openConversation } from './messenger-ui.js';
+import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore, dialerChatStore, sendMessage, pickUpMail, GALLERY_OFF_KEY } from './chat-glue.js';
+import { setupPost, openShare, openPost } from './kid-post.js';
 import { enterPracticeMode } from './practice-mode.js';
-import { inFamilyApp, connectFamilyApp, reportCallGone } from './native-app.js';
+import { inFamilyApp, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate } from './native-app.js';
+import { setupMissedCalls, noteMissed, missedSeen } from './missed-calls.js';
+import { reportLastCall, setAppVersion } from './reports.js';
 import {
   setCallNote, pollEvery, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
   myContacts, blockedEmails, onlyAcceptFromContacts, pendingRequests, renderRequests,
@@ -113,6 +116,12 @@ async function exitSimpleModeWithPin(identity) {
   exitSimpleMode(identity);
 }
 
+const OLD_APP_MS = 4000;
+let oldApp = 0;
+const UPDATE_STATES = {
+  current: '✓ Everything is up to date', loading: 'A new version is being loaded …', failed: 'That did not work. Please try again later.',
+  ready: 'The new version is ready. Android may ask once whether to install it.',
+};
 async function runDialer(identity, { verified = false } = {}) {
   setupScreen.hidden = true;
   siteHero.hidden = true;
@@ -171,12 +180,27 @@ async function runDialer(identity, { verified = false } = {}) {
   }, 15000);
   ensureNotificationPermission(); // CADS-webconference-demo#55
 
+  reportLastCall();
+  setupMissedCalls(identity.email, () => refreshContacts());
+  const missedCall = (from, at) => {
+    const email = String(from || '').toLowerCase();
+    if (!blockedEmails.has(email) && myContacts.has(email)) noteMissed(email, at);
+  };
+
   let currentDial = null;
   const notReached = (text) => { setCallNote('warn', text); kidNobody(); };
   setupKid({
     email: identity.email,
     dial: (email) => { dialEmailInput.value = email; dialForm.requestSubmit(); },
     cancel: () => { if (currentDial) currentDial.cancelled = true; btnCancelCall.click(); },
+  });
+  const pinnedContacts = () => simplePins.all().filter((email) => myContacts.has(email));
+  setupPost({
+    email: identity.email,
+    people: () => (kidMode() ? pinnedContacts() : [...new Set([...pinnedContacts(), ...myContacts.all()])]),
+    send: (email, content) => sendMessage(identity, email, content),
+    received: async () => (await Promise.all(myContacts.all().map((email) => dialerChatStore.history(email)))).flat()
+      .filter((m) => m.from === 'peer' && !m.corrupted).sort((a, b) => b.ts - a.ts),
   });
   dialForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -204,6 +228,7 @@ async function runDialer(identity, { verified = false } = {}) {
     const submitBtn = dialForm.querySelector('button[type="submit"]');
     if (submitBtn?.disabled) return;
     if (submitBtn) submitBtn.disabled = true;
+    missedSeen(toEmail);
     const dial = currentDial = { cancelled: false };
     try {
       setCallNote('info', `Calling ${toEmail}…`);
@@ -373,7 +398,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // gives them the same prompt "not available" feedback a real busy line
     // would.
     if (currentIncoming) {
-      api('/decline', { body: { channel: incoming.channel } }).catch(() => {});
+      api('/decline', { body: { channel: incoming.channel, unanswered: true } }).catch(() => {});
       return;
     }
     currentIncoming = { ...incoming, receivedAt: Date.now() };
@@ -392,7 +417,7 @@ async function runDialer(identity, { verified = false } = {}) {
       // and kept the channel "ringing" until its own 60s CALL_TTL expired
       // 15s later. Declining here tells the caller immediately instead of
       // leaving them hanging for that extra window.
-      api('/decline', { body: { channel: incoming.channel } }).catch(() => {});
+      api('/decline', { body: { channel: incoming.channel, unanswered: true } }).catch(() => {});
       clearIncoming();
       setCallNote('warn', `${incoming.fromEmail}'s call is no longer available (it expired).`);
     }, INCOMING_CARD_TIMEOUT_MS);
@@ -459,6 +484,8 @@ async function runDialer(identity, { verified = false } = {}) {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'incoming') showIncoming(msg);
+        else if (msg.type === 'mail') pickUpMail(identity);
+        else if (msg.type === 'missed') missedCall(msg.from, msg.at);
         else if (msg.type === 'cancelled' && currentIncoming?.channel === msg.channel) {
           const fromEmail = currentIncoming.fromEmail;
           clearIncoming();
@@ -540,14 +567,19 @@ async function runDialer(identity, { verified = false } = {}) {
   // still bounded by this poll's own 3s cadence (not a blind faster timer),
   // so it can't retry the bridge any harder than the fallback poll already
   // does on its own.
-  pollEvery(() => api(`/incoming?email=${encodeURIComponent(identity.email)}`).then((r) => {
+  pollEvery(() => {
+    const asked = Date.now();
+    return api(`/incoming?email=${encodeURIComponent(identity.email)}`).then((r) => {
     if (r.error) return;
     if (r.incoming) showIncoming(r.incoming);
+    // Without a working socket nobody else says that the caller gave up: the card would ring on for its full 45 s.
+    else if (currentIncoming && currentIncoming.receivedAt < asked) clearIncoming();
     if (presenceLostBanner && !presenceLostBanner.hidden) {
       incomingSocketAttempt = 0;
       connectIncomingSocket();
     }
-  }).catch(() => {}), 3000);
+    }).catch(() => {});
+  }, 3000);
 
   refreshContacts();
   pollEvery(refreshContacts, 5000);
@@ -567,6 +599,11 @@ async function runDialer(identity, { verified = false } = {}) {
   pollEvery(() => {
     for (const email of myContacts.all()) tryBackgroundDeliver(identity, email);
   }, 10000);
+
+  // The socket says when something arrives; this is for what came while it was down.
+  pickUpMail(identity);
+  pollEvery(() => pickUpMail(identity), 120000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pickUpMail(identity); });
 
   // Someone added ME as a contact -- merge into the same Requests list
   // showIncoming's privacy-gate already populates (see its "Wants to be
@@ -616,6 +653,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // (showIncoming() bails out early whenever currentIncoming is non-null).
     clearIncoming();
     kidConnecting(incoming.fromEmail);
+    missedSeen(incoming.fromEmail);
     setCallNote('info', `Connecting to ${incoming.fromEmail}…`);
     const attestation = computeAttestation(incoming.channel, identity.holderPriv, identity.holderPub, identity.noisePub);
     const attestResp = await api('/attest', {
@@ -659,7 +697,33 @@ async function runDialer(identity, { verified = false } = {}) {
       if (resp.incoming) showIncoming(resp.incoming);
     },
     onBack: goBack,
-    onOpen: (wanted) => openFromHome(wanted, (email) => simplePins.has(email)),
+    onMissed: (calls) => calls.forEach((c) => missedCall(c.from, c.at)),
+    onApp: ({ version, save, notify }) => {
+      clearTimeout(oldApp);
+      setAppVersion(version);
+      document.getElementById('app-update-btn').hidden = false;
+      document.getElementById('app-download').hidden = true;
+      document.getElementById('app-version').textContent = `Familienruf ${version}`;
+      document.getElementById('app-section').hidden = false;
+      document.getElementById('app-muted').hidden = notify !== false;
+      document.getElementById('gallery-row').hidden = !save || kidMode();
+    },
+    onUpdate: (state) => { document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || ''; },
+    onOpen: (wanted) => {
+      if (wanted.what === 'share') openShare(wanted);
+      else if (wanted.what === 'callback') {
+        if (!myContacts.has(wanted.from) || currentIncoming) return;
+        dialEmailInput.value = wanted.from;
+        if (localStorage.getItem(simpleModeKey(identity.email)) === '1') dialForm.requestSubmit();
+        else openConversation(wanted.from).then(() => dialForm.requestSubmit());
+      }
+      else if (wanted.what === 'mail') {
+        pickUpMail(identity).then(() => {
+          if (localStorage.getItem(simpleModeKey(identity.email)) === '1') openPost({ leave: true });
+          else if (myContacts.has(wanted.from)) openConversation(wanted.from);
+        });
+      } else openFromHome(wanted, (email) => simplePins.has(email));
+    },
     onBackground: closeMirror,
     onDismiss: (channel) => {
       if (currentIncoming && (!channel || currentIncoming.channel === channel)) clearIncoming();
@@ -673,8 +737,26 @@ async function runDialer(identity, { verified = false } = {}) {
   simpleModeEnterBtn.onclick = async () => {
     if (await ensureSimplePinSet(identity)) enterSimpleMode(identity);
   };
+  // Apps before 0.6.3 do not say their version and have no way to be asked for an update. They open every address that is
+  // not https on this host in the phone's browser, which can download the new one (the server leads http to https).
+  if (inFamilyApp) oldApp = setTimeout(async () => {
+    const latest = await fetch('/app/latest.json').then((r) => r.json()).catch(() => null);
+    if (!/^[\w.-]+\.apk$/.test(latest?.file || '')) return;
+    document.getElementById('app-version').textContent = 'Familienruf, an older version';
+    document.getElementById('app-update-state').textContent = `Newest: ${latest.versionName}`;
+    document.getElementById('app-update-btn').hidden = true;
+    const link = document.getElementById('app-download');
+    link.href = `http://${location.host}/app/${latest.file}`;
+    link.hidden = false;
+    document.getElementById('app-section').hidden = false;
+  }, OLD_APP_MS);
+  document.getElementById('app-update-btn').onclick = () => { document.getElementById('app-update-state').textContent = 'Looking …'; checkForUpdate(); };
+  const galleryToggle = document.getElementById('gallery-toggle');
+  galleryToggle.checked = localStorage.getItem(GALLERY_OFF_KEY) !== '1';
+  galleryToggle.onchange = () => localStorage.setItem(GALLERY_OFF_KEY, galleryToggle.checked ? '0' : '1');
   simpleExitBtn.onclick = () => exitSimpleModeWithPin(identity);
   simplePracticeBtn.onclick = () => (kidMode() ? openMirror() : enterPracticeMode(() => showSimpleScreen()));
+  document.getElementById('kid-home-btn').onclick = goToHomePage;
   document.getElementById('kid-mode-enter-btn').onclick = async () => {
     if (!await ensureSimplePinSet(identity)) return;
     setKidMode(true);

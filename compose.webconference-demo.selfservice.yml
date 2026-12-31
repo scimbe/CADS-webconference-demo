@@ -74,6 +74,10 @@ services:
       - WEBCONFERENCE_PUSH_DEVICES_FILE=/srv/data/push-devices.json
       # Keeps the family app signed in after one login (bridge/device-passes.js, checked by Caddyfile.selfservice).
       - WEBCONFERENCE_DEVICE_PASSES_FILE=/srv/data/device-passes.json
+      # Encrypted messages and pictures wait here until the recipient opens the client (bridge/mailbox.js).
+      - WEBCONFERENCE_MAILBOX_DIR=/srv/data/mailbox
+      # Clients report crashes and calls that did not end properly, see bridge/reports.js
+      - WEBCONFERENCE_REPORTS_FILE=/srv/data/reports.jsonl
       - WEBCONFERENCE_FCM_SERVICE_ACCOUNT_FILE=/run/secrets/fcm-service-account.json
       - CT_AGENT_CP_URL=${CT_AGENT_CP_URL:?control-plane URL}
       # Same var + same value as webconference-demo-agent's CT_AGENT_HOSTNAME

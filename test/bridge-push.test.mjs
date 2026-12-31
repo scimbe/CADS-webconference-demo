@@ -90,7 +90,10 @@ test('a call wakes a closed app, also after a bridge restart, and Google cannot 
 
       await post(b, '/api/cancel', { channel: body.channel }, 'mama@x.com');
       await until(() => google.sent.length === 2);
-      assert.deepEqual(decrypt(google.sent[1].data.e), { type: 'end', callId });
+      const { at, ...end } = decrypt(google.sent[1].data.e);
+      assert.deepEqual(end, { type: 'end', callId, missed: true, from: 'mama@x.com' });
+      assert.ok(Math.abs(Date.now() - at) < 60000);
+      assert.equal(google.sent[1].android.ttl, `${3 * 24 * 3600}s`, 'a phone that is off learns it later');
       assert.equal(google.tokenRequests, 1, 'the access token is reused');
     });
   });
@@ -105,6 +108,7 @@ test('declining stops the ringing on the other devices', async () => {
       await post(b, '/api/decline', { channel: body.channel }, 'oma@x.com');
       await until(() => google.sent.length === 2);
       assert.equal(decrypt(google.sent[1].data.e).type, 'end');
+      assert.equal(decrypt(google.sent[1].data.e).missed, undefined, 'turned down is not missed');
     });
   });
 });
@@ -217,6 +221,20 @@ test('a locked device is not woken any more', async () => {
       google.sent.length = 0;
       assert.equal((await call(b)).body.status, 'offline');
       assert.equal(google.sent.length, 0);
+    });
+  });
+});
+
+test('a card that rang out or a busy line counts as missed, giving up twice counts once', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerMama(b);
+      await registerDevice(b);
+      const { body } = await call(b);
+      await post(b, '/api/decline', { channel: body.channel, unanswered: true }, 'oma@x.com');
+      await post(b, '/api/cancel', { channel: body.channel }, 'mama@x.com');
+      await until(() => google.sent.length === 3);
+      assert.deepEqual(google.sent.slice(1).map((m) => decrypt(m.data.e).missed), [true, undefined]);
     });
   });
 });

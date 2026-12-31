@@ -22,11 +22,11 @@
 
 import init, * as wasm from './pkg/ct_agent_wasm.js';
 import { ChatStore } from './chatStore.js';
+import { MAX_MAIL_BYTES } from './mailbox.js';
+import { openStickerPicker } from './stickers.js';
+import { openChatCamera } from './chat-camera.js';
 import {
-  MAX_FILE_BYTES,
-} from './call-protocol.js';
-import {
-  setupScreen, callScreen,
+  setupScreen, callScreen, btnHangup, addChatMessage,
   routeYou, routeSignal,
   idEntry, idVerifyError, idVerifyErrorDetail, idVerifyRetry,
   dialForm, logoutLink, contactsList,
@@ -54,6 +54,7 @@ import {
 import {
   writeFramed,
   readFramed,
+  closeAfterFlush,
   joinChannel,
   withTimeout,
   CHANNEL_OPEN_TIMEOUT_MS,
@@ -65,18 +66,19 @@ import {
   currentConversationEmail,
   openConversation,
   formatFileSize,
-  appendConvMessage,
   closeConversation,
 } from './messenger-ui.js';
 import {
-  tryBackgroundDeliver,
+  sendMessage,
   dialerChatStore,
 } from './chat-glue.js';
 import { runIdentityScreen } from './dialer.js';
 import { setupNavigation } from './navigation.js';
 import { kidCallScreen } from './kid.js';
 import { showActions, onHold, onSwipe } from './touch.js';
-import { inFamilyApp, signOutFamilyApp } from './native-app.js';
+import { inFamilyApp, signOutFamilyApp, reportCallWith } from './native-app.js';
+import { callStarted, callWentWrong } from './reports.js';
+import { TAG_BYE } from './call-protocol.js';
 import { setupDeviceList } from './devices.js';
 import { returnToDialerAfterHangup } from './call-controls.js';
 import { runChannelMediaCall } from './call-channel.js';
@@ -382,38 +384,45 @@ msgSearchInput.addEventListener('input', filterContacts);
 msgComposeForm.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const text = msgComposeInput.value.trim();
-  if (!text || !currentConversationEmail || !dialerChatStore) return;
+  if (!text || !currentConversationEmail || !dialerChatStore || !myIdentity) return;
   msgComposeInput.value = '';
-  const seq = await dialerChatStore.nextSeqForSend();
-  const recorded = await dialerChatStore.record({ peerEmail: currentConversationEmail, from: 'me', text, seq, pending: true });
-  appendConvMessage(recorded);
-  refreshContacts(); // updates the list-pane preview text
-  if (myIdentity) tryBackgroundDeliver(myIdentity, currentConversationEmail);
+  await sendMessage(myIdentity, currentConversationEmail, { text });
+});
+const stickerPanel = document.getElementById('msg-sticker-panel');
+document.getElementById('msg-sticker-btn').addEventListener('click', () => {
+  if (!stickerPanel.childElementCount) {
+    openStickerPicker(stickerPanel, (text) => {
+      stickerPanel.hidden = true;
+      if (currentConversationEmail && dialerChatStore && myIdentity) sendMessage(myIdentity, currentConversationEmail, { text });
+    });
+  }
+  stickerPanel.hidden = !stickerPanel.hidden;
 });
 // CADS-webconference-demo#50: attaching a file goes through the exact
-// same pending-record -> outbox -> tryBackgroundDeliver path composing
+// same pending-record -> outbox -> sendMessage path composing
 // text does (see msgComposeForm's own handler just above) -- "offline
 // behaves like messages" was the explicit design call here, so a file
 // picked while the peer is offline queues and delivers automatically once
 // they're back, same guarantee text already has.
-msgAttachBtn.addEventListener('click', () => msgAttachInput.click());
+// The camera remembers whose chat it was opened from: the answer belongs there, whatever is open by then.
+msgAttachBtn.addEventListener('click', () => {
+  const to = currentConversationEmail;
+  if (!to) return;
+  stickerPanel.hidden = true;
+  showActions('Send', [
+    { icon: '📷', label: 'Camera', run: () => openChatCamera((blob, name) => { if (dialerChatStore && myIdentity) sendMessage(myIdentity, to, { blob, name }); }) },
+    { icon: '📎', label: 'Attachment', run: () => msgAttachInput.click() },
+  ]);
+});
 msgAttachInput.addEventListener('change', async () => {
   const file = msgAttachInput.files[0];
   msgAttachInput.value = ''; // let the same file be picked again later
-  if (!file || !currentConversationEmail || !dialerChatStore) return;
-  if (file.size > MAX_FILE_BYTES) {
-    setCallNote('warn', `"${file.name}" is ${formatFileSize(file.size)} -- the limit is ${formatFileSize(MAX_FILE_BYTES)}.`);
+  if (!file || !currentConversationEmail || !dialerChatStore || !myIdentity) return;
+  if (file.size > MAX_MAIL_BYTES) {
+    setCallNote('warn', `"${file.name}" is ${formatFileSize(file.size)} -- the limit is ${formatFileSize(MAX_MAIL_BYTES)}.`);
     return;
   }
-  const fileBytes = new Uint8Array(await file.arrayBuffer());
-  const seq = await dialerChatStore.nextSeqForSend();
-  const recorded = await dialerChatStore.record({
-    peerEmail: currentConversationEmail, from: 'me', seq, pending: true,
-    kind: 'file', fileName: file.name, fileMimeType: file.type, fileSize: file.size, fileBytes,
-  });
-  appendConvMessage(recorded);
-  refreshContacts();
-  if (myIdentity) tryBackgroundDeliver(myIdentity, currentConversationEmail);
+  await sendMessage(myIdentity, currentConversationEmail, { blob: file, name: file.name });
 });
 tabChats.addEventListener('click', () => {
   tabChats.classList.add('active');
@@ -542,12 +551,21 @@ async function run() {
   // point is to be pasted somewhere else), not something this pass
   // redesigns; flagged as remaining scope on the issue.
   if (!holderPrivHex || !noisePrivHex) {
-    await runIdentityScreen();
+    location.replace(location.pathname); // not under the call's address: the Android app takes that for a running call
     return;
   }
   showCallScreen();
   showConnecting(peerEmail);
   kidCallScreen(peerEmail, myEmail);
+  reportCallWith(peerEmail);
+  callStarted();
+  // Until the call has its own controls (setupControls): hanging up works from the first moment.
+  let sayBye = () => {};
+  btnHangup.onclick = () => {
+    setStatus('you-hung-up');
+    try { sayBye(); } catch { /* gone already */ }
+    returnToDialerAfterHangup(400);
+  };
   document.getElementById('transport-badge').textContent = transportMode === 'channel' ? 'direct-channel' : 'webrtc';
   document.getElementById('chat-transport-note').textContent =
     transportMode === 'channel' ? '— tunneled through the same Noise_IK channel' : '— over a real WebRTC data channel';
@@ -581,6 +599,10 @@ async function run() {
   }
   if (!hs.isFinished()) throw new Error('Noise handshake did not finish after 2 messages');
   const noiseTransport = hs.intoTransport();
+  sayBye = () => {
+    writeFramed(stream, noiseTransport.encrypt(transportMode === 'channel' ? new Uint8Array([TAG_BYE]) : wasm.encodeSignalBye()));
+    closeAfterFlush(stream.ws);
+  };
   log('Noise_IK handshake complete -- signaling channel is now authenticated + encrypted');
   routeSignal.classList.add('live');
 
@@ -618,6 +640,13 @@ run().catch((e) => {
   // styled as an error with a working Retry-via-reload button) instead of
   // adding a new element, same "reload to recover" framing #32 and the
   // identity-mismatch banner already use elsewhere.
+  if (!callScreen.hidden) {
+    // Trying again would not help: the grant is used up, and the page no longer knows who the call is with.
+    callWentWrong(`could not start: ${safeMessage}`);
+    addChatMessage(`The call could not be connected (${safeMessage}).`, 'system');
+    returnToDialerAfterHangup(2500);
+    return;
+  }
   if (setupScreen.hidden) {
     setupScreen.hidden = false;
     idEntry.hidden = true;

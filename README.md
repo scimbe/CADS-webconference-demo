@@ -222,6 +222,25 @@ The app signs in through the phone's browser, because Google and others refuse l
 bridge and the web client belong together here: deploy them in one go, before handing out an app of version 0.3.0 or
 later. `CADDY_TEST=1 node --test test/caddy-device-pass.test.mjs` checks the Caddyfile's part (needs Docker).
 
+### Messages, pictures and stickers for somebody who is not there
+
+Optional, switched on by `WEBCONFERENCE_MAILBOX_DIR` (set in the self-service compose file). Without it a message waits on
+the sender's device until both are online. With it the sender's client encrypts the message, picture or video (up to
+60 MB) for the recipient's devices and leaves it with the bridge (`bridge/mailbox.js`), which wakes the family app. The
+bridge sees who sends whom how much and when, not what. An item is deleted once all of the recipient's devices have it,
+three days after the first of them fetched it, or after 30 days. Limits: 500 MB waiting per person, 3 GB altogether.
+
+Only somebody who has opened the client since the mailbox exists can receive this way; a new device gets what is sent
+from then on.
+
+### Error reports
+
+Switched on by `WEBCONFERENCE_REPORTS_FILE` (set in the self-service compose file). The web client and the Android app
+report crashes, pages that hung and calls that did not end properly by themselves (`reports.js`, `bridge/reports.js`):
+technical details and the last log lines, never content. Addresses and keys are masked, people appear as a short hash.
+Kept for 30 days, 4 MB at most. Reading them:
+`docker compose exec webconference-demo-bridge cat /srv/data/reports.jsonl`.
+
 ## Self-hosting: running your own instance (not on the operator's host)
 
 This demo needs a **CADS-Tunnel plane you control** (an edge + control-plane you

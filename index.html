@@ -227,6 +227,10 @@
  .chat-msg.system{align-self:center;background:transparent;border:none;color:var(--muted);font-size:.78rem;font-family:var(--mono)}
  /* CADS-webconference-demo#50 */
  .chat-file-image{display:block;max-width:100%;max-height:14rem;border-radius:7px;object-fit:cover}
+ :is(#app-download,#app-update-btn)[hidden]{display:none!important}
+ .chat-video{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.5rem;width:15rem;max-width:100%;aspect-ratio:16/10;border:0;border-radius:8px;background:#1b2233;color:#fff;font:inherit;cursor:pointer}
+ .chat-video::before{content:'▶';display:grid;place-items:center;width:4rem;height:4rem;padding-left:.3rem;border-radius:50%;background:rgba(255,255,255,.18);font-size:1.8rem}
+ .chat-file-load{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.6rem .8rem;min-height:3rem;cursor:pointer}
  .chat-file-link{display:inline-flex;align-items:center;gap:.35rem;color:var(--accent2);text-decoration:none;font-weight:600}
  .chat-file-link:hover{text-decoration:underline}
  .chat-file-size{display:block;font-family:var(--mono);font-size:.72rem;color:var(--muted);margin-top:.15rem}
@@ -397,6 +401,7 @@
  @media (hover:hover){.chat-msg{-webkit-user-select:text;user-select:text}}
  #contacts-list li.filtered{display:none}
  li.unread .msg-row-name,li.unread .msg-row-preview{color:var(--text);font-weight:700}
+ .msg-row-missed{font-size:.86rem;font-weight:700;color:var(--danger);margin-top:.15rem}
  li.unread .msg-row-time{color:var(--accent2)}
  li.unread .msg-row-time::after{content:"";display:inline-block;width:.6rem;height:.6rem;border-radius:50%;background:var(--accent2);margin-left:.4rem}
  .msg-day{align-self:center;background:var(--panel2);color:var(--muted);font-size:.72rem;border-radius:99px;padding:.2rem .7rem;margin:.3rem 0}
@@ -592,6 +597,17 @@
       <h2>Settings</h2>
     </div>
     <div class="msg-menu-email">Signed in as <b id="my-email"></b></div>
+    <div id="app-section" hidden>
+      <p style="margin:.6rem 0 .2rem">📱 <b id="app-version"></b> <span id="app-update-state" role="status" style="color:var(--muted)"></span></p>
+      <button type="button" id="app-update-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">🔄 Check for updates</button>
+      <a id="app-download" class="msg-start-call-btn" style="display:block;text-align:center;text-decoration:none;margin:.4rem 0" hidden>⬇ Get the new version</a>
+      <p id="app-muted" style="margin:.2rem 0 .6rem;color:var(--danger)" hidden>⚠ Notifications are switched off for this
+        app, so calls and messages stay silent. Android settings → Apps → Familienruf → Notifications.</p>
+      <label class="transport-toggle" id="gallery-row" hidden>
+        <input type="checkbox" id="gallery-toggle" style="accent-color:var(--accent2)" />
+        Save received photos and videos to this phone's gallery.
+      </label>
+    </div>
     <!-- Live-requested: a large-button call screen for kids/grandparents --
          pin contacts for it via the 📍/📌 button on each contact row below.
          See dialer.js's renderSimpleScreen/enterSimpleMode. -->
@@ -605,6 +621,8 @@
       <input type="checkbox" id="only-contacts-toggle" style="accent-color:var(--accent2)" />
       Only contacts can reach me — everyone else lands in Requests and does not ring.
     </label>
+    <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">After a crash or a broken call this app sends technical
+      details to your own server, never what was said, written or shown.</p>
     <details class="manage-access">
       <summary>Blocked</summary>
       <p style="margin:.6rem 0;font-size:.78rem;color:var(--muted)">Blocked emails are silently
@@ -734,8 +752,10 @@
              openConversation/the contact click handler) so the existing
              dial-form submit logic (POST /call -> /attest ->
              startCallFromIdentity) needs no rewrite. -->
+        <div class="msg-sticker-panel" id="msg-sticker-panel" hidden></div>
         <form class="msg-conv-input" id="msg-compose-form">
-          <button type="button" class="msg-start-call-btn" id="msg-attach-btn" aria-label="Attach a file">📎</button>
+          <button type="button" class="msg-start-call-btn" id="msg-sticker-btn" aria-label="Stickers">😊</button>
+          <button type="button" class="msg-start-call-btn" id="msg-attach-btn" aria-label="Camera or attachment" aria-haspopup="dialog">＋</button>
           <input id="msg-attach-input" type="file" hidden />
           <input id="msg-compose-input" type="text" placeholder="Message" aria-label="Message" enterkeyhint="send" autocomplete="off" />
           <button type="submit" class="msg-start-call-btn" aria-label="Send">➤</button>
@@ -854,16 +874,27 @@
 <section id="simple-screen" hidden>
   <div class="simple-wrap">
     <div class="simple-header">
+      <button type="button" id="kid-home-btn" class="kid-round light" aria-label="Zurück zur Startseite" hidden>🏠</button>
       <h1>📞 Anrufen</h1>
       <button type="button" id="simple-exit-btn" class="simple-exit-btn">🔧 Normale Ansicht</button>
     </div>
     <p id="simple-tiles-empty" class="simple-empty" hidden>Noch niemand angeheftet — in der
       normalen Ansicht bei einem Kontakt auf 📍 tippen, um ihn hier groß anzuzeigen.</p>
     <div class="simple-tiles" id="simple-tiles"></div>
-    <button type="button" id="simple-practice-btn" class="simple-tile simple-tile-practice">
-      <span class="simple-tile-icon" aria-hidden="true">🎥</span>
-      <span class="simple-tile-name">Üben</span>
-    </button>
+    <div class="simple-extras">
+      <button type="button" id="simple-sticker-btn" class="simple-tile simple-tile-practice">
+        <span class="simple-tile-icon" aria-hidden="true">😍</span>
+        <span class="simple-tile-name">Sticker</span>
+      </button>
+      <button type="button" id="simple-post-btn" class="simple-tile simple-tile-practice">
+        <span class="simple-tile-icon" aria-hidden="true">💌</span>
+        <span class="simple-tile-name">Post</span>
+      </button>
+      <button type="button" id="simple-practice-btn" class="simple-tile simple-tile-practice">
+        <span class="simple-tile-icon" aria-hidden="true">🎥</span>
+        <span class="simple-tile-name">Üben</span>
+      </button>
+    </div>
   </div>
 </section>
 
@@ -888,6 +919,9 @@
 
 <!-- ============ KIDS' MODE (kid.js, kid.css) ============ -->
 <section id="kid-stage" class="kid-screen" lang="de" hidden></section>
+<section id="kid-post" class="kid-screen" lang="de" hidden></section>
+<section id="chat-camera" role="dialog" aria-modal="true" aria-label="Camera" hidden></section>
+<div id="media-viewer" role="dialog" aria-label="Picture or video" hidden></div>
 <section id="kid-ring" class="kid-screen" lang="de" role="dialog" aria-modal="true" hidden></section>
 
 <!-- ============ PRACTICE MODE (local camera + filters, no call, no peer) ============

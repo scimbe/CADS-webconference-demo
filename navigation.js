@@ -10,22 +10,31 @@ import {
 import { inFamilyApp, setBackAvailable } from './native-app.js';
 import { closeFilterMenu } from './video-filters.js';
 import { kidLayer } from './kid.js';
+import { postLayer } from './kid-post.js';
+import { cameraLayer } from './chat-camera.js';
 
 const confirmOverlay = document.getElementById('confirm-overlay');
 const confirmCancel = document.getElementById('confirm-overlay-cancel');
 const confirmOk = document.getElementById('confirm-overlay-ok');
+const mediaViewer = document.getElementById('media-viewer');
+const stickerPanel = document.getElementById('msg-sticker-panel');
 const actionSheet = document.getElementById('action-sheet');
 const phoneLayout = matchMedia('(max-width:859px)');
 
+const msgConversationHidden = () => document.getElementById('msg-conversation').hidden;
 const messenger = () => !messengerShell.hidden && callScreen.hidden;
 // topmost first
 const LAYERS = [
   { open: () => !confirmOverlay.hidden, close: () => (confirmCancel.hidden ? confirmOk : confirmCancel).click() },
   { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
+  { open: () => !mediaViewer.hidden, close: () => mediaViewer.click() },
+  cameraLayer,
+  postLayer,
   kidLayer,
   { open: () => !practiceScreen.hidden, close: () => practiceDoneBtn.click() },
   { open: () => !callScreen.hidden && !filterMenu.hidden, close: closeFilterMenu },
   { open: () => messenger() && !msgMenu.hidden, close: () => { msgMenu.hidden = true; } },
+  { open: () => messenger() && !msgConversationHidden() && !stickerPanel.hidden, close: () => { stickerPanel.hidden = true; } },
   { open: () => messenger() && phoneLayout.matches && messengerShell.dataset.conversationOpen === '1', close: () => msgBackBtn.click() },
   { open: () => messenger() && tabRequests.classList.contains('active'), close: () => tabChats.click() },
 ];
@@ -56,7 +65,7 @@ function setupNavigation() {
     });
   }
   const watch = new MutationObserver(sync);
-  for (const el of [confirmOverlay, actionSheet, document.getElementById('kid-stage'), practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
+  for (const el of [confirmOverlay, actionSheet, document.getElementById('kid-stage'), document.getElementById('kid-post'), document.getElementById('chat-camera'), mediaViewer, stickerPanel, practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
     watch.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'data-conversation-open'] });
   }
   phoneLayout.addEventListener('change', sync);

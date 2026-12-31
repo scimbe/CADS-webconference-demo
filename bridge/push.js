@@ -63,9 +63,9 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
     return found;
   }
 
-  function register(email, { token, key, holderPub, passId }) {
+  function register(email, { token, key, holderPub, passId, app }) {
     drop(token); // one app install belongs to whoever signed in on it last
-    const list = [...(devices.get(email) || []), { token, key, holderPub, passId, updatedAt: Date.now() }];
+    const list = [...(devices.get(email) || []), { token, key, holderPub, passId, app, updatedAt: Date.now() }];
     devices.set(email, list.slice(-MAX_DEVICES_PER_EMAIL));
     persist();
   }

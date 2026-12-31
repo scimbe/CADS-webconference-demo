@@ -29,9 +29,16 @@ COPY call-session.js /srv/call-session.js
 COPY call-controls.js /srv/call-controls.js
 COPY call-channel.js /srv/call-channel.js
 COPY call-webrtc.js /srv/call-webrtc.js
+COPY call-health.js /srv/call-health.js
+COPY missed-calls.js /srv/missed-calls.js
+COPY reports.js /srv/reports.js
 COPY ice-watchdog.js /srv/ice-watchdog.js
 COPY practice-mode.js /srv/practice-mode.js
 COPY native-app.js /srv/native-app.js
+COPY mailbox.js /srv/mailbox.js
+COPY stickers.js /srv/stickers.js
+COPY chat-camera.js /srv/chat-camera.js
+COPY kid-post.js /srv/kid-post.js
 COPY navigation.js /srv/navigation.js
 COPY touch.js /srv/touch.js
 COPY kid.js /srv/kid.js

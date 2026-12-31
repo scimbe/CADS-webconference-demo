@@ -17,6 +17,10 @@ import {
 } from './ui-dom.js';
 import { blockedEmails, myContacts, myNames, api, refreshContacts } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
+import { stickerNode } from './stickers.js';
+import { inFamilyApp, canSave, saveToDevice } from './native-app.js';
+import { missedSeen } from './missed-calls.js';
+import { report } from './reports.js';
 
 function formatMsgTime(ts) {
   const d = new Date(ts);
@@ -112,6 +116,7 @@ async function openConversation(email) {
   const myGeneration = ++conversationGeneration;
   currentConversationEmail = email;
   ensureLiveUpdatesRegistered();
+  missedSeen(email);
   dialEmailInput.value = email; // dial-form's existing submit handler reads this as the call target
   msgConvPlaceholder.hidden = true;
   msgConversation.hidden = false;
@@ -159,6 +164,63 @@ async function openConversation(email) {
 // navigates to or renders the blob at all -- safe regardless of content,
 // same as any other unrecognized file type already was.
 const SAFE_INLINE_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif', 'image/x-icon']);
+const SAFE_INLINE_VIDEO_MIME_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/3gpp']);
+const mediaViewer = document.getElementById('media-viewer');
+let viewerUrl = null;
+// A tap on a picture closes it; a film needs its taps for its own controls.
+mediaViewer.onclick = (ev) => {
+  if (ev.target.closest('video,.media-note')) return;
+  mediaViewer.querySelector('video')?.pause();
+  mediaViewer.hidden = true;
+  mediaViewer.replaceChildren();
+  if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+  viewerUrl = null;
+};
+// Large and playing at once. It has its own address for the film: the chat behind it may be drawn anew meanwhile.
+function viewVideo(blob, name) {
+  if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+  viewerUrl = URL.createObjectURL(blob);
+  const video = document.createElement('video');
+  video.controls = video.playsInline = video.autoplay = true;
+  video.setAttribute('aria-label', name);
+  video.onerror = () => {
+    if (!video.isConnected) return; // closed meanwhile
+    report('video', `cannot be played: ${video.error?.code} ${video.error?.message || ''}, ${blob.type}, ${blob.size} bytes`);
+    const note = document.createElement('div');
+    note.className = 'media-note';
+    note.textContent = '⚠ This device cannot play the video here.';
+    if (canSave()) note.append(saveButtonFor(blob, name));
+    video.replaceWith(note);
+  };
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'media-close';
+  close.textContent = '✕';
+  close.setAttribute('aria-label', 'Close');
+  video.src = viewerUrl;
+  mediaViewer.replaceChildren(video, close);
+  mediaViewer.hidden = false;
+}
+function saveButtonFor(blob, name) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'chat-file-load chat-file-save';
+  button.textContent = '💾 Save on this device';
+  button.onclick = async () => {
+    button.disabled = true;
+    const ok = await saveToDevice(blob, name);
+    button.textContent = ok ? '✓ Saved' : '⚠ Could not be saved';
+    button.disabled = ok;
+  };
+  return button;
+}
+function viewImage(url, name) {
+  const img = document.createElement('img');
+  img.src = url;
+  img.alt = name;
+  mediaViewer.replaceChildren(img);
+  mediaViewer.hidden = false;
+}
 function formatFileSize(bytes) {
   if (bytes == null) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -187,7 +249,7 @@ function appendDayLine(ts) {
     : new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
   convMessages.appendChild(line);
 }
-function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob }) {
+function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load }) {
   // Robustness audit finding (round 3 spot-check, not yet live-reproduced --
   // needs a message to arrive via background chat delivery (chat-glue.js's
   // backgroundChatSession, the only caller of this function outside this
@@ -225,13 +287,16 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
     // full-size in a new tab, same pattern any real messenger uses);
     // anything else renders as a filename + size + download link -- no
     // in-page preview attempted for arbitrary file types.
+    const fill = (blob) => {
     const url = URL.createObjectURL(blob);
     convBlobUrls.push(url); // #59 -- revoked by revokeConvBlobUrls() on the next render or conversation close
+    body.replaceChildren();
     if (SAFE_INLINE_IMAGE_MIME_TYPES.has(fileMimeType || '')) {
       const link = document.createElement('a');
       link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
+      if (inFamilyApp) link.onclick = (ev) => { ev.preventDefault(); viewImage(url, fileName || 'image'); }; // it has no tabs
       const img = document.createElement('img');
       img.src = url;
       img.alt = fileName || 'image';
@@ -248,10 +313,56 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
       size.className = 'chat-file-size';
       size.textContent = formatFileSize(fileSize);
       body.append(link, size);
+      if (inFamilyApp) link.onclick = (ev) => { ev.preventDefault(); body.append(saveButton); saveButton.click(); }; // a WebView downloads nothing itself
+    }
+    const saveButton = saveButtonFor(blob, fileName);
+    if (canSave()) body.append(saveButton);
+    };
+    // Big ones are decrypted when somebody wants to see them: a picture once it is on the screen, the rest on a tap.
+    if (SAFE_INLINE_VIDEO_MIME_TYPES.has(fileMimeType || '')) {
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'chat-video';
+      play.setAttribute('aria-label', `Play video ${fileName || ''}`);
+      const label = document.createElement('span');
+      const ready = `Video · ${formatFileSize(fileSize)}`;
+      label.textContent = ready;
+      play.append(label);
+      const mine = conversationGeneration;
+      play.onclick = async () => {
+        play.disabled = true;
+        label.textContent = 'Loading…';
+        const film = blob || await load().catch((e) => { report('video', `not readable: ${e?.message || e}, ${fileSize} bytes`); return null; });
+        play.disabled = false;
+        label.textContent = film ? ready : '⚠ Could not be opened -- tap to try again';
+        if (!film || mine !== conversationGeneration) return;
+        viewVideo(film, fileName || 'video');
+        if (canSave() && !body.querySelector('.chat-file-save')) body.append(saveButtonFor(film, fileName));
+      };
+      body.append(play);
+    } else if (blob) fill(blob);
+    else {
+      const show = document.createElement('button');
+      show.type = 'button';
+      show.className = 'chat-file-load';
+      show.textContent = `${fileMimeType?.startsWith('image/') ? '🖼' : '📎'} ${fileName || 'file'} (${formatFileSize(fileSize)})`;
+      const mine = conversationGeneration;
+      show.onclick = async () => {
+        show.disabled = true;
+        const loaded = await load().catch(() => null);
+        if (mine !== conversationGeneration) return;
+        if (loaded) fill(loaded); else body.textContent = '⚠ this message could not be decrypted';
+      };
+      body.append(show);
+      if (SAFE_INLINE_IMAGE_MIME_TYPES.has(fileMimeType || '')) {
+        const seen = new IntersectionObserver(([e]) => { if (e.isIntersecting) { seen.disconnect(); show.click(); } });
+        seen.observe(show);
+      }
     }
   } else {
+    const sticker = stickerNode(text);
     body.className = 'text';
-    body.textContent = text;
+    if (sticker) { div.classList.add('has-sticker'); body.append(sticker); } else body.textContent = text;
   }
   const meta = document.createElement('div');
   meta.className = 'meta';

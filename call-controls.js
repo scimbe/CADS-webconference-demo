@@ -14,12 +14,13 @@
 // here, comments included, is unchanged from app.js's own copy; only the
 // import list changed to match what actually lives here now.
 
+import { callStarted, callEnded } from './reports.js';
 import {
   btnHangup, btnMic, btnCam, btnSwitchCamera, btnVideoFilters, filterMenu,
-  callScreen, offlineBanner, setCtlLabel, setStatus,
+  callScreen, offlineBanner, setCtlLabel, setStatus, connectingBanner, connectingBannerText,
 } from './ui-dom.js';
 import { switchCamera } from './camera.js';
-import { leaveKidScreen } from './native-app.js';
+import { leaveKidScreen, reportCallOver } from './native-app.js';
 import { kidMode } from './kid-store.js';
 import { toggleFilterMenu, closeFilterMenu, stopVideoFilterCompositor } from './video-filters.js';
 
@@ -85,9 +86,16 @@ window.addEventListener('offline', updateOfflineIndicator);
 window.addEventListener('online', updateOfflineIndicator);
 updateOfflineIndicator(); // covers already being offline at the moment this script runs
 
+// Of this page's call, also across the switch to the direct channel: whoever is muted there stays muted.
+let micOn = true;
+let camOn = true;
+let activeMedia = null;
 function setupControls(media, onHangup) {
-  let micOn = true;
-  let camOn = true;
+  activeMedia = media;
+  if (media.kind === 'media') {
+    for (const t of media.stream.getAudioTracks()) t.enabled = micOn;
+    for (const t of media.stream.getVideoTracks()) t.enabled = camOn;
+  }
   // CADS-webconference-demo#67: property assignment, not addEventListener --
   // a webrtc->channel transport fallback mid-call (attemptChannelFallback)
   // calls runChannelMediaCall, which calls this a SECOND time for the same
@@ -105,11 +113,9 @@ function setupControls(media, onHangup) {
   // left a real gap open in the OTHER direction -- the window between
   // attemptChannelFallback starting the handoff and THIS function's own
   // (re-)registration below, during which the old transport's now-unsafe
-  // onHangup was still the only one wired up. attemptChannelFallback now
-  // disables btnHangup for exactly that window; re-enabling it here is a
-  // harmless no-op for the normal single-call path (never disabled to
-  // begin with) and the actual fix for the fallback path.
-  btnHangup.disabled = false;
+  // onHangup was still the only one wired up. attemptChannelFallback gives
+  // btnHangup its own handler for exactly that window, replaced below.
+  callStarted();
   btnMic.onclick = () => {
     if (media.kind !== 'media') return;
     micOn = !micOn;
@@ -169,6 +175,12 @@ function setupControls(media, onHangup) {
 // reloads into a clean setup screen, after a short pause so the "you hung
 // up"/"peer hung up" status is actually visible first.
 function returnToDialerAfterHangup(delayMs = 1200) {
+  callEnded();
+  reportCallOver();
+  // Loading the start page can take long without a network. Camera and microphone are off at once, and it shows.
+  if (activeMedia?.kind === 'media') for (const t of activeMedia.stream.getTracks()) t.stop();
+  connectingBannerText.textContent = 'Call ended';
+  connectingBanner.hidden = false;
   // CADS-webconference-demo#38 (finding 6): every termination path (local
   // hangup, peer bye, peer-loss, bad frame) funnels through here -- the
   // single choke point to clear activeCallBye so a later pagehide never

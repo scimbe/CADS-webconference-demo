@@ -15,6 +15,7 @@ import { getActiveSession } from './call-session.js';
 import { createFilterPicker } from './filters/picker.js';
 import { createKidPicker } from './filters/kid-picker.js';
 import { kidMode } from './kid-store.js';
+import { reportFilters } from './reports.js';
 
 // Being offline once must not block a later retry. Browsers remember a failed import until the page is reloaded, also that
 // of a file deep inside. So plain requests for the whole tree go first: they fail without that memory.
@@ -64,6 +65,9 @@ function createEngine(FilterEngine) {
     video: sourceVideo,
     onStatus: (what, detail) => {
       log(`video filters: ${what}${detail?.message ? ` (${detail.message})` : detail !== undefined ? ` ${detail}` : ''}`);
+      if (['filter-error', 'vision-dead', 'no-webgl'].includes(what) || (what === 'vision' && /NOT found|found nobody/.test(detail.message))) {
+        reportFilters(`${what}: ${detail?.message ?? ''}`);
+      }
       if (what === 'filter-error') {
         failed = { id: engine.def.id, why: 'unsupported' };
         syncPickers();
@@ -74,7 +78,31 @@ function createEngine(FilterEngine) {
   return { engine, sourceVideo };
 }
 
+// Face filters show nothing while nobody is found, which looks like a broken filter. The log and the reports get the
+// figures that tell the reasons apart, and kids' mode shows a sign (kid.css).
+const FIRST_LOOK_S = 8, LOOK_EVERY_S = 60, NO_FACE_S = 4;
+let watching = 0;
+function watchEngine(engine) {
+  let seconds = 0, alone = 0, everSeen = 0, filter = null;
+  clearInterval(watching);
+  watching = setInterval(() => {
+    const s = engine.stats;
+    if (s.filter !== filter) { filter = s.filter; seconds = alone = everSeen = 0; }
+    seconds++;
+    if (s.faces) everSeen++;
+    alone = !engine.def?.needs?.face || s.faces ? 0 : alone + 1;
+    document.documentElement.classList.toggle('no-face', alone >= NO_FACE_S);
+    if (seconds !== FIRST_LOOK_S && seconds % LOOK_EVERY_S) return;
+    const figures = `${s.filter}: faces now ${s.faces}, seen in ${everSeen} of ${seconds} s, detector ${JSON.stringify(s.delegate)} ${Math.round(s.detectMs ?? -1)} ms, `
+      + `${s.detections} detections, draw errors ${s.drawErrors}, context lost ${s.contextLost}, detector failures ${s.visionFailures}, ${Math.round(s.fps ?? -1)} fps`;
+    log(`video filters: ${figures}`);
+    if (seconds === FIRST_LOOK_S && ((engine.def?.needs?.face && !everSeen) || s.drawErrors)) reportFilters(figures);
+  }, 1000);
+}
+
 function discard({ engine, sourceVideo }) {
+  clearInterval(watching);
+  document.documentElement.classList.remove('no-face');
   engine.dispose();
   sourceVideo.pause();
   sourceVideo.srcObject = null;
@@ -95,6 +123,7 @@ function goLive(media, parts, style) {
   const rawTrack = media.stream.getVideoTracks()[0];
   if (parts.sourceVideo.srcObject?.getVideoTracks()[0] !== rawTrack) setSource(parts.sourceVideo, rawTrack);
   parts.engine.start();
+  watchEngine(parts.engine);
   const filteredTrack = parts.engine.canvas.captureStream(30).getVideoTracks()[0];
   // "Camera off" is the track's enabled flag. It must survive the swap, and the camera itself has to keep running
   // underneath so that "camera on" works again.
@@ -163,6 +192,7 @@ function reportFailure(e, id) {
   if (failed.why === 'unsupported') addChatMessage('this video filter does not work on this device', 'system');
   else {
     log(`video filters unavailable: ${e?.message || e}`);
+    reportFilters(`unavailable: ${e?.message || e}`);
     addChatMessage('video filters failed to load -- continuing without them', 'system');
   }
 }

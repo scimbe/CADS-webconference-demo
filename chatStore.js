@@ -47,6 +47,9 @@ const STORE = 'messages';
 // a single chat frame at 65535 bytes, see app.js) is a worst case of
 // ~128MB for one fully-flooded conversation -- generous for legitimate use
 // (thousands of real messages), bounded against a flood.
+// Files are stored as a Blob: reading a conversation then does not pull every video into memory. Larger ones are also
+// decrypted only on demand (load()) and not copied to the own other devices -- those get them from the sender themselves.
+const BIG_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGES_PER_CONVERSATION = 2000;
 
 // Deliberately NOT sorted. IndexedDB (DB_NAME below) is one shared,
@@ -316,6 +319,12 @@ export class ChatStore {
   // AES-GCM has no meaningful size ceiling for a single-shot browser
   // encrypt/decrypt at the sizes this app's own attachment cap allows
   // (tens of MB) -- no streaming/chunked-encryption scheme needed.
+  async _encryptFile(bytes, aad) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, await this.keyPromise, bytes);
+    return { iv: Array.from(iv), ciphertext: new Blob([ciphertext]) };
+  }
+
   async _encryptBytes(bytes, aad) {
     const key = await this.keyPromise;
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -334,7 +343,7 @@ export class ChatStore {
   async _decryptBytes(iv, ciphertext, record) {
     const key = await this.keyPromise;
     const ivBytes = new Uint8Array(iv);
-    const ctBytes = new Uint8Array(ciphertext);
+    const ctBytes = new Uint8Array(ciphertext instanceof Blob ? await ciphertext.arrayBuffer() : ciphertext);
     if (record) {
       try {
         return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBytes, additionalData: this._buildAad(record) }, key, ctBytes));
@@ -427,7 +436,7 @@ export class ChatStore {
   // Enforced here (not just capped in history()'s read path) so the DB
   // itself never grows past the cap regardless of how a caller later reads
   // it.
-  async record({ peerEmail, from, text, seq, received = false, pending = false, kind = 'text', fileName, fileMimeType, fileSize, fileBytes }) {
+  async record({ peerEmail, from, text, seq, received = false, pending = false, kind = 'text', fileName, fileMimeType, fileSize, fileBytes, ts = Date.now() }) {
     if (received) this.clock.observe(seq);
     const conversation = conversationKey(this.identity.email, peerEmail);
     const db = await this._getDb();
@@ -474,13 +483,13 @@ export class ChatStore {
     // is what keeps it inside one transaction.
     const aadRecord = { conversation, peerEmail: peerEmail.toLowerCase(), from, seq, kind, fileName, fileMimeType, fileSize };
     const aad = this._buildAad(aadRecord);
-    const { iv, ciphertext } = kind === 'file' ? await this._encryptBytes(fileBytes, aad) : await this._encrypt(text, aad);
+    const { iv, ciphertext } = kind === 'file' ? await this._encryptFile(fileBytes, aad) : await this._encrypt(text, aad);
     const record = {
       conversation,
       peerEmail: peerEmail.toLowerCase(),
       seq,
       from, // 'me' | 'peer'
-      ts: Date.now(),
+      ts,
       pending,
       kind,
       iv,
@@ -599,6 +608,12 @@ export class ChatStore {
     return Promise.all(
       records.map(async (r) => {
         try {
+          if (r.kind === 'file' && r.fileSize > BIG_FILE_BYTES) {
+            return {
+              peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: !!r.pending, kind: 'file',
+              fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, load: async () => (await this._decodeRecord(r)).blob,
+            };
+          }
           return await this._decodeRecord(r);
         } catch {
           return { peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: false, kind: r.kind || 'text', text: '', corrupted: true };
@@ -653,10 +668,8 @@ export class ChatStore {
     for (const r of records) {
       if (r.from !== 'me' || !r.pending) continue;
       try {
-        // CADS-webconference-demo#50: a file item needs raw bytes to chunk
-        // and send over the wire, not the Blob _decodeRecord wraps them in
-        // for display -- decrypted directly here instead of going through
-        // that helper.
+        // CADS-webconference-demo#50: a file item is sent as raw bytes. load() decrypts them when its turn comes: this
+        // runs every few seconds while the other side cannot be reached.
         // CADS-webconference-demo#77-adjacent fix: neither branch here
         // passed the row (and therefore no AAD) to the decrypt calls below
         // -- since #74, every record() write binds a real AAD into the GCM
@@ -666,8 +679,7 @@ export class ChatStore {
         // stuck pending forever instead of surfacing why). Passing `r` now,
         // same as _decodeRecord already does.
         if (r.kind === 'file') {
-          const fileBytes = await this._decryptBytes(r.iv, r.ciphertext, r);
-          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'file', fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, fileBytes });
+          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'file', fileName: r.fileName, fileMimeType: r.fileMimeType, fileSize: r.fileSize, load: () => this._decryptBytes(r.iv, r.ciphertext, r) });
         } else {
           out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'text', text: await this._decrypt(r.iv, r.ciphertext, r) });
         }
@@ -733,7 +745,9 @@ export class ChatStore {
   // it, regardless of what seq it carries or when it becomes non-pending.
   async rowsSince(peerEmail, sinceId) {
     const records = await this._recordsForConversation(peerEmail);
-    return records.filter((r) => r.id > (sinceId || 0) && !r.pending);
+    const rows = records.filter((r) => r.id > (sinceId || 0) && !r.pending && !(r.kind === 'file' && r.fileSize > BIG_FILE_BYTES));
+    return Promise.all(rows.map(async (r) => (r.ciphertext instanceof Blob
+      ? { ...r, ciphertext: Array.from(new Uint8Array(await r.ciphertext.arrayBuffer())) } : r)));
   }
 
   // CADS-webconference-demo#87/#88: writes a row that arrived ALREADY

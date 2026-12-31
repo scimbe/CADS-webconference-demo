@@ -54,20 +54,25 @@ function warmupPicture() {
 }
 
 // Computers without a usable graphics card emulate WebGL. Compiling the models for that takes many seconds.
-function softwareGl() {
+function gpuName() {
   try {
     const c = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : document.createElement('canvas');
     const gl = c.getContext('webgl2');
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const name = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /swiftshader|llvmpipe|softpipe|basic render|software/i.test(name);
-  } catch { return false; }
+    return name;
+  } catch { return ''; }
 }
+const EMULATED = /swiftshader|llvmpipe|softpipe|basic render|software/i;
 
 // One frame of the event loop: detections for the running filter get their turn while the next model is prepared.
 const breathe = () => new Promise((r) => setTimeout(r));
 const MAX_GPU_LOSSES = 2;
+// Some phone GPUs calculate wrongly without any error: the detector runs and never finds a face. The drawn face shows
+// that at the start. In case it does not, the CPU looks at the same camera pictures for a while when nobody is found.
+const EMPTY_BEFORE_DOUBT = 25;
+const DOUBT_PICTURES = 20;
 
 export class VisionCore {
   // onBuild(true | false): a model is being prepared, which may take many seconds.
@@ -82,14 +87,24 @@ export class VisionCore {
     this.lastTs = 0;
     this.prevMask = null;
     this.closed = false;
+    this.notes = [];       // what was measured and decided, for the log and the error reports
+    this.empty = 0;        // GPU detections in a row without a face
+    this.doubt = null;     // {task, left}: the CPU detector looking at the same pictures
+    this.doubted = false;
   }
 
   async load(needs, delegate = 'GPU', models = {}) {
     Object.assign(this.models, models);
-    if (delegate === 'GPU' && (this.software ??= softwareGl())) delegate = 'CPU';
+    if (delegate === 'GPU' && (this.software ??= this.#emulated())) delegate = 'CPU';
     for (const kind of ['face', 'mask']) {
       if (needs[kind] && !this.tasks[kind]) await this.#create(kind, delegate);
     }
+  }
+
+  #emulated() {
+    const name = gpuName();
+    this.notes.push(`graphics: ${name || 'none'}`);
+    return EMULATED.test(name);
   }
 
   // The MediaPipe loader hands its module over in a global variable, so only one task may be made at a time.
@@ -120,8 +135,10 @@ export class VisionCore {
       this.tasks[kind] = task;
       this.lost[kind] = false;
       this.delegate[kind] = delegate;
-      const ms = await this.#warmUp(kind);
-      if (delegate === 'GPU' && this.delegate[kind] === 'GPU' && ms > GPU_FINE_MS) await this.#tryCpu(kind, ms);
+      const first = await this.#warmUp(kind);
+      this.notes.push(`${kind} on ${this.delegate[kind]}: ${Math.round(first.ms)} ms${kind === 'face' ? `, test face ${first.seen ? 'found' : 'NOT found'}` : ''}`);
+      const blind = kind === 'face' && !first.seen;
+      if (delegate === 'GPU' && this.delegate[kind] === 'GPU' && (blind || first.ms > GPU_FINE_MS)) await this.#tryCpu(kind, first);
       if (kind === 'mask') this.prevMask = null;
     } finally { this.onBuild(false); }
   }
@@ -130,18 +147,28 @@ export class VisionCore {
   async #warmUp(kind) {
     this.warm ??= warmupPicture();
     const ms = [];
-    for (let i = 0; i < 5; i++) { ms.push((await this.run(this.warm, { [kind]: true })).ms[kind]); await breathe(); }
-    return Math.min(...ms.slice(2));
+    let seen = false;
+    for (let i = 0; i < 5; i++) {
+      const r = await this.run(this.warm, { [kind]: true }, true);
+      ms.push(r.ms[kind]);
+      seen ||= !!r.faces?.length;
+      await breathe();
+    }
+    return { ms: Math.min(...ms.slice(2)), seen };
   }
 
-  async #tryCpu(kind, gpuMs) {
+  async #tryCpu(kind, onGpu) {
     const gpu = this.tasks[kind];
     let cpu = null;
     try {
       cpu = await this.#make(kind, 'CPU');
       this.tasks[kind] = cpu;
       this.delegate[kind] = 'CPU';
-      if (await this.#warmUp(kind) < gpuMs) { gpu.close(); return; }
+      const onCpu = await this.#warmUp(kind);
+      // Finding the face counts more than speed.
+      const better = kind === 'face' && onCpu.seen !== onGpu.seen ? onCpu.seen : onCpu.ms < onGpu.ms;
+      this.notes.push(`${kind} on CPU: ${Math.round(onCpu.ms)} ms${kind === 'face' ? `, test face ${onCpu.seen ? 'found' : 'NOT found'}` : ''} -> ${better ? 'CPU' : 'GPU'}`);
+      if (better) { gpu.close(); return; }
     } catch { /* stay on the GPU */ }
     try { cpu?.close(); } catch { /* already gone */ }
     this.tasks[kind] = gpu;
@@ -155,7 +182,40 @@ export class VisionCore {
     await this.#create(kind, delegate);
   }
 
-  async run(image, needs) {
+  async #doubtGpu(image, ts, found) {
+    if (found) { this.empty = 0; this.#endDoubt(); return null; }
+    if (this.doubted) return null;
+    if (!this.doubt) {
+      if (++this.empty < EMPTY_BEFORE_DOUBT) return null;
+      this.onBuild(true);
+      try { this.doubt = { task: await this.#make('face', 'CPU'), left: DOUBT_PICTURES }; } catch { this.doubted = true; } finally { this.onBuild(false); }
+      if (this.closed) this.#endDoubt();
+      return null; // `image` is old by now
+    }
+    const faces = this.#face(image, ts, this.doubt.task);
+    if (faces.length) {
+      const gpu = this.tasks.face;
+      this.tasks.face = this.doubt.task;
+      this.delegate.face = 'CPU';
+      this.doubt = null;
+      this.doubted = true;
+      try { gpu.close(); } catch { /* broken anyway */ }
+      this.notes.push('GPU found nobody, CPU did in the same picture -> CPU');
+      return faces;
+    }
+    if (--this.doubt.left <= 0) this.#endDoubt();
+    return null;
+  }
+
+  // Nobody there for both of them, or the GPU is fine.
+  #endDoubt() {
+    if (!this.doubt) return;
+    try { this.doubt.task.close(); } catch { /* already gone */ }
+    this.doubt = null;
+    this.doubted = true;
+  }
+
+  async run(image, needs, test = false) {
     const ts = this.lastTs = Math.max(this.lastTs + 1, Math.round(performance.now()));
     const out = { faces: null, mask: null, ms: {} };
     for (const kind of ['face', 'mask']) {
@@ -165,6 +225,7 @@ export class VisionCore {
       try {
         if (this.lost[kind]) throw new Error('detector context lost');
         step();
+        if (kind === 'face' && !test && this.delegate.face === 'GPU') out.faces = await this.#doubtGpu(image, ts, out.faces.length > 0) ?? out.faces;
       } catch (e) {
         const lost = this.lost[kind];
         if (!lost && this.delegate[kind] !== 'GPU') throw e;
@@ -175,11 +236,12 @@ export class VisionCore {
       out.ms[kind] = performance.now() - t0;
     }
     out.delegate = { ...this.delegate };
+    if (!test && this.notes.length) out.notes = this.notes.splice(0);
     return out;
   }
 
-  #face(image, ts) {
-    const r = this.tasks.face.detectForVideo(image, ts);
+  #face(image, ts, task = this.tasks.face) {
+    const r = task.detectForVideo(image, ts);
     return r.faceLandmarks.map((lm, f) => {
       const points = new Float32Array(478 * 3);
       for (let i = 0; i < lm.length && i < 478; i++) {
@@ -215,6 +277,7 @@ export class VisionCore {
 
   close() {
     this.closed = true;
+    this.#endDoubt();
     for (const t of Object.values(this.tasks)) { try { t?.close(); } catch { /* already gone */ } }
     this.tasks = {};
     this.models = {};

@@ -18,8 +18,12 @@ import {
   chatInput, chatSend, chatForm, remoteEmpty, log, addChatMessage, notifyIfHidden, playMessageSound,
 } from './ui-dom.js';
 import { currentConversationEmail, appendConvMessage, markConvMessageDelivered } from './messenger-ui.js';
-import { api, refreshContacts, pollCallStatus, blockedEmails } from './contacts.js';
+import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests } from './contacts.js';
+import { kidMode } from './kid-store.js';
+import { inFamilyApp, saveToDevice } from './native-app.js';
+import { postArrived } from './kid-post.js';
 import { isValidSeq } from './chatStore.js';
+import { sendMail, receiveMail } from './mailbox.js';
 
 // CADS-webconference-demo#21: markDelivered() used to run immediately after
 // send(), with nothing confirming the peer actually got the frame -- a
@@ -86,6 +90,7 @@ async function flushOutbox(chatStore, peerEmail, send, ackWaiter, onDelivered, s
   if (!chatStore || !peerEmail) return;
   const outbox = await chatStore.pendingOutbox(peerEmail);
   for (const m of outbox) {
+    if (m.kind === 'file' && m.fileSize > MAX_FILE_BYTES) continue; // the other side refuses it here; only the mailbox takes it
     if (m.kind === 'file' && !sendFile) continue; // this transport can't send files -- leave it pending for a transport that can
     // CADS-webconference-demo#43 (finding 3): only ackWaiter.wait() was
     // wrapped -- send() itself could throw synchronously (e.g. a data
@@ -198,11 +203,12 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
     }
   }
   const sendFile = async (m) => {
-    deadline = Math.max(deadline, Date.now() + fileTransferWindowMs(m.fileBytes.length));
+    const fileBytes = await m.load();
+    deadline = Math.max(deadline, Date.now() + fileTransferWindowMs(fileBytes.length));
     sendTagged(TAG_FILE_INIT, new TextEncoder().encode(JSON.stringify({ seq: m.seq, name: m.fileName, mimeType: m.fileMimeType, size: m.fileSize })));
-    for (let off = 0; off < m.fileBytes.length; off += FILE_CHUNK_BYTES) {
+    for (let off = 0; off < fileBytes.length; off += FILE_CHUNK_BYTES) {
       await waitForDrain();
-      sendTagged(TAG_FILE_CHUNK, m.fileBytes.subarray(off, off + FILE_CHUNK_BYTES));
+      sendTagged(TAG_FILE_CHUNK, fileBytes.subarray(off, off + FILE_CHUNK_BYTES));
     }
   };
   const ackWaiter = createAckWaiter();
@@ -326,6 +332,8 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
           if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage(recorded);
           refreshContacts();
           notifyIfHidden(peerEmail, `📎 ${name || 'Sent a file'}`); // CADS-webconference-demo#55/#56
+          postArrived();
+          keepInGallery(name, mimeType, fileBytes);
           playMessageSound();
         }
         continue;
@@ -359,6 +367,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         send(JSON.stringify({ ack: seq })); // CADS-webconference-demo#21 -- see createAckWaiter's comment
         if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage({ from: 'peer', text, pending: false });
         refreshContacts(); // updates the list-pane preview text
+        postArrived();
         notifyIfHidden(peerEmail, text); // CADS-webconference-demo#55/#56
         playMessageSound();
       }
@@ -382,6 +391,79 @@ const deliveryInFlight = new Set();
 // back online without needing another explicit action. No-ops quietly if
 // there's nothing queued or the peer isn't online -- this is a background
 // sweep, not a user-facing action, so it never surfaces its own errors.
+// False if this has to go the direct way.
+async function deliverByMail(identity, email, outbox) {
+  for (const m of outbox) {
+    try {
+      await sendMail(identity, email, m.kind === 'file'
+        ? { seq: m.seq, blob: new Blob([await m.load()]), name: m.fileName, mime: m.fileMimeType } : { seq: m.seq, text: m.text });
+    } catch (e) {
+      if (e.noMailbox) return false;
+      log(`message to ${email} is not in the mailbox yet: ${e.message || e}`);
+      return true; // stays in the outbox for the next sweep
+    }
+    await dialerChatStore.markDelivered(email, m.seq);
+    if (currentConversationEmail === email) markConvMessageDelivered(m.seq);
+  }
+  refreshContacts();
+  return true;
+}
+
+// Records one message and sends it. content: {text} or {blob, name}. Says whether it has left this device; if not, it
+// goes out by itself later.
+async function sendMessage(identity, peerEmail, { text, blob, name }) {
+  const email = peerEmail.toLowerCase();
+  const seq = await dialerChatStore.nextSeqForSend();
+  const recorded = await dialerChatStore.record({
+    peerEmail: email, from: 'me', seq, pending: true,
+    ...(blob ? { kind: 'file', fileName: name || 'file', fileMimeType: blob.type, fileSize: blob.size, fileBytes: new Uint8Array(await blob.arrayBuffer()) } : { text }),
+  });
+  if (currentConversationEmail === email) appendConvMessage(recorded);
+  refreshContacts();
+  while (deliveryInFlight.has(email)) await new Promise((r) => setTimeout(r, 200)); // that round may have missed this one
+  await tryBackgroundDeliver(identity, email);
+  return !(await dialerChatStore.pendingOutbox(email)).some((m) => m.seq === seq);
+}
+
+// Received pictures and videos also go into the phone's gallery, unless switched off in the settings. Never on a child's tablet.
+const GALLERY_OFF_KEY = 'ct-webconference-gallery-off';
+function keepInGallery(name, mime, bytes) {
+  if (!inFamilyApp || kidMode() || localStorage.getItem(GALLERY_OFF_KEY) === '1') return;
+  if (/^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime || '')) void saveToDevice(new Blob([bytes], { type: mime }), name);
+}
+
+let pickingUp = null;
+let pickUpAgain = false;
+// Fetches what waits in the mailbox. One tab at a time; a call during a round starts another one after it.
+function pickUpMail(identity) {
+  if (pickingUp) { pickUpAgain = true; return pickingUp; }
+  const round = () => receiveMail(identity, (from, m) => keepMail(from.toLowerCase(), m));
+  pickingUp = (navigator.locks ? navigator.locks.request(`ct-webconference-mail:${identity.noisePub}`, round) : round())
+    .catch((e) => log(`mailbox: ${e.message || e}`))
+    .finally(() => {
+      pickingUp = null;
+      if (pickUpAgain) { pickUpAgain = false; pickUpMail(identity); }
+    });
+  return pickingUp;
+}
+async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
+  if (blockedEmails.has(from)) return;
+  if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) { // same rule as for calls (dialer.js showIncoming)
+    if (!pendingRequests.some((r) => r.email === from)) { pendingRequests.push({ email: from }); renderRequests(); }
+    return;
+  }
+  const recorded = await dialerChatStore.record({
+    peerEmail: from, from: 'peer', seq, ts, received: true,
+    ...(bytes ? { kind: 'file', fileName: name, fileMimeType: mime, fileSize: bytes.length, fileBytes: bytes } : { text }),
+  });
+  if (currentConversationEmail === from) appendConvMessage(recorded);
+  refreshContacts();
+  postArrived();
+  if (bytes) keepInGallery(name, mime, bytes);
+  notifyIfHidden(from, bytes ? `📎 ${name || 'Sent a file'}` : text);
+  if (!document.hidden) playMessageSound();
+}
+
 async function tryBackgroundDeliver(identity, peerEmail) {
   const key = peerEmail.toLowerCase();
   if (deliveryInFlight.has(key)) return;
@@ -404,6 +486,10 @@ async function tryBackgroundDeliver(identity, peerEmail) {
   try {
     const outbox = await dialerChatStore.pendingOutbox(peerEmail);
     if (!outbox.length) return;
+    // The mailbox first: it also works while the other side is away. Without one (or for somebody who has not opened
+    // the client since it exists) the message waits here until both are online, as below.
+    if (await deliverByMail(identity, key, outbox)) return;
+    if (outbox.every((m) => m.fileSize > MAX_FILE_BYTES)) return;
     const presence = await api(`/presence?email=${encodeURIComponent(peerEmail)}`);
     if (!presence.online) return;
     await ensureWasmInit();
@@ -608,6 +694,9 @@ let dialerChatStore = null;
 function setDialerChatStore(v) { dialerChatStore = v; }
 
 export {
+  sendMessage,
+  pickUpMail,
+  GALLERY_OFF_KEY,
   createAckWaiter,
   flushOutbox,
   BACKGROUND_CHAT_WINDOW_MS,

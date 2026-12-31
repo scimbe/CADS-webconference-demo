@@ -178,6 +178,85 @@ test('the caller hung up before the page was there: the app is told', async ({ p
   });
 });
 
+// ---- Missed calls, updates, reports
+
+const message = (page, m) => page.evaluate((x) => window.familyApp.onmessage({ data: JSON.stringify(x) }), m);
+
+test('a missed call is marked until somebody opens the chat, also if the app tells it again', async ({ page }) => {
+  await withFamilyApp(page, async ({ state, url, ring, post }) => {
+    await setUpDevice(page, url);
+    await addContact(page, MAMA);
+    await page.evaluate(() => document.getElementById('msg-back-btn').click());
+    const channel = await ring();
+    await expect(page.locator('#incoming-card')).toBeVisible();
+    await post('/api/cancel', { channel }, MAMA);
+    await expect(page.locator('#incoming-card')).toBeHidden();
+    // this stand-in has no socket: the app passes the news on
+    const at = Date.now();
+    await message(page, { type: 'missed', calls: [{ from: MAMA, at }, { from: 'fremd@x.com', at }] });
+    await expect(row(page, MAMA).locator('.msg-row-missed')).toContainText('Missed call');
+    await page.reload();
+    await expect(row(page, MAMA).locator('.msg-row-missed')).toBeVisible();
+    await row(page, MAMA).click();
+    await expect.poll(() => state.sent.some((m) => m.type === 'missed-seen' && m.from === MAMA)).toBe(true);
+    await message(page, { type: 'missed', calls: [{ from: MAMA, at }] });
+    await expect(row(page, MAMA).locator('.msg-row-missed')).toHaveCount(0);
+
+    const calls = page.waitForRequest('**/api/call');
+    await message(page, { type: 'open', what: 'callback', from: MAMA });
+    expect((await calls).postDataJSON().toEmail).toBe(MAMA);
+  });
+});
+
+test('the menu shows the version and looks for an update', async ({ page }) => {
+  await withFamilyApp(page, async ({ state, url }) => {
+    await setUpDevice(page, url);
+    await message(page, { type: 'app', version: '0.6.3', save: true, notify: true });
+    await page.click('#msg-menu-toggle');
+    await expect(page.locator('#app-version')).toHaveText('Familienruf 0.6.3');
+    await expect(page.locator('#app-muted')).toBeHidden();
+    await page.click('#app-update-btn');
+    await expect.poll(() => state.sent.some((m) => m.type === 'check-update')).toBe(true);
+    await message(page, { type: 'update', state: 'current' });
+    await expect(page.locator('#app-update-state')).toContainText('up to date');
+    await expect(page.locator('#app-version')).toBeInViewport();
+    if (process.env.MENU_SHOT) { await page.setViewportSize({ width: 393, height: 780 }); await page.screenshot({ path: process.env.MENU_SHOT }); }
+  });
+});
+
+test('an older app, which does not say its version, gets a download link for the browser', async ({ page }) => {
+  await withFamilyApp(page, async ({ url }) => {
+    await page.route('**/app/latest.json', (r) => r.fulfill({ json: { versionCode: 11, versionName: '0.6.3', file: 'Familienruf-0.6.3.apk' } }));
+    await setUpDevice(page, url);
+    await page.click('#msg-menu-toggle');
+    await expect(page.locator('#app-download')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#app-download')).toHaveAttribute('href', /^http:\/\/.*\/app\/Familienruf-0\.6\.3\.apk$/);
+    await expect(page.locator('#app-update-btn')).toBeHidden();
+    await expect(page.locator('#app-version')).toContainText('older version');
+  });
+});
+
+test('a call that was cut off is reported at the next start, without names', async ({ page }) => {
+  await withFamilyApp(page, async ({ url }) => {
+    await setUpDevice(page, url);
+    const reports = [];
+    await page.route('**/api/report', (r) => { reports.push(r.request().postDataJSON()); return r.fulfill({ json: { ok: true } }); });
+    await page.evaluate(() => {
+      const seen = Date.now() - 60000;
+      localStorage.setItem('ct-webconference-open-call', JSON.stringify({ at: seen - 90000, seen, lines: ['ice failed'] }));
+    });
+    await page.reload();
+    await expect.poll(() => reports.length).toBe(1);
+    expect(reports[0]).toMatchObject({ kind: 'call-cut-off', lines: ['ice failed'] });
+    expect(reports[0].detail).toContain('90 s');
+    await page.evaluate(() => setTimeout(() => { throw new Error('kaputt bei mama@x.com'); }));
+    await expect.poll(() => reports.length).toBe(2);
+    expect(reports[1].kind).toBe('page-error');
+    expect(JSON.stringify(reports[1])).not.toContain('mama@');
+    expect(await page.evaluate(() => localStorage.getItem('ct-webconference-reports'))).toBe('[]');
+  });
+});
+
 // ---- Moving around like in any messenger
 
 const row = (page, email) => page.locator(`#contacts-list li[data-email="${email}"]`);
@@ -362,6 +441,19 @@ test.describe('kids\' mode', () => {
     });
   });
 
+  test('the list of people has a way back, if the app knows it', async ({ page }) => {
+    await withTablet(page, async ({ state }) => {
+      const home = page.getByRole('button', { name: 'Zurück zur Startseite' });
+      await expect(home).toBeHidden();
+      await toPage(page, { type: 'can-go-home' });
+      await shot(page, 'kacheln-zurueck');
+      await home.click();
+      await expect.poll(() => last(state, 'kid-leave')?.home).toBe(true);
+      await page.evaluate(() => document.documentElement.classList.remove('kid'));
+      await expect(home).toBeHidden();
+    });
+  });
+
   test('a call from the home page that nobody can take goes back there', async ({ page }) => {
     await withTablet(page, async ({ state }) => {
       await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
@@ -393,6 +485,19 @@ test.describe('kids\' mode', () => {
         await page.waitForTimeout(1200); // the finished poll must not bring a "nobody there" screen
         await expect(stage(page)).toBeHidden();
       }
+    });
+  });
+
+  test('who called in vain has a mark on the picture; calling back removes it', async ({ page }) => {
+    await withTablet(page, async ({ state }) => {
+      await toPage(page, { type: 'missed', calls: [{ from: MAMA, at: Date.now() }] });
+      const tile = page.locator('.simple-tile[aria-label="Mama anrufen, hat angerufen"]');
+      await expect(tile.locator('.simple-tile-missed')).toHaveText('📞');
+      await shot(page, 'verpasst');
+      await page.route('**/api/call', (r) => r.fulfill({ json: { status: 'offline' } }));
+      await tile.click();
+      await expect.poll(() => state.sent.some((m) => m.type === 'missed-seen')).toBe(true);
+      await expect(page.locator('.simple-tile-missed')).toHaveCount(0);
     });
   });
 

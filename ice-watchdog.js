@@ -55,7 +55,7 @@ async function fetchFallbackConfig(fetchFn, storage, { retryDelayMs = 500 } = {}
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, retryDelayMs));
     try {
-      const r = await fetchFn('/api/media-fallback', { credentials: 'same-origin' });
+      const r = await fetchFn('/api/media-fallback', { credentials: 'same-origin', signal: AbortSignal.timeout(4000) });
       if (r.ok) return resolveFallbackConfig(await r.json(), storage);
       if (r.status < 500) break; // a definite answer (e.g. 401/404): no retry
     } catch (_) {

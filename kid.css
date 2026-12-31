@@ -28,6 +28,9 @@
 .kid-glass{position:relative;flex:1 1 0;min-height:0;width:100%;border-radius:2.4rem;border:.8rem solid #e4a72e;background:#bcdff0;overflow:hidden;
  display:grid;place-items:center}
 .kid-glass video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+/* A face filter is on, but nobody is found: come closer, into the frame. */
+.no-face :is(.kid-glass,.kid #local-tile)::after{content:'🙂';position:absolute;inset:50% auto auto 50%;transform:translate(-50%,-50%);z-index:2;display:grid;place-items:center;width:42%;max-height:80%;aspect-ratio:3/4;border:.4rem dashed #fff6df;border-radius:45%;font-size:min(5rem,14vmin);pointer-events:none}
+.no-face.kid #local-tile::after{font-size:1.6rem;border-width:3px}
 .kid-glass .kid-round{position:absolute;right:1rem;bottom:1rem;width:min(7.5rem,18vmin);font-size:min(3.7rem,9vmin)}
 @media (orientation:landscape){
  .kid-mirror{flex-direction:row;gap:1.6rem}
@@ -40,7 +43,9 @@
 #kid-peer{display:none}
 .kid #call-screen{position:fixed;inset:0;z-index:40;margin:0;padding:0;background:#26344a;overflow:hidden}
 .kid #call-screen[hidden]{display:none}
-.kid #call-screen :is(.call-header>div:first-of-type,h1,.tile-label,.tile-empty,details.tech,.chat-panel,#btn-mic,#btn-cam,#btn-switch-camera,.ctl-label,#connecting-banner){display:none!important} /* one of them has an inline display */
+.kid #call-screen :is(.call-header>div:first-of-type,h1,.tile-label,.tile-empty,details.tech,.chat-panel,#btn-mic,#btn-cam,#btn-switch-camera,.ctl-label,#connecting-banner:not([data-again])){display:none!important} /* one of them has an inline display */
+.kid #call-screen #connecting-banner[data-again]:not([hidden]){position:absolute;inset:1rem auto auto 50%;transform:translateX(-50%);z-index:5;width:auto;margin:0;padding:.8rem 1.4rem;border-radius:99px;background:#fff6df;font-size:0}
+.kid #call-screen #connecting-banner[data-again]::after{content:'📡 …';font-size:2.4rem;line-height:1;color:#26344a}
 .kid #call-screen .call-header{position:absolute;inset:1rem auto auto 1rem;z-index:4;background:none;border:0;padding:0;margin:0}
 .kid #call-screen :is(.call-grid,.call-grid>div,.video-grid){display:block;position:static;margin:0;padding:0}
 .kid #call-screen #remote-tile{position:absolute;inset:0;width:auto;max-width:none;aspect-ratio:auto;border:0;border-radius:0;background:#26344a;z-index:0}
@@ -63,7 +68,80 @@
 .simple-tile img.simple-tile-icon{width:6.5rem;height:6.5rem;border-radius:50%;object-fit:cover}
 .kid #simple-screen{position:fixed;inset:0;overflow:auto;background:#ffe9b8;color:#3b2314;font-family:ui-rounded,Nunito,Roboto,sans-serif}
 .kid #simple-screen h1{color:inherit;font-family:inherit}
+#kid-home-btn{display:none;width:min(7.5rem,18vmin);font-size:min(3.7rem,9vmin)}
+.kid #kid-home-btn:not([hidden]){display:grid}
+.kid .simple-header:has(#kid-home-btn:not([hidden])) h1{margin-right:auto}
 .kid #simple-screen .simple-wrap{max-width:60rem}
 .kid #simple-screen .simple-tile{background:#fff6df;border-color:transparent;color:inherit;min-height:15rem;border-radius:2rem}
 .kid #simple-screen .simple-tile-practice{min-height:8rem}
+.simple-extras{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem}
+.simple-extras .simple-tile-practice{grid-column:auto;padding:.6rem}
+#simple-post-btn[data-news]::after{content:'';position:absolute;top:.8rem;right:.8rem;width:1.4rem;height:1.4rem;border-radius:50%;background:#c8322b}
+#simple-post-btn[data-news] .simple-tile-icon{animation:kid-pulse 1s infinite}
 @media (prefers-reduced-motion:reduce){.kid-pulse *,.kid-filter[data-loading]{animation:none!important}}
+
+/* Stickers, in every view */
+.sticker{display:inline-flex;flex-direction:column;align-items:center;gap:.2rem;font-family:ui-rounded,Nunito,Roboto,sans-serif}
+.sticker-picture{font-size:4.2rem;line-height:1.15;white-space:nowrap}
+.sticker-caption{font-size:1.15rem;font-weight:800;padding:.1rem .7rem;border-radius:1rem;background:#fff6df;color:#3b2314;text-align:center}
+.chat-msg.has-sticker{background:none;border-color:transparent}
+.chat-msg.has-sticker .sticker-picture{animation:sticker-in .5s ease-out}
+@keyframes sticker-in{0%{transform:scale(.3) rotate(-12deg)}60%{transform:scale(1.15) rotate(5deg)}}
+.sticker-tabs{display:flex;gap:.3rem;overflow-x:auto;flex-shrink:0;padding-bottom:.4rem}
+.sticker-tab{flex:1 0 auto;border:0;border-radius:1rem;background:transparent;font-size:1.6rem;line-height:1;padding:.5rem;cursor:pointer;touch-action:manipulation}
+.sticker-tab[aria-pressed="true"]{background:#e4a72e}
+.sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(5rem,1fr));gap:.4rem;overflow-y:auto;overscroll-behavior:contain}
+.sticker-choice{border:0;border-radius:1.2rem;background:transparent;padding:.4rem .1rem;cursor:pointer;touch-action:manipulation;min-width:0;overflow:hidden}
+.sticker-choice:active{transform:scale(.92)}
+.sticker-choice .sticker{max-width:100%}
+.sticker-choice .sticker-picture{font-size:2.4rem;max-width:100%}
+.sticker-choice .sticker-caption{font-size:.72rem;padding:.1rem .4rem}
+.msg-sticker-panel{flex-shrink:0;height:min(19rem,42vh);display:flex;flex-direction:column;padding:.6rem .9rem 0;border-top:1px solid var(--line)}
+.msg-sticker-panel[hidden]{display:none}
+
+/* The camera of the chat, see chat-camera.js. Below the ringing card (100). */
+#chat-camera{position:fixed;inset:0;z-index:80;background:#000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;
+ padding-bottom:env(safe-area-inset-bottom)}
+#chat-camera[hidden]{display:none}
+.chat-camera-view{flex:1 1 0;min-height:0;width:100%;object-fit:contain}
+.chat-camera-view.mirrored{transform:scaleX(-1)}
+.chat-camera-note{flex:1;display:grid;place-items:center;margin:0;padding:1.5rem;color:#fff;font-size:1.1rem;text-align:center}
+.chat-camera-time{position:absolute;top:calc(1rem + env(safe-area-inset-top));padding:.3rem .9rem;border-radius:99px;background:rgba(0,0,0,.6);font-variant-numeric:tabular-nums}
+.chat-camera-bar{flex-shrink:0;display:flex;align-items:center;justify-content:center;gap:1.1rem;padding:1rem}
+.chat-camera-btn{width:3.6rem;height:3.6rem;border:0;border-radius:50%;background:#333;color:#fff;font-size:1.5rem;line-height:1;cursor:pointer;touch-action:manipulation}
+.chat-camera-btn.main{width:4.8rem;height:4.8rem;background:var(--accent2);color:#08211d;font-size:2rem}
+.chat-camera-btn:disabled{opacity:.5}
+
+/* Sending and receiving without a chat, see kid-post.js */
+#kid-post{overflow:hidden}
+#kid-post .sticker-box{flex:1 1 0;min-height:0;width:min(60rem,100%);display:flex;flex-direction:column}
+#kid-post .sticker-tab{font-size:min(3rem,8vmin)}
+#kid-post .sticker-grid{grid-template-columns:repeat(auto-fill,minmax(min(9rem,28vmin),1fr));gap:.8rem}
+#kid-post .sticker-choice{background:#fff6df;padding:1rem .2rem}
+#kid-post .sticker-choice .sticker-picture{font-size:min(4.2rem,12vmin)}
+#kid-post .sticker-choice .sticker-caption{font-size:min(1.1rem,3.4vmin)}
+#kid-post>.sticker .sticker-picture{font-size:min(9rem,24vmin);animation:sticker-in .5s ease-out}
+#kid-post>.sticker .sticker-caption{font-size:min(2.4rem,7vmin)}
+.kid-post-media{max-width:100%;min-height:0;flex:0 1 auto;max-height:52vh;border-radius:1.6rem;object-fit:contain}
+.simple-tile-missed{position:absolute;top:.6rem;left:.6rem;width:2.8rem;height:2.8rem;border-radius:50%;background:#c8322b;display:grid;place-items:center;font-size:1.5rem;line-height:1}
+/* The picture gives way, the people never do */
+.kid-choose>*{flex-shrink:0}
+.kid-choose .kid-post-media{flex:1 1 0;max-height:40vh}
+.kid-choose .kid-people{max-height:52vh}
+.kid-choose .kid-person{max-width:min(13rem,16vw);font-size:min(1.7rem,3vw);overflow-wrap:anywhere}
+@media (orientation:portrait){.kid-choose .kid-person{max-width:28vw;font-size:min(1.7rem,5vw)}}
+.kid-people{display:flex;flex-wrap:wrap;justify-content:center;gap:1.2rem;overflow-y:auto;min-height:0}
+.kid-person{border:0;background:none;font-family:inherit;font-weight:800;font-size:1.7rem;line-height:1.2;color:inherit;display:grid;justify-items:center;gap:.4rem;cursor:pointer;touch-action:manipulation}
+#kid-post .kid-portrait{width:min(10rem,24vmin);font-size:min(5rem,12vmin)}
+#kid-post .kid-round{width:min(6.5rem,17vmin);font-size:min(3.2rem,8vmin)}
+#kid-post .kid-round:disabled{visibility:hidden}
+.kid-post-from{display:flex;align-items:center;gap:1rem}
+#kid-post .kid-post-from .kid-portrait{width:min(5.5rem,14vmin);font-size:min(2.8rem,7vmin)}
+.kid-screen .kid-post-text{font-size:min(2.4rem,6vmin);font-weight:700;overflow-y:auto;max-width:90vw;overflow-wrap:anywhere}
+#media-viewer{position:fixed;inset:0;z-index:105;background:#000;display:grid;place-items:center}
+#media-viewer[hidden]{display:none}
+#media-viewer :is(img,video){max-width:100vw;max-height:100vh;object-fit:contain}
+#media-viewer video{width:100vw;height:100vh}
+#media-viewer .media-close{position:fixed;top:1rem;right:1rem;width:3.2rem;height:3.2rem;border:0;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:1.4rem;cursor:pointer}
+#media-viewer .media-note{display:grid;gap:1rem;padding:2rem;color:#fff;text-align:center}
+@media (prefers-reduced-motion:reduce){.sticker-picture,#simple-post-btn .simple-tile-icon{animation:none!important}}
