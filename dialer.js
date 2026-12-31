@@ -37,12 +37,12 @@ import { setupGroups, allGroups, listedGroups, shownGroups, authorShown, GROUPS_
 import { setupReactions, loadReactions, cardsIn, deliverReactions } from './reactions.js';
 import { offerGroups } from './group-ui.js';
 import { enterPracticeMode } from './practice-mode.js';
-import { inFamilyApp, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate, openAppSettings } from './native-app.js';
+import { inFamilyApp, wakesByPush, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate, openAppSettings } from './native-app.js';
 import { setupMissedCalls, noteMissed, missedSeen } from './missed-calls.js';
 import { reportLastCall, setAppVersion } from './reports.js';
 import { keepWebFresh, isNewWebThere, inUse } from './web-version.js';
 import {
-  setCallNote, pollEvery, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
+  setCallNote, pollEvery, setMayRest, api, pollCallStatus, startCallFromIdentity, localSetFor, nameMapFor,
   myContacts, blockedEmails, onlyAcceptFromContacts, pendingRequests, renderRequests,
   outgoingChannel, setOutgoingChannel, setMyEmail, setMyIdentity, setMyContacts, setSimplePins,
   setMyNames, setBlockedEmails, setOnlyAcceptFromContacts, identityMismatchDetected, refreshContacts, simplePins,
@@ -280,7 +280,13 @@ async function runDialer(identity, { verified = false } = {}) {
     try {
       setCallNote('info', t('Calling {name}…', { name }));
       const transport = transportChannelCheckbox.checked ? 'channel' : 'webrtc';
-      const resp = await api('/call', { body: { fromEmail: identity.email, toEmail, transport } });
+      const call = () => api('/call', { body: { fromEmail: identity.email, toEmail, transport } });
+      let resp = await call();
+      // The bridge restarted and this page has not asked since, e.g. because it rested or its device froze it.
+      if (resp.error === 'caller not registered' && !dial.cancelled) {
+        await registerWithBridge();
+        if (!dial.cancelled) resp = await call();
+      }
       if (dial.cancelled) { // hung up in the kids' mode before the bridge had answered
         if (resp.channel) api('/cancel', { body: { channel: resp.channel } }).catch(() => {});
         return;
@@ -359,6 +365,10 @@ async function runDialer(identity, { verified = false } = {}) {
   let answeredInApp = null;
   const wasAnsweredInApp = (incoming) => !!answeredInApp && Date.now() < answeredInApp.until
     && (!answeredInApp.channel || answeredInApp.channel === incoming.channel);
+  // Only a push that works may take the place of asking. Never around a call: after a network error only the poll below
+  // finds the call that was answered on the app's own screen.
+  setMayRest(() => wakesByPush() && incomingCard.hidden && btnCancelCall.hidden
+    && !(answeredInApp && Date.now() < answeredInApp.until));
   // Matches the bridge's own CALL_TTL_MS (60s) minus a safety margin -- a
   // caller who never proceeds (closed their tab, lost connection, or was
   // just a stray test call) otherwise leaves this card showing forever with
@@ -666,7 +676,7 @@ async function runDialer(identity, { verified = false } = {}) {
     for (const email of myContacts.all()) tryBackgroundDeliver(identity, email);
     for (const to of [GROUPS_OUT, ...allGroups().map((g) => g.address)]) deliverGroup(identity, to);
     deliverReactions(identity);
-  }, 10000);
+  }, 10000, { always: true }); // what is still to be sent must not wait; without anything it only looks on this device
 
   // The socket says when something arrives; this is for what came while it was down.
   pickUpMail(identity);

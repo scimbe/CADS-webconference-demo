@@ -381,7 +381,10 @@ function pushRingingOver(call, missed = false) {
   if (call.kind !== 'call') return;
   const news = missed && { missed: true, from: call.callerEmail, at: call.createdAt };
   if (missed) wsPush(call.calleeEmail, { type: 'missed', from: news.from, at: news.at });
-  void push.send(call.calleeEmail, call.calleeHolderPub, { type: 'end', callId: call.callId, ...news }, missed ? MAIL_PUSH_TTL_S : PUSH_CALL_TTL_S);
+  const end = { type: 'end', callId: call.callId, ...news };
+  if (missed) void push.sendAll(call.calleeEmail, end, MAIL_PUSH_TTL_S);
+  // Shows nothing, and Android stops treating an app's urgent pushes as urgent if too many of them show nothing.
+  else void push.send(call.calleeEmail, call.calleeHolderPub, end, PUSH_CALL_TTL_S, { priority: 'NORMAL' });
 }
 
 // CADS-webconference-demo#87: a single message row's ciphertext (JSON-
@@ -2047,7 +2050,8 @@ const server = http.createServer(async (req, res) => {
       wsPush(to, { type: 'incoming', channel: call.channel, fromEmail: call.callerEmail, grant: call.grantForCallee, ws: WS_URL, transport: call.transport, kind: call.kind });
       if (call.kind === 'call') {
         // Also when the callee counts as online: a phone that was just locked still does for up to a minute.
-        const woken = push.send(to, calleeHolderPub, { type: 'call', callId: call.callId, channel: call.channel, from }, PUSH_CALL_TTL_S);
+        const woken = push.send(to, calleeHolderPub, { type: 'call', callId: call.callId, channel: call.channel, from }, PUSH_CALL_TTL_S,
+          { wanted: () => pendingCalls.get(call.channel) === call && call.status.state === 'ringing' });
         if (!online && !(await woken)) {
           if (pendingCalls.get(call.channel) === call) pendingCalls.delete(call.channel);
           if (incomingByEmail.get(to) === call.channel && !pendingCalls.has(call.channel)) incomingByEmail.delete(to);

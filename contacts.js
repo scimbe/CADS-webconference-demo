@@ -130,7 +130,23 @@ const noInternet = () => !navigator.onLine || !bridgeAnswers;
 // (each caller's own .catch(()=>{})), so that shift in effective cadence
 // is negligible. Auto-resets to base cadence the moment apiConsecutiveFailures
 // next reaches 0 (the next successful call), no manual un-backoff needed.
-function pollEvery(fn, baseMs) {
+//
+// In the family app a page nobody has seen for a minute rests: a push wakes the device for whatever matters. The dialer
+// says when that holds. The timers go on, so that the questions start again as soon as it does not. always: never rests.
+const REST_AFTER_MS = 60000;
+let mayRest = () => false;
+const setMayRest = (fn) => { mayRest = fn; };
+let hiddenSince = document.hidden ? Date.now() : 0;
+const missedPolls = new Set();
+document.addEventListener('visibilitychange', () => {
+  hiddenSince = document.hidden ? Date.now() : 0;
+  if (document.hidden) return;
+  const due = [...missedPolls];
+  missedPolls.clear();
+  if (!identityMismatchDetected) due.forEach((fn) => fn());
+});
+const resting = () => !!hiddenSince && Date.now() - hiddenSince >= REST_AFTER_MS && mayRest();
+function pollEvery(fn, baseMs, { always = false } = {}) {
   const tick = () => {
     // CADS-webconference-demo#72: a detected identity mismatch is terminal
     // (see noteApiResult's comment) -- backing off the cadence like a
@@ -139,7 +155,8 @@ function pollEvery(fn, baseMs) {
     // entirely once it's known; the banner already told the user a reload
     // is what fixes this, retrying can't.
     if (identityMismatchDetected) return;
-    fn();
+    if (!always && resting()) missedPolls.add(fn);
+    else { missedPolls.delete(fn); fn(); }
     const down = apiConsecutiveFailures >= 3;
     const next = down ? Math.min(baseMs * 4, 60000) : baseMs;
     setTimeout(tick, next);
@@ -838,7 +855,7 @@ export {
   setCallNote,
   noteApiResult,
   noInternet,
-  pollEvery,
+  pollEvery, setMayRest,
   api,
   pollCallStatus,
   startCallFromIdentity,

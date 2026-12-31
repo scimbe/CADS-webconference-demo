@@ -18,6 +18,8 @@ let me = null;         // {email, dial(email), cancel()} once the dialer runs
 let calling = null;    // the e-mail address being called
 let nobodyTimer = null;
 const ownScreens = () => kidMode() || !simpleScreen.hidden; // the messenger with its call note is not on the screen
+const MIRROR_IDLE_MS = 10 * 60_000;
+let mirrorTimer = null;
 let mirror = null;     // {media} while the mirror is open; media comes later, after the camera question
 
 function person(email, myEmail) {
@@ -159,6 +161,7 @@ async function openMirror() {
   glass.append(video, round('🏠', t('Back'), 'light', leaveMirror));
   show(stage, 'kid-mirror', t('Magic mirror'), glass, picker);
   reportKidState('mirror');
+  mirrorTouched();
   const media = await getLocalMedia({ audio: false });
   if (mirror !== mine) { // left, or a call came, while the camera was starting
     media.stream?.getTracks().forEach((t) => t.stop());
@@ -178,6 +181,7 @@ function closeMirror() {
   if (!mirror) return false;
   const { media } = mirror;
   mirror = null;
+  clearTimeout(mirrorTimer);
   stopVideoFilterCompositor();
   media?.stream.getTracks().forEach((t) => t.stop());
   stage.hidden = true;
@@ -188,6 +192,13 @@ function closeMirror() {
 function leaveMirror() {
   if (closeMirror()) leaveKidScreen();
 }
+// A forgotten mirror would keep the camera and the screen on until the battery is empty. Not while it rings: leaving
+// would take the page with the two buttons away.
+function mirrorTouched() {
+  clearTimeout(mirrorTimer);
+  mirrorTimer = setTimeout(() => (ring.hidden ? leaveMirror() : mirrorTouched()), MIRROR_IDLE_MS);
+}
+stage.addEventListener('pointerdown', () => { if (mirror) mirrorTouched(); });
 // The camera never runs behind another app.
 document.addEventListener('visibilitychange', () => { if (document.hidden) closeMirror(); });
 

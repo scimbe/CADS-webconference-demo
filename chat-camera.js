@@ -14,6 +14,9 @@ const VOICE_BITS = 96_000; // some AAC encoders refuse less at 48 kHz; a minute 
 const VOICE_MAX_MS = 60_000;
 const CAMERA = { width: { ideal: 1920 }, height: { ideal: 1080 } };
 
+const IDLE_MS = 10 * 60_000; // a forgotten preview would keep the camera and the screen on until the battery is empty
+
+let idleTimer = null;
 let turn = 0;          // which opening of the screen is up; slow answers for an earlier one are dropped
 let stream = null;
 let recorder = null;
@@ -154,6 +157,13 @@ async function live() {
   }
   if (mine !== turn) { got.getTracks().forEach((t) => t.stop()); return; }
   stream = got;
+  // Every other step on this screen takes a new turn, so this ends only the preview, never a recording or its review.
+  const touched = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { if (mine === turn) close(); }, IDLE_MS);
+  };
+  screen.onpointerdown = touched;
+  touched();
   const view = document.createElement('video');
   view.muted = view.autoplay = view.playsInline = true;
   view.className = 'chat-camera-view';
