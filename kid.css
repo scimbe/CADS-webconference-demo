@@ -11,7 +11,7 @@
 .kid-row{display:flex;gap:min(7.5rem,14vw)}
 .kid-round{width:min(10.5rem,26vmin);aspect-ratio:1;border:0;border-radius:50%;font-size:min(5rem,12vmin);line-height:1;color:#fff;
  display:grid;place-items:center;cursor:pointer;padding:0;touch-action:manipulation}
-.kid-round.red{background:#c8322b}.kid-round.green{background:#2a9d5c}.kid-round.light{background:#fff6df}
+.kid-round.red{background:#c8322b}.kid-round.green{background:#2a9d5c}.kid-round.light{background:#fff6df;color:#3b2314}
 .kid-round:active,.kid-filter:active{transform:scale(.95)}
 .kid-pulse .kid-portrait,.kid-pulse .green{animation:kid-pulse 1s infinite}
 @keyframes kid-pulse{50%{transform:scale(1.06)}}
@@ -74,10 +74,11 @@
 .kid #simple-screen .simple-wrap{max-width:60rem}
 .kid #simple-screen .simple-tile{background:#fff6df;border-color:transparent;color:inherit;min-height:15rem;border-radius:2rem}
 .kid #simple-screen .simple-tile-practice{min-height:8rem}
-.simple-extras{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem}
+.simple-extras{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem}
+@media (max-width:640px){.simple-extras{grid-template-columns:repeat(2,1fr)}}
 .simple-extras .simple-tile-practice{grid-column:auto;padding:.6rem}
-#simple-post-btn[data-news]::after{content:'';position:absolute;top:.8rem;right:.8rem;width:1.4rem;height:1.4rem;border-radius:50%;background:#c8322b}
-#simple-post-btn[data-news] .simple-tile-icon{animation:kid-pulse 1s infinite}
+:is(#simple-post-btn,.simple-tile-group)[data-news]::after{content:'';position:absolute;top:.8rem;right:.8rem;width:1.4rem;height:1.4rem;border-radius:50%;background:#c8322b}
+:is(#simple-post-btn,.simple-tile-group)[data-news] .simple-tile-icon{animation:kid-pulse 1s infinite}
 @media (prefers-reduced-motion:reduce){.kid-pulse *,.kid-filter[data-loading]{animation:none!important}}
 
 /* Stickers, in every view */
@@ -101,8 +102,8 @@
 .msg-sticker-panel{flex-shrink:0;height:min(19rem,42vh);display:flex;flex-direction:column;padding:.6rem .9rem 0;border-top:1px solid var(--line)}
 .msg-sticker-panel[hidden]{display:none}
 
-/* The camera of the chat, see chat-camera.js. Below the ringing card (100). */
-#chat-camera{position:fixed;inset:0;z-index:80;background:#000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;
+/* The camera of the chat, see chat-camera.js. Above the child's screens (110), which open it too, and below a ringing call (120). */
+#chat-camera{position:fixed;inset:0;z-index:112;background:#000;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;
  padding-bottom:env(safe-area-inset-bottom)}
 #chat-camera[hidden]{display:none}
 .chat-camera-view{flex:1 1 0;min-height:0;width:100%;object-fit:contain}
@@ -112,7 +113,16 @@
 .chat-camera-bar{flex-shrink:0;display:flex;align-items:center;justify-content:center;gap:1.1rem;padding:1rem}
 .chat-camera-btn{width:3.6rem;height:3.6rem;border:0;border-radius:50%;background:#333;color:#fff;font-size:1.5rem;line-height:1;cursor:pointer;touch-action:manipulation}
 .chat-camera-btn.main{width:4.8rem;height:4.8rem;background:var(--accent2);color:#08211d;font-size:2rem}
+.chat-camera-btn.record{color:#c8322b;background:#fff}
 .chat-camera-btn:disabled{opacity:.5}
+.chat-camera-voice{flex:1;display:grid;place-items:center;font-size:min(9rem,30vmin)}
+.chat-camera-voice .voice-player{font-size:1.4rem;min-height:5.4rem;padding:.5rem 2rem .5rem .6rem}
+.chat-camera-voice .voice-player span[aria-hidden]{width:4.4rem;height:4.4rem;font-size:2rem}
+/* large and round like everything else in these two views */
+:is(.kid,body:has(#simple-screen:not([hidden]))) .chat-camera-bar{gap:min(1.4rem,3vw);flex-wrap:wrap}
+:is(.kid,body:has(#simple-screen:not([hidden]))) .chat-camera-btn{width:min(6.5rem,16vmin);height:min(6.5rem,16vmin);font-size:min(3rem,7.6vmin);background:#fff6df;color:#3b2314}
+:is(.kid,body:has(#simple-screen:not([hidden]))) .chat-camera-btn.main{width:min(8rem,20vmin);height:min(8rem,20vmin);font-size:min(3.8rem,9.6vmin);background:#2a9d5c;color:#fff}
+:is(.kid,body:has(#simple-screen:not([hidden]))) .chat-camera-btn.record{background:#fff6df;color:#c8322b}
 
 /* Sending and receiving without a chat, see kid-post.js */
 #kid-post{overflow:hidden}
@@ -139,6 +149,14 @@
 #kid-post .kid-portrait{width:min(10rem,24vmin);font-size:min(5rem,12vmin)}
 #kid-post .kid-round{width:min(6.5rem,17vmin);font-size:min(3.2rem,8vmin)}
 #kid-post .kid-round:disabled{visibility:hidden}
+#kid-post .kid-tools{gap:min(2.4rem,4vw);flex-shrink:0}
+.kid-post-from small{display:block;font-size:.5em;font-weight:700}
+#kid-post .voice-player{font-size:min(2rem,5vmin);background:#fff6df;color:inherit;padding:.8rem 2rem .8rem .8rem}
+#kid-post .voice-player span[aria-hidden]{width:min(8rem,20vmin);height:min(8rem,20vmin);font-size:min(3.8rem,9.6vmin);background:#2a9d5c;color:#fff}
+.kid-sign{display:grid;justify-items:center;gap:min(1.6rem,3vh)}
+.kid-sign span{font-size:min(9rem,28vmin);line-height:1.1}
+.kid-grown-up{position:absolute;top:1rem;right:1rem;width:3.4rem;height:3.4rem;border:0;border-radius:50%;background:none;font-size:1.4rem;opacity:.5;cursor:pointer;touch-action:none;-webkit-touch-callout:none}
+body:has(.kid-stuck:not([hidden])) #confirm-overlay{z-index:115}
 .kid-post-from{display:flex;align-items:center;gap:1rem}
 #kid-post .kid-post-from .kid-portrait{width:min(5.5rem,14vmin);font-size:min(2.8rem,7vmin)}
 .kid-screen .kid-post-text{font-size:min(2.4rem,6vmin);font-weight:700;overflow-y:auto;max-width:90vw;overflow-wrap:anywhere}
@@ -148,7 +166,7 @@
 #media-viewer video{width:100vw;height:100vh}
 #media-viewer .media-close{position:fixed;top:1rem;right:1rem;width:3.2rem;height:3.2rem;border:0;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:1.4rem;cursor:pointer}
 #media-viewer .media-note{display:grid;gap:1rem;padding:2rem;color:#fff;text-align:center}
-@media (prefers-reduced-motion:reduce){.sticker-picture,#simple-post-btn .simple-tile-icon{animation:none!important}}
+@media (prefers-reduced-motion:reduce){.sticker-picture,.simple-tile .simple-tile-icon{animation:none!important}}
 
 /* The ringing card outside the kids' mode, above everything a call can surprise (.kid-screen is 110). The address in the
    paragraph is only there for the Android app. */
@@ -162,3 +180,8 @@
 
 .silent-banner{flex-shrink:0;width:100%;margin:0 0 .8rem;padding:1rem;border:0;border-radius:.8rem;background:#c8322b;color:#fff;font:inherit;font-weight:700;font-size:1.15rem;line-height:1.3;cursor:pointer}
 .silent-banner[hidden],.kid .silent-banner{display:none}
+#simple-no-internet{position:sticky;top:.5rem;z-index:2;margin:0 0 1rem;padding:1rem;border-radius:.8rem;background:#fff6df;border:2px solid #c8322b;color:#3b2314;font-weight:700;font-size:1.25rem;line-height:1.3;text-align:center}
+#simple-no-internet[hidden],.kid #simple-no-internet[hidden]{display:none}
+#incoming-card:focus{outline:none}
+.kid #simple-no-internet{width:max-content;margin-inline:auto;font-size:0;border:0;padding:.3rem 1.2rem}
+.kid #simple-no-internet::after{content:'📡 ❌';font-size:3.4rem;line-height:1.2}

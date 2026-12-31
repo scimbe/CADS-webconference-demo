@@ -163,7 +163,7 @@ cert-issuance walkthrough.
 
 Merging to `main` deploys nothing; an update is done by hand on the host, in this order:
 
-1. Remember the rollback point: `git rev-parse HEAD`, and keep the running images, e.g.
+1. Make a backup (`scripts/backup.sh`, below). Remember the rollback point: `git rev-parse HEAD`, and keep the running images, e.g.
    `docker tag <bridge image> webconference-bridge:previous` (`docker compose -f <file> images` lists them).
 2. `git pull`, then `./build-wasm.sh` (the browser half of the wire protocol, `pkg/`).
 3. **Rebuild the grant CLI.** The bridge image does not compile it: it copies the binary that is already in
@@ -194,6 +194,8 @@ compose file of its own commit, which mounts it. Nothing needs undoing in the da
 the previous root-running bridge image can still write, and the state files keep their format. One exception: a bridge from
 before December 2026 reads only `sync-store.json`, the synced history as it was at the update. What came later waits in
 `sync-store.json.d` and is merged when the newer bridge is back.
+Waiting group messages are ordinary items that an older bridge delivers as well, but it refuses new ones; they wait on the
+sender's device. Contact requests (`contact-requests.json`) and `sync-store.json.d/*.unsaved` mean nothing to it.
 Clients that were loaded after the update only need a page reload once the old version is back.
 
 ### The bridge's state
@@ -201,7 +203,9 @@ Clients that were loaded after the update only need a page reload once the old v
 Everything is in the volume at `/srv/data`; always back up all of it. The synced history is one file per account in
 `sync-store.json.d/`. The first start takes the older single `sync-store.json` over (it needs about its size in free space)
 and leaves it as a copy for a rollback; delete it by hand once none is wanted. `<name>.bak` is the version before the last
-change. A file that cannot be read is kept as `<name>.damaged-<time>` and the `.bak` is used. `GET /healthz`, only reachable
+change. A file that cannot be read is kept as `<name>.damaged-<time>` and the `.bak` is used. `<account>.unsaved` exists while
+changes wait to be written; if it is still there at a start (a crash, or put there by `restore.sh`), that account's devices
+are told to compare their whole history once. `GET /healthz`, only reachable
 inside the compose network, answers 503 when something could not be saved or less than 200 MB is free.
 
 ### Backup, restore and monitoring
@@ -211,7 +215,11 @@ inside the compose network, answers 503 when something could not be saved or les
   read the backups. The target belongs on another machine or disk.
 - `scripts/restore.sh -k <key file> <backup file>` puts one back; what was there is kept next to it.
 - `scripts/check-host.sh https://<hostname> <target folder>` every five minutes by cron reports when the page, a container,
-  the disk or the backup needs somebody, and when all is well again.
+  the disk or the backup needs somebody, and when all is well again. `WEBCONFERENCE_ADMIN_NOTICES=1` in `.env.selfservice`
+  also shows that on the phones of `WEBCONFERENCE_ADMIN_EMAILS`, if they use the family app and ringing while closed is set up
+  (below), and tells them, at most once an hour, that somebody asks to be admitted. The app version must know the message;
+  older ones ignore it. It travels through the bridge: when that or the whole host is down, nothing arrives, so keep cron
+  mail, `NOTIFY_CMD` or an outside monitor.
 - `docker compose ... ps` shows origin and bridge as `healthy` or `unhealthy`. Docker itself does nothing about the latter.
 
 Each script's header explains its options. What is protected how, and what is not: [docs/SICHERHEIT.md](docs/SICHERHEIT.md)
@@ -224,6 +232,13 @@ Each script's header explains its options. What is protected how, and what is no
 - `WEBCONFERENCE_PROXY_SECRET` in `.env.selfservice` (optional, recommended, `openssl rand -hex 32`): Caddy sends it with
   every request to the bridge, and the bridge refuses requests without it, so no other container can claim an identity.
   After setting or changing it, run step 4 above: origin and bridge must get it together.
+
+### Admitting people
+
+Simplest, and without any request: an administrator signs in **in a browser** (not in the app) and adds the relative by e-mail
+address in the search field. That admits them and adds them as a contact. Otherwise they ask on `/request-access.html`, which is
+open to everybody on the internet: 30 new requests in ten minutes, 200 waiting. When the list is full, new requests are
+refused and nobody who waits is pushed out; an administrator can empty it (`POST /api/access-requests/clear`).
 
 ### Kids' mode and updates of the Android family app
 
@@ -266,7 +281,11 @@ Optional, switched on by `WEBCONFERENCE_MAILBOX_DIR` (set in the self-service co
 the sender's device until both are online. With it the sender's client encrypts the message, picture or video (up to
 60 MB) for the recipient's devices and leaves it with the bridge (`bridge/mailbox.js`), which wakes the family app. The
 bridge sees who sends whom how much and when, not what. An item is deleted once all of the recipient's devices have it,
-three days after the first of them fetched it, or after 30 days. Limits: 500 MB waiting per person, 3 GB altogether.
+three days after the first of them fetched it, or after 30 days. Limits: 500 MB and 500 items waiting per person, 3 GB
+altogether; from one sender 260 MB and 150 items per person and 1.5 GB altogether. A little room on top is kept for texts.
+
+A message to a group (up to 20 people) is uploaded and stored once; everybody has an item of their own that points to the
+same file (a hard link), and the last one to fetch it frees the space.
 
 Only somebody who has opened the client since the mailbox exists can receive this way; a new device gets what is sent
 from then on.
@@ -296,7 +315,7 @@ git; compose stops with the name of a missing one, except for the last three row
 | `WEBCONFERENCE_TURN_SHARED_SECRET` | the shared secret of the plane's coturn |
 | `WEBCONFERENCE_OIDC_CLIENT_ID`, `WEBCONFERENCE_OIDC_CLIENT_SECRET` | service account from the portal; without it no call can be registered |
 | `WEBCONFERENCE_ADMIN_EMAILS`, `WEBCONFERENCE_TUNNEL_ID` | who may admit people, and to which tunnel |
-| `WEBCONFERENCE_PROXY_SECRET`, `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH`, `WEBCONFERENCE_APP_RELEASE_DIR` | optional, see above |
+| `WEBCONFERENCE_PROXY_SECRET`, `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH`, `WEBCONFERENCE_APP_RELEASE_DIR`, `WEBCONFERENCE_ADMIN_NOTICES` | optional, see above |
 
 Then `./build-wasm.sh`, the grant CLI (step 3 of the update above) and
 `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d`.

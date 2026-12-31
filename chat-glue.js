@@ -15,15 +15,16 @@ import { readFramed, joinChannel, sendTaggedFrame } from './call-transport-share
 import { noiseHandshake } from './peer-keys.js';
 import { computeAttestation, ensureWasmInit } from './identity.js';
 import {
-  chatInput, chatSend, chatForm, log, addChatMessage, notifyIfHidden, playMessageSound,
+  chatInput, chatSend, chatForm, log, addChatMessage, notifyIfHidden, playMessageSound, contactsList, simpleTiles,
 } from './ui-dom.js';
 import { currentConversationEmail, appendConvMessage, markConvMessageDelivered } from './messenger-ui.js';
-import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests } from './contacts.js';
+import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests, nameOf } from './contacts.js';
 import { kidMode } from './kid-store.js';
 import { inFamilyApp, saveToDevice } from './native-app.js';
 import { postArrived } from './kid-post.js';
-import { isValidSeq, fileType } from './chatStore.js';
-import { sendMail, receiveMail } from './mailbox.js';
+import { isValidSeq, fileType, isGroup } from './chatStore.js';
+import { sendMail, sendMailTo, receiveMail } from './mailbox.js';
+import { groupAt, isMember, shownGroups, recipientsOf, authorShown, takeGroup, isMuted, addressOf, stateOf, tagOf, GROUPS_OUT } from './groups.js';
 import { showPeerNotice } from './call-notices.js';
 import { t } from './texts.js';
 
@@ -92,7 +93,7 @@ async function flushOutbox(chatStore, peerEmail, send, ackWaiter, onDelivered, s
   if (!chatStore || !peerEmail) return;
   const outbox = await chatStore.pendingOutbox(peerEmail);
   for (const m of outbox) {
-    if (m.kind === 'file' && m.fileSize > MAX_FILE_BYTES) continue; // the other side refuses it here; only the mailbox takes it
+    if (m.kind === 'file' && (!m.fileSize || m.fileSize > MAX_FILE_BYTES)) continue; // the other side refuses it here; only the mailbox takes a large one
     if (m.kind === 'file' && !sendFile) continue; // this transport can't send files -- leave it pending for a transport that can
     // CADS-webconference-demo#43 (finding 3): only ackWaiter.wait() was
     // wrapped -- send() itself could throw synchronously (e.g. a data
@@ -320,7 +321,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
           // send 200), and storing the declared value would persist that
           // mismatch as fileSize metadata forever. fileBytes.length is
           // exactly what's really there.
-          const recorded = await chatStore.record({ peerEmail, from: 'peer', seq, received: true, kind: 'file', fileName: name, fileMimeType: mimeType, fileSize: fileBytes.length, fileBytes });
+          const recorded = await storing(() => chatStore.record({ peerEmail, from: 'peer', seq, received: true, kind: 'file', fileName: name, fileMimeType: mimeType, fileSize: fileBytes.length, fileBytes }));
           send(JSON.stringify({ ack: seq }));
           if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage(recorded);
           refreshContacts();
@@ -357,7 +358,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         // this side never actually stored it, a narrow window where #21's
         // "ack implies persisted" guarantee didn't fully hold. Persist
         // first, ack only once that succeeds.
-        await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true });
+        await storing(() => chatStore.record({ peerEmail, from: 'peer', text, seq, received: true }));
         send(JSON.stringify({ ack: seq })); // CADS-webconference-demo#21 -- see createAckWaiter's comment
         if (currentConversationEmail === peerEmail.toLowerCase()) appendConvMessage({ from: 'peer', text, pending: false });
         noteStranger(peerEmail.toLowerCase());
@@ -380,6 +381,20 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
 // can't both open a second background session for the same peer at once.
 const deliveryInFlight = new Set();
 
+const contentOf = async (m) => {
+  if (m.kind !== 'file') return { seq: m.seq, text: m.text };
+  const bytes = await m.load().catch(() => { throw Object.assign(new Error('not readable on this device'), { unfit: true }); });
+  return { seq: m.seq, blob: new Blob([bytes]), name: m.fileName, mime: m.fileMimeType };
+};
+// Whom a message has reached although this device could not note it: with a full disk it must not go out again and again.
+const reached = new Map(); // "conversation seq" -> [email]
+async function noteReached(conversation, seq, emails, how) {
+  const key = `${conversation} ${seq}`;
+  reached.set(key, [...(reached.get(key) || []), ...emails]);
+  await dialerChatStore.markDelivered(conversation, seq, how);
+  reached.delete(key);
+}
+
 // Caller-initiated half: called (a) right after composing a message, and
 // (b) periodically for any contact with a non-empty outbox, so a message
 // composed while the peer was offline still gets picked up once they come
@@ -390,34 +405,131 @@ const deliveryInFlight = new Set();
 async function deliverByMail(identity, email, outbox) {
   for (const m of outbox) {
     try {
-      await sendMail(identity, email, m.kind === 'file'
-        ? { seq: m.seq, blob: new Blob([await m.load()]), name: m.fileName, mime: m.fileMimeType } : { seq: m.seq, text: m.text });
+      if (!reached.has(`${email} ${m.seq}`)) await sendMail(identity, email, await contentOf(m));
     } catch (e) {
       if (e.noMailbox) return false;
       log(`message to ${email} is not in the mailbox yet: ${e.message || e}`);
+      if (e.unfit) continue; // only this one cannot go; it stays in the chat as waiting
       return true; // stays in the outbox for the next sweep
     }
-    await dialerChatStore.markDelivered(email, m.seq);
+    await noteReached(email, m.seq, [email]);
     if (currentConversationEmail === email) markConvMessageDelivered(m.seq);
   }
   refreshContacts();
   return true;
 }
 
-// Records one message and sends it. content: {text} or {blob, name}. Says whether it has left this device; if not, it
-// goes out by itself later.
-async function sendMessage(identity, peerEmail, { text, blob, name }) {
-  const email = peerEmail.toLowerCase();
-  const seq = await dialerChatStore.nextSeqForSend();
-  const recorded = await dialerChatStore.record({
-    peerEmail: email, from: 'me', seq, pending: true,
-    ...(blob ? { kind: 'file', fileName: name || 'file', fileMimeType: blob.type, fileSize: blob.size, fileBytes: new Uint8Array(await blob.arrayBuffer()) } : { text }),
+const GIVE_UP_MS = 7 * 24 * 3600 * 1000;
+const NO_DEVICE_MS = 60 * 1000;
+const askAgain = new Map(); // member without a device, or without room -> when to try again
+// Sends what waits in a group's outbox, or in the one for changes of groups, to those who do not have it yet.
+async function deliverGroup(identity, conversation) {
+  if (!dialerChatStore || deliveryInFlight.has(conversation)) return;
+  deliveryInFlight.add(conversation);
+  try {
+    for (const m of await dialerChatStore.pendingOutbox(conversation)) {
+      const change = conversation === GROUPS_OUT ? JSON.parse(m.text) : null;
+      const group = change ? change.state : groupAt(conversation);
+      if (!group) return;
+      const got = reached.get(`${conversation} ${m.seq}`) || [];
+      const allowed = change ? m.todo : isMember(group) ? recipientsOf(group) : [];
+      const now = m.todo.filter((e) => !got.includes(e) && allowed.includes(e) && !(askAgain.get(e) > Date.now()));
+      let sent = [];
+      if (now.length) {
+        try {
+          const to = await Promise.all(now.map(async (email) => ({ email, tag: tagOf(await addressOf(group, email)) })));
+          const answer = await sendMailTo(identity, to, { ...(change ? { about: change.about } : await contentOf(m)), group: stateOf(group) });
+          sent = answer.sent;
+          for (const email of answer.missed) askAgain.set(email, Date.now() + NO_DEVICE_MS);
+        } catch (e) {
+          log(`message to a group is not in the mailbox yet: ${e.message || e}`);
+          if (!e.unfit) return;
+        }
+      }
+      const todo = m.todo.filter((e) => !got.includes(e) && !sent.includes(e));
+      const final = !todo.length || Date.now() - m.ts > GIVE_UP_MS;
+      if (todo.length === m.todo.length && !final) continue;
+      await noteReached(conversation, m.seq, sent, { todo, final });
+      if (currentConversationEmail === conversation) markConvMessageDelivered(m.seq, { todo, of: m.of, final });
+    }
+    refreshContacts();
+  } catch (e) {
+    log(`delivery to a group failed (will retry next sweep): ${e.message || e}`);
+  } finally {
+    deliveryInFlight.delete(conversation);
+  }
+}
+
+const LARGE_PHOTO_BYTES = 1024 * 1024;
+const PHOTO_SIDE = 2560;
+// Phones take photos of many megabytes. Smaller ones arrive on a bad line, and the own other devices get them too. Films,
+// documents and pictures that may move (GIF, WebP) stay as they are.
+async function smallerPhoto(blob, name) {
+  if (blob.size <= LARGE_PHOTO_BYTES || !['image/jpeg', 'image/png'].includes(blob.type)) return { blob, name };
+  try {
+    const image = await createImageBitmap(blob); // turned the right way up
+    const scale = Math.min(1, PHOTO_SIDE / Math.max(image.width, image.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(image.width * scale);
+    canvas.height = Math.round(image.height * scale);
+    const c = canvas.getContext('2d');
+    c.fillStyle = '#fff'; // a JPEG has no transparency
+    c.fillRect(0, 0, canvas.width, canvas.height);
+    c.drawImage(image, 0, 0, canvas.width, canvas.height);
+    image.close();
+    const smaller = await new Promise((done) => canvas.toBlob(done, 'image/jpeg', 0.85));
+    if (smaller?.size && smaller.size < blob.size) return { blob: smaller, name: `${(name || 'photo').replace(/\.\w+$/, '')}.jpg` };
+  } catch (e) { log(`photo stays as it is: ${e.message || e}`); }
+  return { blob, name };
+}
+
+// Said once, above the contacts and above the tiles, until somebody taps it; kid.css keeps it off the child's screen.
+let saidFull = false;
+function sayStorageFull() {
+  if (saidFull) return;
+  saidFull = true;
+  const notes = [contactsList, simpleTiles].map((place) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'silent-banner storage-full';
+    b.textContent = t('The storage is full. Please delete photos or apps.');
+    b.onclick = () => notes.forEach((n) => n.remove());
+    place.before(b);
+    return b;
   });
+}
+// Runs something that stores a message, and says so if there is no room for it.
+async function storing(work) {
+  try { return await work(); } catch (e) {
+    if (e.notStored || e.name === 'QuotaExceededError') sayStorageFull();
+    throw e;
+  }
+}
+
+// Records one message and sends it. `to`: a person or the address of a group. content: {text} or {blob, name}. Says whether it
+// has left this device, for a group whether somebody has it; if not, it goes out by itself later. Rejects if it could not
+// even be stored: then nothing was sent, and the text belongs back into its field.
+async function sendMessage(identity, to, { text, blob, name }) {
+  const email = to.toLowerCase();
+  if (blob && !blob.size) throw Object.assign(new Error('empty file'), { code: 'empty' });
+  const group = isGroup(email) ? groupAt(email) : null;
+  if (isGroup(email) && !(group && isMember(group) && (!kidMode() || shownGroups().some((g) => g.address === email)))) {
+    throw Object.assign(new Error('not in this group'), { code: 'group' });
+  }
+  const todo = group && recipientsOf(group);
+  if (blob) ({ blob, name } = await smallerPhoto(blob, name));
+  const recorded = await storing(async () => dialerChatStore.record({
+    peerEmail: email, from: 'me', seq: await dialerChatStore.nextSeqForSend(), pending: !group || todo.length > 0,
+    ...(group && { author: identity.email.toLowerCase(), todo, of: todo.length }),
+    ...(blob ? { kind: 'file', fileName: name || 'file', fileMimeType: blob.type, fileSize: blob.size, fileBytes: new Uint8Array(await blob.arrayBuffer()) } : { text }),
+  }));
   if (currentConversationEmail === email) appendConvMessage(recorded);
   refreshContacts();
+  if (group && !todo.length) return false;
   while (deliveryInFlight.has(email)) await new Promise((r) => setTimeout(r, 200)); // that round may have missed this one
-  await tryBackgroundDeliver(identity, email);
-  return !(await dialerChatStore.pendingOutbox(email)).some((m) => m.seq === seq);
+  await (group ? deliverGroup : tryBackgroundDeliver)(identity, email);
+  const waiting = (await dialerChatStore.pendingOutbox(email)).find((m) => m.seq === recorded.seq);
+  return !waiting || (!!group && waiting.todo.length < waiting.of);
 }
 
 // Received pictures and videos also go into the phone's gallery, unless switched off in the settings. Never on a child's
@@ -441,7 +553,7 @@ let pickUpAgain = false;
 // Fetches what waits in the mailbox. One tab at a time; a call during a round starts another one after it.
 function pickUpMail(identity) {
   if (pickingUp) { pickUpAgain = true; return pickingUp; }
-  const round = () => receiveMail(identity, (from, m) => keepMail(from.toLowerCase(), m));
+  const round = () => receiveMail(identity, (from, m) => storing(() => keepMail(from.toLowerCase(), m)));
   pickingUp = (navigator.locks ? navigator.locks.request(`ct-webconference-mail:${identity.noisePub}`, round) : round())
     .catch((e) => log(`mailbox: ${e.message || e}`))
     .finally(() => {
@@ -450,12 +562,20 @@ function pickUpMail(identity) {
     });
   return pickingUp;
 }
-async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
+const lastPlace = new Map();
+// Where the newest thing from this person landed since this page was opened: a group's address or their own chat.
+const placeOf = (from) => lastPlace.get(from.toLowerCase()) || from.toLowerCase();
+
+const receivedRow = (peerEmail, { seq, ts, text, name, mime, bytes }) => ({
+  peerEmail, from: 'peer', seq, ts, received: true,
+  ...(bytes ? { kind: 'file', fileName: name, fileMimeType: mime, fileSize: bytes.length, fileBytes: bytes } : { text }),
+});
+
+async function keepMail(from, m) {
   if (blockedEmails.has(from)) return;
-  const message = {
-    peerEmail: from, from: 'peer', seq, ts, received: true,
-    ...(bytes ? { kind: 'file', fileName: name, fileMimeType: mime, fileSize: bytes.length, fileBytes: bytes } : { text }),
-  };
+  if (m.group) { await keepGroupMail(from, m); return; }
+  const { text, name, mime, bytes } = m;
+  const message = receivedRow(from, m);
   noteStranger(from);
   if ((onlyAcceptFromContacts || kidMode()) && !myContacts.has(from)) { // same rule as for calls (dialer.js showIncoming)
     // Kept without a word: chats and the child's post show contacts only, so it appears once somebody has added them.
@@ -465,10 +585,32 @@ async function keepMail(from, { seq, ts, text, name, mime, bytes }) {
   const recorded = await dialerChatStore.record(message);
   if (currentConversationEmail === from) appendConvMessage(recorded);
   if (recorded.known) return; // came from a paired device already
+  lastPlace.set(from, from);
   refreshContacts();
   postArrived();
   if (bytes) keepInGallery(from, name, mime, bytes);
   notifyIfHidden(from, bytes ? `📎 ${name || t('A file')}` : text);
+  if (!document.hidden) playMessageSound();
+}
+
+// Whoever has been taken out of the group, or was never in it, is not heard; what somebody may not see here is stored
+// without a word and appears once they are a contact.
+async function keepGroupMail(from, m) {
+  const group = await takeGroup(from, m.group, m.about);
+  if (!group || m.about || !isMember(group) || !group.members.includes(from)) return;
+  const { address, owner } = group;
+  if (owner !== dialerChatStore.identity.email.toLowerCase() && !blockedEmails.has(owner)) noteStranger(owner);
+  const recorded = await dialerChatStore.record({ ...receivedRow(address, m), author: from });
+  const seen = authorShown(from);
+  if (currentConversationEmail === address && seen) appendConvMessage(recorded);
+  if (recorded.known) return;
+  refreshContacts();
+  if (!seen || !shownGroups().some((g) => g.address === address)) return;
+  lastPlace.set(from, address);
+  postArrived(address);
+  if (m.bytes) keepInGallery(from, m.name, m.mime, m.bytes);
+  if (isMuted(address)) return;
+  notifyIfHidden(`${group.emoji} ${group.name}`, `${nameOf(from)}: ${m.bytes ? `📎 ${m.name || t('A file')}` : m.text}`);
   if (!document.hidden) playMessageSound();
 }
 
@@ -654,8 +796,8 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
       // matching comment. Used to send the ack (and not even await record()
       // at all) before persisting; persist first now, ack only once that
       // succeeds.
-      await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true });
-      channel.send(JSON.stringify({ ack: seq }));
+      await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true })
+        .then(() => channel.send(JSON.stringify({ ack: seq })), (e) => log(`message not acknowledged, ${e.message || e}`));
     }
   });
   chatForm.addEventListener('submit', async (ev) => {
@@ -674,7 +816,7 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
       // own {ack:seq} reply actually arrives -- a dead channel before that
       // just leaves it in the outbox for the normal background-delivery
       // sweep to pick up later, instead of losing it.
-      chatStore.record({ peerEmail, from: 'me', text, seq, pending: true });
+      chatStore.record({ peerEmail, from: 'me', text, seq, pending: true }).catch((e) => log(`message only sent, ${e.message || e}`));
       channel.send(JSON.stringify({ seq, text }));
       ackWaiter.wait(seq).then(() => chatStore.markDelivered(peerEmail, seq)).catch(() => {});
     } else {
@@ -702,6 +844,8 @@ function setDialerChatStore(v) { dialerChatStore = v; }
 
 export {
   sendMessage,
+  deliverGroup,
+  placeOf,
   pickUpMail,
   GALLERY_OFF_KEY,
   createAckWaiter,

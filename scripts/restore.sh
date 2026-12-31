@@ -39,5 +39,7 @@ OLD=before-restore-$(date -u +%Y%m%dT%H%M%SZ)
 gunzip < "$TMP/state" | in_state "set -e; mkdir $OLD $OLD/new; tar -xf - -C $OLD/new || { rm -rf $OLD; exit 1; }
   for f in * .[!.]*; do case \$f in before-restore-*) ;; *) [ ! -e \"\$f\" ] || mv \"\$f\" $OLD/ ;; esac; done
   for f in $OLD/new/* $OLD/new/.[!.]*; do [ ! -e \"\$f\" ] || mv \"\$f\" .; done
-  rmdir $OLD/new"
+  rmdir $OLD/new
+  # rows may be missing now: every device compares its chats with the bridge once (bridge/sync-store.js)
+  for f in sync-store.json.d/*.json; do [ ! -e \"\$f\" ] || : > \"\${f%.json}.unsaved\"; done"
 echo "restored $(basename "$FILE"); the previous state is in $OLD"

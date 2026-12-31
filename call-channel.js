@@ -380,7 +380,7 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
       // CADS-webconference-demo#44 -- see the WebRTC-path chatForm handler's
       // matching comment (setupChatChannel) for why: record pending, only
       // mark delivered once the peer's own {ack:seq} actually arrives.
-      chatStore.record({ peerEmail, from: 'me', text, seq, pending: true });
+      chatStore.record({ peerEmail, from: 'me', text, seq, pending: true }).catch((e) => log(`message only sent, ${e.message || e}`));
       sendText(TAG_CHAT, JSON.stringify({ seq, text }));
       ackWaiter.wait(seq).then(() => chatStore.markDelivered(peerEmail, seq)).catch(() => {});
     } else {
@@ -604,8 +604,9 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
                 // CADS-webconference-demo#43 (finding 2) -- see
                 // backgroundChatSession's matching comment. Persist before
                 // acking, not after (or not at all, as before).
-                await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true });
-                sendText(TAG_CHAT, JSON.stringify({ ack: seq })); // CADS-webconference-demo#21
+                // Without room for it there is no ack, so it comes again later; the call goes on.
+                await chatStore.record({ peerEmail, from: 'peer', text, seq, received: true })
+                  .then(() => sendText(TAG_CHAT, JSON.stringify({ ack: seq })), (e) => log(`message not acknowledged, ${e.message || e}`)); // CADS-webconference-demo#21
               }
             }
           }

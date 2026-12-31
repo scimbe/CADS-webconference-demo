@@ -132,6 +132,9 @@ services:
       # requests and take access away -- empty means nobody (503, with a
       # startup warning).
       - WEBCONFERENCE_ADMIN_EMAILS=${WEBCONFERENCE_ADMIN_EMAILS:-}
+      # 1: these people's phones (family app) are told when scripts/check-host.sh finds a problem or somebody asks to be
+      # admitted. Needs the FCM service account above.
+      - WEBCONFERENCE_ADMIN_NOTICES=${WEBCONFERENCE_ADMIN_NOTICES:-}
       # CADS-webconference-demo#30: these three (CT_CHANNEL_OPERATOR_KEY,
       # CT_OIDC_CLIENT_SECRET, CT_PORTAL_SESSION_COOKIE) are this bridge's
       # highest-value secrets -- plain `environment:` entries are readable

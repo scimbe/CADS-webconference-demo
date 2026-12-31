@@ -65,7 +65,7 @@ test('sync push/pull round-trips a row, and reassembles a chunked row', async ()
       messages: [{ conversation: 'me@x.com->you@x.com', seq: 1, from: 'me', ts: 1, kind: 'text', iv: [1, 2, 3], ciphertext: [4, 5, 6] }],
     });
     assert.equal(push1.status, 200);
-    assert.equal(push1.body.revision, 1);
+    assert.ok(push1.body.revision > 0);
 
     // Two chunks of one oversized row -- same shape sync.js's own
     // pushChunkedRow sends, one /sync/push call per chunk.
@@ -78,7 +78,7 @@ test('sync push/pull round-trips a row, and reassembles a chunked row', async ()
       messages: [{ conversation: 'me@x.com->you@x.com', seq: 2, from: 'me', ts: 2, kind: 'text', iv: [1], chunkIndex: 1, chunkCount: 2, ciphertextChunk: [12, 13] }],
     });
     assert.equal(push2.status, 200);
-    assert.equal(push2.body.revision, 2);
+    assert.equal(push2.body.revision, push1.body.revision + 1);
 
     const pull = await (await fetch(`${base}/api/sync/pull?email=me@x.com&since=0`)).json();
     assert.equal(pull.messages.length, 2);

@@ -29,9 +29,16 @@ async function signer(proof, kind, facts) {
 }
 
 const storeKey = (me) => `ct-webconference-peer-keys:${me.toLowerCase()}`; // goes with the identity, see forgetIdentityKeys
+function load(me) {
+  try { return JSON.parse(localStorage.getItem(storeKey(me))) || {}; } catch { return {}; }
+}
+// Has this contact signed with that key before?
+function knows(me, contact, holder) {
+  const all = load(me), name = contact.toLowerCase();
+  return !!holder && Object.hasOwn(all, name) && all[name].holders.includes(holder);
+}
 function change(me, contact, fn) {
-  let all;
-  try { all = JSON.parse(localStorage.getItem(storeKey(me))) || {}; } catch { all = {}; }
+  const all = load(me);
   const name = contact.toLowerCase();
   const mine = Object.hasOwn(all, name) ? all[name] : { holders: [], noises: [] };
   const result = fn(mine);
@@ -104,4 +111,4 @@ async function noiseHandshake(stream, { peerNoiseHex, noisePrivHex, isCaller, pe
   return hs.intoTransport();
 }
 
-export { sign, signer, met, takeNote, onPeerNote, signAs, noiseHandshake };
+export { sign, signer, knows, met, takeNote, onPeerNote, signAs, noiseHandshake };

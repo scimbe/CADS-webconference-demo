@@ -238,3 +238,69 @@ test('a card that rang out or a busy line counts as missed, giving up twice coun
     });
   });
 });
+
+const MAIL = (env) => ({ ...env, WEBCONFERENCE_MAILBOX_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'wc-mail-')) });
+test('a group message carries its tag to the app, a quiet change wakes nobody', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(MAIL(env), async (b) => {
+      await registerDevice(b);
+      await post(b, '/api/register', { email: 'oma@x.com', holderPub: OMA, noisePub: OMA }, 'oma@x.com');
+      const tag = 'c'.repeat(32);
+      const send = async (body) => {
+        const { body: { id } } = await post(b, '/api/mailbox/start', { parts: 1, ...body }, 'mama@x.com');
+        await fetch(`${b}/api/mailbox/part?id=${id}&n=0`, { method: 'POST', headers: { 'x-gate-email': 'mama@x.com' }, body: 'x' });
+      };
+      const sealed = [{ noisePub: OMA, data: 'x' }];
+      await send({ to: [{ email: 'oma@x.com', sealed, tag }], quiet: true });
+      await send({ to: [{ email: 'oma@x.com', sealed, tag }] });
+      await send({ to: 'oma@x.com', sealed });
+      await until(() => google.sent.length === 2);
+      const got = google.sent.map((m) => decrypt(m.data.e)).sort((a, z) => (z.tag ? 1 : 0) - (a.tag ? 1 : 0));
+      assert.deepEqual(got, [{ type: 'mail', from: 'mama@x.com', tag }, { type: 'mail', from: 'mama@x.com' }]);
+    });
+  });
+});
+
+test('"I have added you" reaches a phone once, and not somebody who knows the sender already', async () => {
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerDevice(b);
+      const add = (from) => post(b, '/api/contact-requests', { fromEmail: from, toEmail: 'oma@x.com' }, from);
+      await post(b, '/api/sync/push', { email: 'oma@x.com', contacts: { entries: { 'papa@x.com': { present: true, ts: 1 } } } }, 'oma@x.com');
+      await add('papa@x.com');
+      await add('mama@x.com');
+      await post(b, '/api/contact-requests/clear', { email: 'oma@x.com', fromEmail: 'mama@x.com' }, 'oma@x.com');
+      await add('mama@x.com');
+      await add('tante@x.com');
+      await until(() => google.sent.length === 2);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(google.sent.map((m) => decrypt(m.data.e)).map((m) => `${m.type} ${m.from}`).sort(), ['mail mama@x.com', 'mail tante@x.com']);
+    });
+  });
+});
+
+test('the administrators\' phones are told, only when switched on, without saying whom it is about', async () => {
+  const notice = (b, what, headers) => fetch(`${b}/internal/notice/${what}`, { method: 'POST', headers });
+  await withPush(async ({ env, google }) => {
+    await withBridge({ ...env, WEBCONFERENCE_ADMIN_NOTICES: '1', WEBCONFERENCE_PROXY_SECRET: 's' }, async (b) => {
+      const through = { 'x-proxy-secret': 's', 'content-type': 'application/json' };
+      await fetch(`${b}/api/push/register`, { method: 'POST', headers: { ...through, 'x-gate-email': 'oma@x.com' }, body: JSON.stringify({ email: 'oma@x.com', token: TOKEN, key: KEY, holderPub: OMA }) });
+      assert.deepEqual(await (await notice(b, 'backup')).json(), { sent: true });
+      assert.deepEqual(decrypt(google.sent[0].data.e), { type: 'notice', what: 'backup' });
+      for (const [what, headers] of [['backup', { 'x-forwarded-for': '10.0.0.1' }], ['request'], ['ok/x'], ['']]) assert.equal((await notice(b, what, headers)).status, 404);
+      for (const email of ['neu@x.com', 'neu@x.com', 'noch-neuer@x.com']) await fetch(`${b}/api/access-requests`, { method: 'POST', headers: through, body: JSON.stringify({ email }) });
+      await until(() => google.sent.length === 2);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.deepEqual(google.sent.slice(1).map((m) => decrypt(m.data.e)), [{ type: 'notice', what: 'request' }]);
+    });
+  }, { WEBCONFERENCE_ADMIN_EMAILS: 'oma@x.com' });
+  await withPush(async ({ env, google }) => {
+    await withBridge(env, async (b) => {
+      await registerDevice(b);
+      assert.deepEqual(await (await notice(b, 'server')).json(), { sent: false });
+      await post(b, '/api/access-requests', { email: 'neu@x.com' });
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(google.sent.length, 0);
+    });
+  }, { WEBCONFERENCE_ADMIN_EMAILS: 'oma@x.com' });
+});

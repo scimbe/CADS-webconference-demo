@@ -114,6 +114,7 @@ function createIceWatchdog(pc, { timeoutMs, onTrigger, now = () => Date.now(), s
   return {
     start() {
       if (startedAt !== null || done) return;
+      if (CONNECTED.has(pc.iceConnectionState)) { stop(); return; } // a fast path is up before the answer is processed
       startedAt = now();
       timer = setTimer(() => { timer = null; evaluate('timeout'); }, timeoutMs);
     },

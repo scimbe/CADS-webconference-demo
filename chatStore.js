@@ -63,6 +63,28 @@ export function fileType(mime, name) {
   return FILM_TYPES[/\.(\w+)$/.exec(name || '')?.[1].toLowerCase()] || mime;
 }
 
+// A family group (groups.js) is a conversation under an address instead of an e-mail. Its rows need no other shape: who wrote
+// one is the first line of its text or file name, inside what the encryption vouches for.
+export const isGroup = (to) => /^group:[0-9a-f]{32}$/.test(to);
+const withAuthor = (peerEmail, author, s) => (isGroup(peerEmail) ? `${author}\n${s ?? ''}` : s);
+function authorOf(peerEmail, s) {
+  if (!isGroup(peerEmail)) return { rest: s };
+  const at = String(s).indexOf('\n');
+  return { author: String(s).slice(0, at), rest: String(s).slice(at + 1) };
+}
+// Group messages begin with "👪 Familie: " and this invisible sign: a client without groups shows them in the private chat.
+export const GROUP_MARK = '\u2063';
+export function splitMark(s) {
+  const [all, mark = null] = /^([^\u2063\n]{1,60}): \u2063/.exec(s ?? '') || [''];
+  return { mark, rest: mark ? s.slice(all.length) : s };
+}
+
+// A full disk ends a transaction with abort only. Whoever waits for a write must hear of it.
+const written = (tx) => new Promise((resolve, reject) => {
+  tx.oncomplete = () => resolve();
+  tx.onabort = () => reject(Object.assign(new Error(`not stored: ${tx.error?.message || 'the browser gave up'}`), { notStored: true }));
+});
+
 // Deliberately NOT sorted. IndexedDB (DB_NAME below) is one shared,
 // origin-wide database -- it's how a browser that has EVER held more than
 // one local identity (loadOrCreateIdentity supports switching between
@@ -121,13 +143,16 @@ function openDb(onVersionChange) {
 // number of this installation. Older clients just see large numbers.
 const SEQ_STEP = 2 ** 20;
 const MAX_SEQ = 2 ** 52;
-const MAX_SEQ_JUMP = 2 ** 40; // a million messages ahead of us: not a clock but a mistake or an attack
+// A million messages in one day: not a clock but a mistake or an attack. Counted per day and not per message, or a few
+// thousand messages, each at the limit, would use up the range. A new device may well be thousands of messages behind.
+const MAX_SEQ_PER_DAY = 2 ** 40;
 
 class LamportClock {
   // highestKnown: where to go on if the stored clock is unusable
   constructor(email, highestKnown) {
     this.key = `ct-webconference-lamport:${email.toLowerCase()}`;
     this.deviceKey = `ct-webconference-seq-device:${email.toLowerCase()}`; // goes away together with the clock (forgetIdentityKeys)
+    this.dayKey = `ct-webconference-seq-day:${email.toLowerCase()}`;
     this.highestKnown = highestKnown;
     this.value = this._stored() ?? 0;
     this.lockName = `ct-webconference-lamport-lock:${this.key}`;
@@ -145,6 +170,14 @@ class LamportClock {
       localStorage.setItem(this.deviceKey, String(n));
     }
     return n;
+  }
+  // Where the clock stood when it was first pushed ahead today.
+  _startOfDay(known) {
+    const day = Math.floor(Date.now() / 86400000);
+    const [then, value] = (localStorage.getItem(this.dayKey) || '').split(' ').map(Number);
+    if (then === day && value <= known) return value;
+    localStorage.setItem(this.dayKey, `${day} ${known}`);
+    return known;
   }
   // CADS-webconference-demo#25: two tabs could both read the same
   // localStorage value, both increment, both write the same result --
@@ -179,7 +212,7 @@ class LamportClock {
     if (!isValidSeq(remoteSeq)) return;
     const stored = this._stored();
     const known = Math.max(this.value, stored ?? 0); // another tab may be further
-    if (remoteSeq <= known || remoteSeq - known > MAX_SEQ_JUMP) return;
+    if (remoteSeq <= known || remoteSeq - this._startOfDay(known) > MAX_SEQ_PER_DAY) return;
     this.value = remoteSeq;
     if (stored !== null) localStorage.setItem(this.key, String(remoteSeq)); // else tick() still has to repair it
   }
@@ -252,6 +285,7 @@ export class ChatStore {
         || (d.from !== 'me' && d.from !== 'peer')
         || !contentValid
         || !isValidSeq(d.seq)
+        || (isGroup(d.peerEmail) && typeof d.author !== 'string')
         || !Number.isFinite(d.ts)
       ) {
         return;
@@ -435,7 +469,7 @@ export class ChatStore {
   // own duplicate-return path, history(), and pendingOutbox() so all
   // three decode identically.
   async _decodeRecord(r) {
-    const base = { peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: !!r.pending, kind: r.kind || 'text' };
+    const base = this._plainFields(r);
     // CADS-webconference-demo#74: the row itself is handed to _decryptBytes,
     // which rebuilds and tries the AAD from its own plaintext fields -- if
     // any of them were tampered since encrypt time, none of the AAD
@@ -444,9 +478,18 @@ export class ChatStore {
     // placeholder instead of silently trusting the now-mismatched metadata.
     if (r.kind === 'file') {
       const bytes = await this._decryptBytes(r.iv, r.ciphertext, r);
-      return { ...base, fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, blob: new Blob([bytes], { type: fileType(r.fileMimeType, r.fileName) || 'application/octet-stream' }) };
+      return { ...base, blob: new Blob([bytes], { type: base.fileMimeType || 'application/octet-stream' }) };
     }
-    return { ...base, text: await this._decrypt(r.iv, r.ciphertext, r) };
+    const { author, rest } = authorOf(r.peerEmail, await this._decrypt(r.iv, r.ciphertext, r));
+    return { ...base, ...(author !== undefined && { author }), text: rest };
+  }
+
+  // Everything about a row that is not encrypted.
+  _plainFields(r) {
+    const base = { peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: !!r.pending, kind: r.kind || 'text', ...(r.todo && { todo: r.todo, of: r.of }) };
+    if (r.kind !== 'file') return base;
+    const { author, rest } = authorOf(r.peerEmail, r.fileName);
+    return { ...base, ...(author !== undefined && { author }), fileName: rest, fileMimeType: fileType(r.fileMimeType, rest), fileSize: r.fileSize };
   }
 
   // Records a message this device sent (seq from nextSeqForSend()) or
@@ -475,7 +518,13 @@ export class ChatStore {
   // Enforced here (not just capped in history()'s read path) so the DB
   // itself never grows past the cap regardless of how a caller later reads
   // it.
-  async record({ peerEmail, from, text, seq, received = false, pending = false, kind = 'text', fileName, fileMimeType, fileSize, fileBytes, ts = Date.now() }) {
+  //
+  // Groups: `author` is who wrote it; `todo` are the members it still has to be sent to, of `of`.
+  async record(message) {
+    const { peerEmail, from, seq, received = false, pending = false, kind = 'text', fileMimeType, fileSize, fileBytes, author, todo, of, ts = Date.now() } = message;
+    if (isGroup(peerEmail) && !author) throw new Error('a group message needs its author');
+    const text = withAuthor(peerEmail, author, message.text);
+    const fileName = withAuthor(peerEmail, author, message.fileName);
     if (received) this.clock.observe(seq);
     const conversation = conversationKey(this.identity.email, peerEmail);
     const db = await this._getDb();
@@ -534,43 +583,31 @@ export class ChatStore {
       iv,
       ciphertext,
       ...(kind === 'file' ? { fileName, fileMimeType, fileSize } : {}),
+      ...(todo && { todo, of }),
     };
     let duplicateRow = null;
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      const store = tx.objectStore(STORE);
-      if (received) {
-        const idx = store.index('byConversation');
-        const req = idx.getAll(IDBKeyRange.only([conversation, seq]));
-        req.onsuccess = () => {
-          const duplicate = req.result.find((r) => r.from === from);
-          if (duplicate) {
-            duplicateRow = duplicate; // don't add -- let this transaction complete with nothing written
-            return;
-          }
-          store.add(record);
-        };
-        req.onerror = () => reject(req.error);
-      } else {
-        store.add(record); // 'me' sends are never duplicate-checked -- see the comment above
-      }
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
-    });
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    if (received) {
+      store.index('byConversation').getAll(IDBKeyRange.only([conversation, seq])).onsuccess = (ev) => {
+        duplicateRow = ev.target.result.find((r) => r.from === from) || null;
+        if (!duplicateRow) store.add(record); // else let this transaction complete with nothing written
+      };
+    } else {
+      store.add(record); // 'me' sends are never duplicate-checked -- see the comment above
+    }
+    await written(tx);
     if (duplicateRow) {
-      try {
-        return { ...await this._decodeRecord(duplicateRow), known: true };
-      } catch {
-        // Synced from another device of this account that has a key of its own (see mergeEncryptedRow): it can never be
-        // read here, and used to make this throw for ever, so the mailbox stayed stuck on this message.
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORE, 'readwrite');
-          tx.objectStore(STORE).delete(duplicateRow.id);
-          tx.objectStore(STORE).add(record);
-          tx.oncomplete = resolve;
-          tx.onerror = () => reject(tx.error);
-        });
-      }
+      const known = await this._decodeRecord(duplicateRow).catch(() => null);
+      // Two members of a group may have hit the same number, and nobody must be able to suppress another one's message.
+      if (known && known.author !== author) return this.record({ ...message, seq: seq + 1 });
+      if (known) return { ...known, known: true };
+      // Synced from another device of this account that has a key of its own (see mergeEncryptedRow): it can never be
+      // read here, and used to make this throw for ever, so the mailbox stayed stuck on this message.
+      const again = db.transaction(STORE, 'readwrite');
+      again.objectStore(STORE).delete(duplicateRow.id);
+      again.objectStore(STORE).add(record);
+      await written(again);
     }
     // CADS-webconference-demo#77: prune the oldest records past
     // MAX_MESSAGES_PER_CONVERSATION, oldest-first, right after a successful
@@ -581,10 +618,10 @@ export class ChatStore {
     // than the flood this guards against; a real flood is peer-authored
     // (from:'peer', received:true) or a runaway local sender hitting its
     // own cap, neither of which this exemption weakens in practice.
-    await this._pruneConversation(db, conversation);
-    const decoded = kind === 'file'
-      ? { peerEmail: record.peerEmail, seq, from, ts: record.ts, pending, kind, fileName, fileMimeType: fileType(fileMimeType, fileName), fileSize, blob: new Blob([fileBytes], { type: fileType(fileMimeType, fileName) || 'application/octet-stream' }) }
-      : { peerEmail: record.peerEmail, seq, from, text, ts: record.ts, pending, kind };
+    await this._pruneConversation(db, conversation).catch(() => {}); // the message is stored all the same
+    const decoded = { ...this._plainFields(record), ...(author && isGroup(peerEmail) && { author }) };
+    if (kind === 'file') decoded.blob = new Blob([fileBytes], { type: decoded.fileMimeType || 'application/octet-stream' });
+    else decoded.text = message.text;
     // Blob is part of the structured-clone algorithm BroadcastChannel uses,
     // same as every other field here -- no special-casing needed for the
     // file case versus text.
@@ -610,24 +647,18 @@ export class ChatStore {
     });
     const overflow = count - MAX_MESSAGES_PER_CONVERSATION;
     if (overflow <= 0) return;
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      const idx = tx.objectStore(STORE).index('byConversation');
-      const range = IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity]);
-      let deleted = 0;
-      idx.openCursor(range).onsuccess = (ev) => {
-        const cursor = ev.target.result;
-        if (!cursor || deleted >= overflow) return resolve();
-        if (cursor.value.pending) {
-          cursor.continue(); // never prune an undelivered outgoing draft -- see record()'s comment
-          return;
-        }
+    const tx = db.transaction(STORE, 'readwrite');
+    let deleted = 0;
+    tx.objectStore(STORE).index('byConversation').openCursor(IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity])).onsuccess = (ev) => {
+      const cursor = ev.target.result;
+      if (!cursor || deleted >= overflow) return;
+      if (!cursor.value.pending) { // never prune an undelivered outgoing draft -- see record()'s comment
         cursor.delete();
         deleted++;
-        cursor.continue();
-      };
-      tx.onerror = () => reject(tx.error);
-    });
+      }
+      cursor.continue();
+    };
+    await written(tx);
   }
 
   async _recordsForConversation(peerEmail) {
@@ -678,10 +709,7 @@ export class ChatStore {
       records.map(async (r) => {
         try {
           if (r.kind === 'file' && r.fileSize > BIG_FILE_BYTES) {
-            return {
-              peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: !!r.pending, kind: 'file',
-              fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, load: async () => (await this._decodeRecord(r)).blob,
-            };
+            return { ...this._plainFields(r), load: async () => (await this._decodeRecord(r)).blob };
           }
           return await this._decodeRecord(r);
         } catch {
@@ -715,13 +743,8 @@ export class ChatStore {
       tx.onerror = () => reject(tx.error);
     });
     if (!row) return null;
-    const base = { peerEmail: row.peerEmail, seq: row.seq, from: row.from, ts: row.ts, pending: !!row.pending, kind: row.kind || 'text' };
-    if (row.kind === 'file') return { ...base, fileName: row.fileName, fileMimeType: row.fileMimeType, fileSize: row.fileSize };
-    try {
-      return { ...base, text: await this._decrypt(row.iv, row.ciphertext, row) };
-    } catch {
-      return { ...base, text: '', corrupted: true };
-    }
+    if (row.kind === 'file') return this._plainFields(row);
+    return this._decodeRecord(row).catch(() => ({ ...this._plainFields(row), text: '', corrupted: true }));
   }
 
   // Outbox: every not-yet-delivered outgoing message for one peer, oldest
@@ -748,9 +771,9 @@ export class ChatStore {
         // stuck pending forever instead of surfacing why). Passing `r` now,
         // same as _decodeRecord already does.
         if (r.kind === 'file') {
-          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'file', fileName: r.fileName, fileMimeType: fileType(r.fileMimeType, r.fileName), fileSize: r.fileSize, load: () => this._decryptBytes(r.iv, r.ciphertext, r) });
+          out.push({ ...this._plainFields(r), load: () => this._decryptBytes(r.iv, r.ciphertext, r) });
         } else {
-          out.push({ peerEmail: r.peerEmail, seq: r.seq, from: r.from, ts: r.ts, pending: true, kind: 'text', text: await this._decrypt(r.iv, r.ciphertext, r) });
+          out.push(await this._decodeRecord(r));
         }
       } catch {
         // Undecryptable pending row -- can't resend content we can't read.
@@ -769,30 +792,32 @@ export class ChatStore {
   // past a match instead of stopping, so a duplicate-seq row surviving
   // from before that fix (or from a peer that never got it) still gets
   // fully cleared instead of leaving a stray duplicate stuck pending.
-  async markDelivered(peerEmail, seq) {
+  //
+  // Groups: todo are the members who do not have it yet. Until `final` it stays in the outbox for them.
+  async markDelivered(peerEmail, seq, { todo = [], final = true } = {}) {
     const db = await this._getDb();
     const conversation = conversationKey(this.identity.email, peerEmail);
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      const idx = tx.objectStore(STORE).index('byConversation');
-      const range = IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity]);
-      idx.openCursor(range).onsuccess = (ev) => {
-        const cursor = ev.target.result;
-        if (!cursor) return resolve();
-        if (cursor.value.seq === seq && cursor.value.pending) {
-          // Integration fix on top of #166: rowsSince() cursors by the auto-increment `id`, so a row that is
-          // flipped to delivered IN PLACE keeps its old (low) id -- if a newer row was already pushed in the
-          // meantime (e.g. a message from the peer arrived while this one was queued), the push cursor is past
-          // it and it would never reach the other devices. Re-insert it so its id is the moment it became
-          // eligible for sync. (conversation, seq, from, ciphertext and the AAD do not involve `id`.)
-          const { id, ...rest } = cursor.value;
-          cursor.delete();
-          tx.objectStore(STORE).add({ ...rest, pending: false });
-        }
-        cursor.continue();
-      };
-      tx.onerror = () => reject(tx.error);
-    });
+    const tx = db.transaction(STORE, 'readwrite');
+    const idx = tx.objectStore(STORE).index('byConversation');
+    const range = IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity]);
+    idx.openCursor(range).onsuccess = (ev) => {
+      const cursor = ev.target.result;
+      if (!cursor) return;
+      if (cursor.value.seq === seq && cursor.value.pending && !final) {
+        cursor.update({ ...cursor.value, todo });
+      } else if (cursor.value.seq === seq && cursor.value.pending) {
+        // Integration fix on top of #166: rowsSince() cursors by the auto-increment `id`, so a row that is
+        // flipped to delivered IN PLACE keeps its old (low) id -- if a newer row was already pushed in the
+        // meantime (e.g. a message from the peer arrived while this one was queued), the push cursor is past
+        // it and it would never reach the other devices. Re-insert it so its id is the moment it became
+        // eligible for sync. (conversation, seq, from, ciphertext and the AAD do not involve `id`.)
+        const { id, ...rest } = cursor.value;
+        cursor.delete();
+        tx.objectStore(STORE).add({ ...rest, ...(rest.todo && { todo }), pending: false });
+      }
+      cursor.continue();
+    };
+    await written(tx);
   }
 
   // CADS-webconference-demo#87/#88/#166: raw (still-encrypted) rows for a
@@ -814,7 +839,9 @@ export class ChatStore {
   // it, regardless of what seq it carries or when it becomes non-pending.
   async rowsSince(peerEmail, sinceId) {
     const records = await this._recordsForConversation(peerEmail);
-    const rows = records.filter((r) => r.id > (sinceId || 0) && !r.pending && !(r.kind === 'file' && r.fileSize > BIG_FILE_BYTES));
+    // A group message counts as sent once somebody has it: one member without a device must not hold it back for days.
+    const sent = (r) => !r.pending || (r.todo && r.todo.length < r.of);
+    const rows = records.filter((r) => r.id > (sinceId || 0) && sent(r) && !(r.kind === 'file' && r.fileSize > BIG_FILE_BYTES));
     return Promise.all(rows.map(async (r) => (r.ciphertext instanceof Blob
       ? { ...r, ciphertext: Array.from(new Uint8Array(await r.ciphertext.arrayBuffer())) } : r)));
   }
@@ -850,6 +877,8 @@ export class ChatStore {
     // this one: stored, it would take the place of the copy the mailbox brings.
     let decoded;
     try { decoded = await this._decodeRecord(record); } catch { return null; }
+    // A group message that a client without groups took for a private one. This device gets its own copy from the mailbox.
+    if (!isGroup(peerEmail) && row.from === 'peer' && splitMark(decoded.text ?? decoded.fileName).mark) return null;
     // Robustness audit finding, same shape and same fix as record()'s own
     // (see its comment): the check-for-existing and the add used to run in
     // two separate transactions, leaving a real TOCTOU window for two
@@ -860,24 +889,15 @@ export class ChatStore {
     // fit inside one transaction directly, no restructuring needed beyond
     // that.
     let isDuplicate = false;
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      const store = tx.objectStore(STORE);
-      const idx = store.index('byConversation');
-      const req = idx.getAll(IDBKeyRange.only([conversation, row.seq]));
-      req.onsuccess = () => {
-        if (req.result.some((r) => r.from === row.from)) {
-          isDuplicate = true;
-          return;
-        }
-        store.add(record);
-      };
-      req.onerror = () => reject(req.error);
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
-    });
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    store.index('byConversation').getAll(IDBKeyRange.only([conversation, row.seq])).onsuccess = (ev) => {
+      isDuplicate = ev.target.result.some((r) => r.from === row.from);
+      if (!isDuplicate) store.add(record);
+    };
+    await written(tx);
     if (isDuplicate) return null;
-    await this._pruneConversation(db, conversation);
+    await this._pruneConversation(db, conversation).catch(() => {});
     this.channel.postMessage(decoded);
     this._notify(decoded);
     return decoded;

@@ -226,18 +226,23 @@
  .chat-log{flex:1;overflow-y:auto;padding:.8rem 1rem;display:flex;flex-direction:column;gap:.5rem;font-size:.86rem}
  .chat-msg{max-width:85%;padding:.45rem .7rem;border-radius:10px;background:var(--panel2);border:1px solid var(--line);word-break:break-word}
  .chat-msg.me{align-self:flex-end;background:rgba(95,184,171,.14);border-color:rgba(95,184,171,.3)}
- .chat-msg .meta{font-family:var(--mono);font-size:.68rem;color:var(--muted);margin-top:.15rem}
+ .chat-msg .meta{font-size:.875rem;color:var(--muted);margin-top:.15rem}
+ .chat-msg .not-yet{display:block;font-size:.875rem}
+ .chat-author{font-size:.9rem;font-weight:700;color:var(--accent2);margin-bottom:.1rem}
+ .voice-player{display:flex;align-items:center;gap:.8rem;min-height:3.4rem;padding:.3rem 1.1rem .3rem .4rem;border:0;border-radius:99px;background:#1b2233;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}
+ .voice-player span[aria-hidden]{display:grid;place-items:center;width:2.8rem;height:2.8rem;flex-shrink:0;border-radius:50%;background:rgba(255,255,255,.18);font-size:1.3rem;line-height:1}
+ .voice-player .voice-label{font-variant-numeric:tabular-nums;text-align:left}
  .peer-note{font-size:.95rem!important;font-family:inherit!important;text-align:center}
- .chat-msg.system{align-self:center;background:transparent;border:none;color:var(--muted);font-size:.78rem;font-family:var(--mono)}
+ .chat-msg.system{align-self:center;background:transparent;border:none;color:var(--muted);font-size:.875rem;text-align:center}
  /* CADS-webconference-demo#50 */
  .chat-file-image{display:block;max-width:100%;max-height:14rem;border-radius:7px;object-fit:cover}
  :is(#app-download,#app-update-btn)[hidden]{display:none!important}
  .chat-video{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.5rem;width:15rem;max-width:100%;aspect-ratio:16/10;border:0;border-radius:8px;background:#1b2233;color:#fff;font:inherit;cursor:pointer}
  .chat-video::before{content:'▶';display:grid;place-items:center;width:4rem;height:4rem;padding-left:.3rem;border-radius:50%;background:rgba(255,255,255,.18);font-size:1.8rem}
  .chat-file-load{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.6rem .8rem;min-height:3rem;cursor:pointer}
- .chat-file-link{display:inline-flex;align-items:center;gap:.35rem;color:var(--accent2);text-decoration:none;font-weight:600}
+ .chat-file-link{display:inline-flex;align-items:center;min-height:3rem;gap:.35rem;color:var(--accent2);text-decoration:none;font-weight:600}
  .chat-file-link:hover{text-decoration:underline}
- .chat-file-size{display:block;font-family:var(--mono);font-size:.72rem;color:var(--muted);margin-top:.15rem}
+ .chat-file-size{display:block;font-size:.875rem;color:var(--muted);margin-top:.15rem}
  .chat-form{display:flex;gap:.5rem;padding:.7rem;border-top:1px solid var(--line)}
  .chat-form input{flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:.5rem .7rem;font:inherit;font-size:.85rem}
  .chat-form input:focus{outline:none;border-color:var(--accent2)}
@@ -282,12 +287,33 @@
  .overlay-scrim[hidden]{display:none} /* same [hidden]-vs-display:flex pattern as #messenger-shell above */
  .overlay-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
   padding:1.6rem 1.5rem;max-width:26rem;width:100%;box-shadow:0 24px 70px rgba(0,0,0,.5)}
- /* one sentence and one large button when a login is needed; the legal links stay */
- body:has(#id-gate-required:not([hidden])) :is(#site-hero,.eyebrow,#setup-screen h1,#id-badge,#why-different,.support-note,.support-links){display:none}
+ /* one sentence and one large button when a login is needed, and nothing else behind the first question; the legal links stay */
+ body:is(:has(#id-gate-required:not([hidden])),:has(#confirm-overlay:not([hidden])):has(#setup-screen:not([hidden])),.kid *) :is(#site-hero,.eyebrow,#setup-screen h1,#id-badge,#why-different,.support-note,.support-links){display:none}
+ body:has(#confirm-overlay:not([hidden])):has(#setup-screen:not([hidden])):has(#id-entry[hidden]) .setup-grid{visibility:hidden}
+ /* in the simple view a tap beside a button must not lead away */
+ body:has(#simple-screen:not([hidden])) :is(.support-note,.support-links){display:none}
+ body:has(#simple-screen:not([hidden])) footer.support{margin-top:6rem;border-top-color:transparent;opacity:.75}
  body:has(#id-gate-required:not([hidden])) .setup-grid{grid-template-columns:1fr;max-width:26rem;margin:0 auto}
  body:has(#id-gate-required:not([hidden])) #landing-main{padding-top:3rem}
  #id-gate-required{text-align:center;font-size:1.3rem}
  #id-gate-login-btn{width:100%;min-height:4rem;font-size:1.4rem;justify-content:center}
+ #group-dialog .overlay-panel{display:flex;flex-direction:column;gap:.9rem;max-height:100%;overflow-y:auto}
+ #group-dialog :is(h3,h4,p){margin:0}
+ #group-dialog h4{font-size:1rem}
+ #group-dialog input[type="text"]{width:100%;flex-shrink:0;min-height:3.2rem;background:var(--bg);border:1px solid var(--line);border-radius:10px;color:var(--text);padding:.5rem .9rem;font:inherit;font-size:1.1rem}
+ .group-emoji{display:grid;grid-template-columns:repeat(8,1fr);gap:.3rem;flex-shrink:0}
+ @media (max-width:520px){.group-emoji{grid-template-columns:repeat(4,1fr)}}
+ .group-emoji button{min-height:3rem;border:2px solid transparent;border-radius:12px;background:var(--panel2);font-size:1.6rem;line-height:1;padding:0;cursor:pointer}
+ .group-emoji button[aria-pressed="true"]{border-color:var(--accent2)}
+ .group-people{flex:0 1 auto;min-height:7.4rem;overflow-y:auto;border:1px solid var(--line);border-radius:10px}
+ .group-people label{display:flex;align-items:center;gap:.9rem;min-height:3.5rem;padding:.4rem .9rem;font-size:1.05rem;cursor:pointer;overflow-wrap:anywhere}
+ .group-people label+label{border-top:1px solid var(--line-soft)}
+ .group-people input{width:1.6rem;height:1.6rem;flex-shrink:0;accent-color:var(--accent2)}
+ .group-people p{padding:1rem}
+ #group-dialog .group-problem{color:var(--danger);font-weight:600}
+ .group-problem:empty{display:none}
+ #new-group-btn{flex-shrink:0;min-height:3rem;margin:.5rem .9rem;border:1px dashed var(--line);border-radius:12px;background:none;color:var(--text);font:inherit;font-weight:600;cursor:pointer}
+ #new-group-btn:hover{background:var(--panel2)}
  .overlay-panel h3{font-size:1.1rem;margin:0 0 .7rem}
  .overlay-panel p{font-size:.9rem;color:var(--muted2);margin:0 0 1.3rem;line-height:1.55;white-space:pre-line} /* pre-line so a \n\n in an overlay body (e.g. the pairing-code message) still breaks like it did in the native alert() it replaced */
  .overlay-panel .row button{min-height:3rem}
@@ -343,6 +369,9 @@
  .msg-brand .flame{width:8px;height:8px;border-radius:50%;background:var(--accent2);box-shadow:0 0 0 3px rgba(95,184,171,.2)}
  .msg-icon-btn{font-family:inherit;background:transparent;border:none;color:var(--muted2);font-size:1.15rem;cursor:pointer;
   width:3rem;height:3rem;flex-shrink:0;border-radius:50%;display:flex;align-items:center;justify-content:center;transition:background .12s}
+ .msg-icon-btn[hidden]{display:none}
+ #msg-menu-toggle{position:relative}
+ #menu-badge{position:absolute;top:.1rem;right:0;font-size:.875rem}
  .msg-icon-btn:hover{background:var(--panel2);color:var(--text)}
  .msg-menu{position:absolute;top:3.5rem;right:1rem;z-index:5;background:var(--panel);border:1px solid var(--line);
   border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.35);padding:1rem;width:22rem;max-height:calc(100% - 4.5rem);overflow-y:auto;font-size:.9rem}
@@ -350,7 +379,7 @@
  .msg-menu-header{display:none}
  .msg-menu-email{font-size:.82rem;color:var(--muted2);word-break:break-all;padding-bottom:.7rem}
  .msg-menu a.logout{display:block;padding:.9rem 0;border-top:1px solid var(--line-soft);color:var(--danger);text-decoration:none;font-weight:600}
- .msg-menu .transport-toggle{display:flex;align-items:center;gap:.7rem;padding:.8rem 0;border-top:1px solid var(--line-soft);color:var(--muted2)}
+ .msg-menu .transport-toggle{display:flex;align-items:center;gap:.7rem;min-height:3rem;padding:.8rem 0;font-size:.95rem;cursor:pointer;border-top:1px solid var(--line-soft);color:var(--muted2)}
  .msg-menu .transport-toggle input{width:1.15rem;height:1.15rem;flex-shrink:0}
  .msg-menu details{margin:0;max-width:none;font-size:inherit;border-top:1px solid var(--line-soft)}
  .msg-menu summary{padding:.85rem 0;color:var(--text)}
@@ -376,7 +405,7 @@
  @media (min-width:860px){.msg-list-pane{width:23rem;flex-shrink:0}}
  .msg-search-row{flex-shrink:0;padding:.7rem .9rem;border-bottom:1px solid var(--line-soft)}
  .msg-search-row input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:99px;color:var(--text);
-  padding:.55rem 1rem;font:inherit;font-size:.86rem}
+  min-height:3rem;padding:.55rem 1rem;font:inherit;font-size:1rem}
  .msg-search-row input:focus{outline:none;border-color:var(--accent2)}
 
  .msg-tabs{flex-shrink:0;display:flex;gap:.4rem;padding:.5rem .9rem;border-bottom:1px solid var(--line-soft)}
@@ -394,8 +423,8 @@
  .msg-row-body{flex:1;min-width:0}
  .msg-row-top{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem}
  .msg-row-name{font-size:.92rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- .msg-row-time{font-size:.72rem;font-family:var(--mono);color:var(--muted);flex-shrink:0}
- .msg-row-preview{font-size:.82rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.15rem}
+ .msg-row-time{font-size:.875rem;color:var(--muted);flex-shrink:0}
+ .msg-row-preview{font-size:.9rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.15rem}
  .msg-row-preview .you{color:var(--muted2)}
  .msg-chat-list li[data-online="1"] .msg-row-name::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;
   background:var(--accent2);margin-left:.45rem;box-shadow:0 0 0 2px rgba(95,184,171,.2)}
@@ -418,11 +447,16 @@
  .msg-row-missed{font-size:.86rem;font-weight:700;color:var(--danger);margin-top:.15rem}
  li.unread .msg-row-time{color:var(--accent2)}
  li.unread .msg-row-time::after{content:"";display:inline-block;width:.6rem;height:.6rem;border-radius:50%;background:var(--accent2);margin-left:.4rem}
- .msg-day{align-self:center;background:var(--panel2);color:var(--muted);font-size:.72rem;border-radius:99px;padding:.2rem .7rem;margin:.3rem 0}
+ .msg-day{align-self:center;background:var(--panel2);color:var(--muted);font-size:.875rem;border-radius:99px;padding:.2rem .7rem;margin:.3rem 0}
  .msg-conv-messages .chat-msg .meta{text-align:right}
 
  .msg-request-actions{display:flex;gap:.4rem;flex-shrink:0}
- .msg-request-actions button{font-family:inherit;border-radius:99px;padding:.35rem .8rem;font-size:.78rem;font-weight:600;cursor:pointer}
+ #waiting-request{flex:none;background:rgba(95,184,171,.1)}
+ .msg-tabs:has(#tab-requests.active) ~ #waiting-request{display:none}
+ :is(#waiting-request,#requests-list,#access-requests-list) li:not(.msg-empty){flex-wrap:wrap;cursor:default}
+ :is(#waiting-request,#requests-list,#access-requests-list) .msg-row-body{min-width:11rem;overflow-wrap:anywhere}
+ :is(#waiting-request,#requests-list) .msg-row-preview{white-space:normal}
+ .msg-request-actions button{font-family:inherit;border-radius:99px;min-height:3rem;padding:.35rem 1.1rem;font-size:1rem;font-weight:600;cursor:pointer}
  .msg-request-actions button.accept{background:var(--accent2);color:#08211d;border:none}
  .msg-request-actions button.decline{background:transparent;color:var(--muted2);border:1px solid var(--line)}
 
@@ -436,10 +470,10 @@
  .msg-conv-title{flex:1;min-width:0;display:flex;align-items:center;gap:.7rem;background:none;border:none;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer}
  .msg-conv-title-text{min-width:0;display:flex;flex-direction:column}
  #conv-name{font-size:1rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- .msg-conv-status{font-size:.74rem;font-family:var(--mono);color:var(--muted)}
+ .msg-conv-status{font-size:.9rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .msg-conv-status[data-online="1"]{color:var(--accent2)}
  .msg-conv-messages{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:1rem;display:flex;flex-direction:column;gap:.5rem}
- .msg-conv-note{padding:0 1rem;font-size:.8rem;color:var(--muted);text-align:center}
+ .msg-conv-note{padding:0 1rem;font-size:.95rem;color:var(--muted);text-align:center}
  .msg-conv-input{flex-shrink:0;padding:.8rem .9rem calc(.8rem + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
  .msg-start-call-btn{width:100%;font-family:inherit;background:var(--accent2);color:#08211d;border:none;border-radius:99px;
   padding:.75rem 1rem;font-size:.92rem;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:.5rem}
@@ -447,10 +481,11 @@
  .msg-start-call-btn:disabled{opacity:.5;cursor:not-allowed}
  #msg-compose-form{display:flex;gap:.5rem;align-items:center;padding-bottom:.4rem}
  #msg-compose-input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:99px;color:var(--text);
-  padding:.6rem 1rem;font:inherit;font-size:.92rem}
+  min-height:3rem;padding:.6rem 1rem;font:inherit;font-size:1rem}
  #msg-compose-input:focus{outline:none;border-color:var(--accent2)}
  #msg-compose-form #msg-attach-btn{background:none;color:var(--accent2);font-size:1.6rem}
- #msg-compose-form .msg-start-call-btn{width:auto;flex-shrink:0;padding:.6rem .9rem;font-size:1.05rem;aspect-ratio:1;border-radius:50%}
+ #msg-compose-form[hidden]{display:none}
+ #msg-compose-form .msg-start-call-btn{width:3rem;height:3rem;flex-shrink:0;padding:0;font-size:1.05rem;aspect-ratio:1;border-radius:50%}
  .chat-msg .pending-mark{font-size:.7rem;margin-left:.35rem}
 
  @media (max-width:859px){
@@ -567,7 +602,7 @@
 <section id="messenger-shell" hidden>
   <div class="msg-topbar">
     <div class="msg-brand"><span class="flame"></span>Messages</div>
-    <button class="msg-icon-btn" id="msg-menu-toggle" type="button" aria-label="Menu">⋮</button>
+    <button class="msg-icon-btn" id="msg-menu-toggle" type="button" aria-label="Menu">⋮<span class="msg-tab-badge" id="menu-badge" hidden>0</span></button>
   </div>
 
   <!-- CADS-webconference-demo#38 (finding 1): the messenger's own background
@@ -731,6 +766,8 @@
         <button class="msg-tab active" id="tab-chats" type="button">Chats</button>
         <button class="msg-tab" id="tab-requests" type="button">Requests<span class="msg-tab-badge" id="requests-badge" hidden>0</span></button>
       </div>
+      <button id="new-group-btn" type="button">👪 New group</button>
+      <ul class="msg-chat-list" id="waiting-request" hidden></ul>
       <ul class="msg-chat-list" id="contacts-list">
         <li class="msg-empty" id="contacts-empty">No contacts yet — add one by email above.</li>
       </ul>
@@ -755,7 +792,7 @@
         </div>
         <div class="msg-conv-messages" id="conv-messages"></div>
         <button class="decline" id="btn-cancel-call" type="button" hidden style="margin:0 .9rem .6rem;min-height:3rem">Cancel call</button>
-        <div class="msg-conv-note" id="call-note"></div>
+        <div class="msg-conv-note" id="call-note" role="status"></div>
         <!-- Text is composable any time, even while the peer is offline --
              it's stored locally (chatStore's outbox) and only actually
              leaves the device once a live call's chat channel opens, the
@@ -900,6 +937,10 @@
         <span class="simple-tile-icon" aria-hidden="true">😍</span>
         <span class="simple-tile-name">Stickers</span>
       </button>
+      <button type="button" id="simple-camera-btn" class="simple-tile simple-tile-practice">
+        <span class="simple-tile-icon" aria-hidden="true">📷</span>
+        <span class="simple-tile-name">Photo</span>
+      </button>
       <button type="button" id="simple-post-btn" class="simple-tile simple-tile-practice">
         <span class="simple-tile-icon" aria-hidden="true">💌</span>
         <span class="simple-tile-name">Mail</span>
@@ -920,7 +961,7 @@
      showIncoming/clearIncoming keep working exactly as before, only the
      surrounding markup/classes changed. Top level, not inside #messenger-shell: the
      simple view hides that one, and a call could be heard there but not answered. -->
-<div class="overlay-scrim" id="incoming-card" hidden>
+<div class="overlay-scrim" id="incoming-card" role="dialog" aria-modal="true" aria-labelledby="incoming-who" tabindex="-1" hidden>
   <div class="overlay-panel incoming-call">
     <h3>Incoming call</h3>
     <p>from <b id="incoming-from"></b></p>
@@ -973,6 +1014,7 @@
     <div id="action-sheet-items"></div>
   </div>
 </div>
+<div class="overlay-scrim" id="group-dialog" role="dialog" aria-modal="true" aria-labelledby="group-dialog-title" hidden></div>
 <div class="overlay-scrim" id="confirm-overlay" hidden>
   <div class="overlay-panel">
     <h3 id="confirm-overlay-title"></h3>

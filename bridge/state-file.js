@@ -15,7 +15,8 @@ function setAside(file) {
 }
 
 // -> the content, or undefined when there is none. `valid` tells whether parsed content has the expected shape.
-function loadJson(file, valid) {
+// onDamage is called when the content is not the latest one.
+function loadJson(file, valid, onDamage = () => {}) {
   const read = (name) => {
     const value = JSON.parse(fs.readFileSync(name, 'utf8'));
     if (!valid(value)) throw new Error('unexpected content');
@@ -27,6 +28,7 @@ function loadJson(file, valid) {
     console.error(`bridge: could not load ${file} (${e.code || e.name})`);
   }
   setAside(file);
+  onDamage();
   try {
     const value = read(`${file}.bak`);
     fs.copyFileSync(`${file}.bak`, file);

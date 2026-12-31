@@ -27,7 +27,9 @@
 // module-level import like any other now, no longer a circular one.
 
 import { storageKeyFor, loadOrCreateIdentity, loadStoredIdentity, saveStoredIdentity, identityCreatedAt } from './identity.js';
-import { api } from './contacts.js';
+import { api, nameMapFor, localSetFor } from './contacts.js';
+import { photosFor, photoFromFile } from './kid-store.js';
+import { isGroup } from './chatStore.js';
 import { t } from './texts.js';
 import { showConfirmOverlay, showAlertOverlay, closeConfirmOverlay, idEntry, log } from './ui-dom.js';
 
@@ -80,6 +82,45 @@ async function pairingDecrypt(sharedKey, iv, ciphertext) {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
+// Names, pinned people and photos exist only on the devices. They travel with the identity in a field of its own, so an old
+// page on either side simply does without them. The bridge takes 64 KB, and every byte becomes about 3.6 characters there.
+const MOST_ALONG = 16_500;
+const ALONG_PHOTO_SIDE = 112;
+const listOf = (key) => { try { return JSON.parse(localStorage.getItem(key)) || {}; } catch (_) { return {}; } };
+async function smallPhoto(url) {
+  const image = new Image();
+  image.src = url;
+  await image.decode();
+  return photoFromFile(image, ALONG_PHOTO_SIDE);
+}
+// Never a reason for the pairing itself to fail: without `along` it goes on as before.
+const packAlong = (identity) => pack(identity).catch((e) => { log(`names and photos stay here: ${e.message || e}`); });
+async function pack(identity) {
+  const email = identity.email.toLowerCase();
+  const size = (along) => new TextEncoder().encode(JSON.stringify({ ...identity, along })).length;
+  const along = { pins: localSetFor('simple-pins', email).all(), names: listOf(`ct-webconference-names:${email}`), photos: {} };
+  if (size(along) > MOST_ALONG) return undefined;
+  const photos = Object.entries(photosFor(email).all());
+  photos.sort(([a], [b]) => along.pins.includes(b) - along.pins.includes(a));
+  for (const [who, url] of photos) {
+    const small = await smallPhoto(url).catch(() => null);
+    if (small && size({ ...along, photos: { ...along.photos, [who]: small } }) <= MOST_ALONG) along.photos[who] = small;
+  }
+  return along;
+}
+// Only what is missing here: whatever somebody has set on this device stays.
+function applyAlong(email, along) {
+  try {
+    const names = nameMapFor(email);
+    for (const [who, name] of Object.entries(along?.names || {})) if (typeof name === 'string' && !names.get(who)) names.set(who, name.slice(0, 200));
+    const pins = localSetFor('simple-pins', email);
+    // not the groups: whether the child may see one is asked on its own tablet
+    for (const who of along?.pins || []) if (typeof who === 'string' && !isGroup(who) && !(who.toLowerCase() in pins.entriesRaw())) pins.add(who);
+    const photos = photosFor(email);
+    for (const [who, url] of Object.entries(along?.photos || {})) if (/^data:image\/jpeg;base64,/.test(url) && !photos.get(who)) photos.set(who, url);
+  } catch (e) { log(`names and photos did not come along: ${e.message || e}`); }
+}
+
 // NEW device side: generates an ephemeral keypair, publishes it under a
 // fresh code, shows the code to the user, and polls until an
 // already-paired device delivers the real identity encrypted to it (or
@@ -106,14 +147,15 @@ async function pairAsNewDevice(email) {
     if (poll.ready) {
       if (!cancelled) closeConfirmOverlay();
       const sharedKey = await pairingSharedKey(keyPair.privateKey, pubJwk, poll.oldDevicePubKeyJwk, code, 'decrypt');
-      let receivedIdentity;
+      let receivedIdentity, along;
       try {
-        receivedIdentity = await pairingDecrypt(sharedKey, poll.iv, poll.ciphertext);
+        ({ along, ...receivedIdentity } = await pairingDecrypt(sharedKey, poll.iv, poll.ciphertext));
       } catch (e) {
         throw new Error(t('Please close and open the app on both devices and try again.'));
       }
       // The bridge must not be able to slip in the account of somebody else.
       if (receivedIdentity.email?.toLowerCase() !== email.toLowerCase()) throw new Error(t('The other device is signed in with a different e-mail address.'));
+      applyAlong(email, along);
       const key = storageKeyFor(email);
       // CADS-webconference-demo#119 follow-up: this reads-then-writes the
       // SAME localStorage key identity.js's loadOrCreateIdentity does, so it
@@ -184,6 +226,7 @@ export {
   pairingSharedKey,
   pairingEncrypt,
   pairingDecrypt,
+  packAlong,
   pairAsNewDevice,
   loadOrPairIdentity,
 };

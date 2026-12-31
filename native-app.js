@@ -2,7 +2,10 @@
 // this client in a WebView and injects `familyApp`, a message channel only this origin gets. In a normal browser
 // `familyApp` does not exist and everything here does nothing.
 //
-// To the app:   {type:'hello'}, {type:'contacts', contacts, blocked, onlyContacts, kid}, {type:'signed-out'},
+// To the app:   {type:'hello'}, {type:'signed-out'},
+//               {type:'contacts', contacts, blocked, onlyContacts, kid, groups}  who may ring, and under which name. groups: tag
+//                                              of a family group -> whether it may notify; false if it is muted or, in
+//                                              kids' mode, not allowed for the child. Older apps ignore it
 //               {type:'call-gone'}             the call answered on the app's screen cannot be joined any more
 //               {type:'layers', open}          whether a back gesture has something to close in here
 //               {type:'call-with', email}      this page is a call with this person
@@ -83,9 +86,9 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
 }
 
 // The app rings before this client is running, so it needs its own copy of who may ring and under which name.
-function shareContacts({ contacts, blocked, onlyContacts, kid }) {
+function shareContacts({ contacts, blocked, onlyContacts, kid, groups }) {
   if (!app) return;
-  const message = { type: 'contacts', contacts, blocked, onlyContacts, kid };
+  const message = { type: 'contacts', contacts, blocked, onlyContacts, kid, groups };
   const text = JSON.stringify(message);
   if (text === lastShared) return;
   lastShared = text;

@@ -10,7 +10,7 @@ import { withBridge } from './helpers/with-bridge.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadJson, saveJson, isObject } = require('../bridge/state-file.js');
-const { createSyncStore } = require('../bridge/sync-store.js');
+const { createSyncStore, mergeEntries } = require('../bridge/sync-store.js');
 const { createDevicePasses } = require('../bridge/device-passes.js');
 const { createMailbox } = require('../bridge/mailbox.js');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wc-state-'));
@@ -69,13 +69,18 @@ test('the single sync file is taken over once, stays as it is, and what an older
   assert.equal(fs.readFileSync(old, 'utf8'), before);
   assert.equal(fs.statSync(old).mode & 0o777, 0o600);
   // nothing is taken over twice
-  await withBridge({}, async (base) => assert.deepEqual((await pull(base, 'oma@x.com')).messages.map((m) => m.seq), [1, 2, 3]), { dir });
+  let seen;
+  await withBridge({}, async (base) => {
+    const all = await pull(base, 'oma@x.com');
+    assert.deepEqual(all.messages.map((m) => m.seq), [1, 2, 3]);
+    seen = all.nextSince;
+  }, { dir });
   // rolled back: the older bridge goes on from its own file
   fs.writeFileSync(old, JSON.stringify({ 'oma@x.com': account([row(1), row(2), row(9)], { 'papa@x.com': { present: true, ts: 5 } }) }));
   await withBridge({}, async (base) => {
     const all = await pull(base, 'oma@x.com');
     assert.deepEqual(all.messages.map((m) => m.seq), [1, 2, 3, 9]);
-    assert.deepEqual((await pull(base, 'oma@x.com', 3)).messages.map((m) => m.seq), [9]); // a device that had everything asks for this one
+    assert.deepEqual((await pull(base, 'oma@x.com', seen)).messages.map((m) => m.seq), [9]); // a device that had everything asks for this one
     assert.deepEqual(Object.keys(all.contacts.entries).sort(), ['mama@x.com', 'papa@x.com']);
     assert.equal((await pull(base, 'papa@x.com')).messages.length, 1);
   }, { dir });
@@ -87,13 +92,17 @@ test('one damaged account file is that account\'s problem only', async () => {
     await push(base, 'oma@x.com', { messages: [row(1)] });
     await push(base, 'papa@x.com', { messages: [row(1)] });
   }, { dir });
-  await withBridge({}, (base) => push(base, 'oma@x.com', { messages: [row(2)] }), { dir });
+  let before;
+  await withBridge({}, async (base) => {
+    await push(base, 'oma@x.com', { messages: [row(2)] });
+    before = (await pull(base, 'oma@x.com')).store;
+  }, { dir });
   fs.writeFileSync(`${fileFor(dir, 'oma@x.com')}.x`, fs.readFileSync(fileFor(dir, 'oma@x.com'), 'utf8').slice(0, -5));
   fs.renameSync(`${fileFor(dir, 'oma@x.com')}.x`, fileFor(dir, 'oma@x.com'));
   const log = {};
   await withBridge({}, async (base) => {
     assert.deepEqual((await pull(base, 'oma@x.com')).messages.map((m) => m.seq), [1]); // the version before
-    assert.deepEqual((await pull(base, 'oma@x.com', 2)).messages.map((m) => m.seq), [1]); // a device that is ahead starts over
+    assert.notEqual((await pull(base, 'oma@x.com')).store, before); // its devices compare everything once
     assert.equal((await pull(base, 'papa@x.com')).messages.length, 1);
     await push(base, 'fremd@x.com', { messages: [row(1)] });
   }, { dir, log });
@@ -200,7 +209,7 @@ test('mailbox: a part that was written halfway is sent again whole, and unreadab
   assert.throws(() => m.part('mama@x.com', id, 1, Buffer.from('zwei')));
   assert.deepEqual(m.inbox('oma@x.com', K1), []);
   fs.rmdirSync(path.join(dir, `${id}.json.tmp`));
-  assert.deepEqual(m.part('mama@x.com', id, 1, Buffer.from('zwei')), { ready: true });
+  assert.equal(m.part('mama@x.com', id, 1, Buffer.from('zwei')).ready, true);
   assert.equal(m.read('oma@x.com', K1, id, 0) + '|' + m.read('oma@x.com', K1, id, 1), 'eins|zwei');
   fs.writeFileSync(path.join(dir, `${id}.json`), '{');
   assert.deepEqual(createMailbox({ dir }).inbox('oma@x.com', K1), []);
@@ -228,4 +237,67 @@ test('a restored backup, with file times in whole seconds, does not bring back w
   const seconds = Math.floor(fs.statSync(file).mtimeMs / 1000);
   fs.utimesSync(file, seconds, seconds);
   assert.deepEqual(createSyncStore({ file }).get('a@x.com').messages.map((m) => m.seq), [2]);
+});
+
+test('after a crash devices miss nothing that comes later, and are told to compare everything', async () => {
+  const dir = tmp();
+  const seqs = (page) => page.messages.map((m) => m.seq);
+  await withBridge({}, (base) => push(base, 'oma@x.com', { messages: [row(1)] }), { dir });
+  const copy = tmp(); // the disk as a crash would leave it: rows 2 and 3 were answered but not written
+  let cursor, store;
+  await withBridge({}, async (base) => {
+    ({ store } = await pull(base, 'oma@x.com'));
+    await push(base, 'oma@x.com', { messages: [row(2), row(3)] });
+    cursor = (await pull(base, 'oma@x.com')).nextSince;
+    fs.cpSync(dir, copy, { recursive: true });
+  }, { dir });
+  let after;
+  await withBridge({}, async (base) => {
+    await push(base, 'oma@x.com', { messages: [row(7), row(8)] });
+    const page = await pull(base, 'oma@x.com', cursor);
+    assert.deepEqual(seqs(page), [7, 8]);
+    assert.notEqual(page.store, store);
+    after = page.store;
+  }, { dir: copy });
+  // an ordinary restart changes nothing
+  await withBridge({}, async (base) => assert.equal((await pull(base, 'oma@x.com')).store, after), { dir: copy });
+  await withBridge({}, async (base) => {
+    const page = await pull(base, 'oma@x.com');
+    assert.equal(page.store, store);
+    assert.deepEqual(seqs(page), [1, 2, 3]);
+  }, { dir });
+});
+
+test('an account file from an older bridge does not make its devices compare everything', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'sync-store.json.d'));
+  fs.writeFileSync(fileFor(dir, 'oma@x.com'), JSON.stringify({ email: 'oma@x.com', ...account([row(1)]) }));
+  const open = () => createSyncStore({ file: path.join(dir, 'sync-store.json') }).get('oma@x.com');
+  assert.equal(open().store, '0');
+  assert.ok(open().nextRevision > 1e12);
+});
+
+test('a contact without a real time is not taken over, and gives way to one that has it', () => {
+  const at = (ts) => ({ a: { present: true, ts } });
+  for (const ts of [undefined, null, '9', NaN, Infinity, 1e300, Number.MAX_SAFE_INTEGER]) assert.equal(mergeEntries({}, at(ts)), false, String(ts));
+  assert.equal(mergeEntries({}, { a: null }), false);
+  const local = at('9');
+  assert.equal(mergeEntries(local, at(5)), true);
+  assert.equal(mergeEntries(local, at(5)), false);
+  assert.deepEqual(local, at(5));
+});
+
+test('contact requests survive a restart until they are answered', async () => {
+  const dir = tmp();
+  const send = (base, route, body) => fetch(base + route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const waiting = async (base) => (await (await fetch(`${base}/api/contact-requests?email=oma@x.com`)).json()).requests.map((r) => r.fromEmail);
+  await withBridge({}, async (base) => {
+    for (const from of ['mama@x.com', 'mama@x.com', 'papa@x.com']) await send(base, '/api/contact-requests', { fromEmail: from, toEmail: 'Oma@x.com' });
+    assert.equal((await send(base, '/api/contact-requests', { fromEmail: 'mama@x.com', toEmail: { a: 1 } })).status, 400);
+  }, { dir });
+  await withBridge({}, async (base) => {
+    assert.deepEqual(await waiting(base), ['mama@x.com', 'papa@x.com']);
+    await send(base, '/api/contact-requests/clear', { email: 'oma@x.com', fromEmail: 'mama@x.com' });
+  }, { dir });
+  await withBridge({}, async (base) => assert.deepEqual(await waiting(base), ['papa@x.com']), { dir });
 });

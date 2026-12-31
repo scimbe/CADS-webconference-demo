@@ -25,6 +25,10 @@ import { dialerChatStore } from './chat-glue.js';
 import { inFamilyApp, shareContacts } from './native-app.js';
 import { kidMode, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
 import { kidCall } from './kid.js';
+import { openPost, hasNews } from './kid-post.js';
+import { listedGroups, shownGroups, authorShown, isMuted, rulesForApp } from './groups.js';
+import { isGroup } from './chatStore.js';
+import { showGroupActions, authorName } from './group-ui.js';
 import { missedAt } from './missed-calls.js';
 import { t } from './texts.js';
 
@@ -106,6 +110,8 @@ function noteApiResult(ok, body) {
   const banner = document.getElementById('conn-trouble-banner');
   if (banner) banner.hidden = apiConsecutiveFailures < 3;
 }
+let bridgeAnswers = true; // even an error is an answer; without one it is the own internet, as far as anybody can tell here
+const noInternet = () => !navigator.onLine || !bridgeAnswers;
 
 // CADS-webconference-demo#38 (finding 3): the six independent background
 // polls (heartbeat/incoming/contacts/access-requests/contact-requests/
@@ -157,6 +163,7 @@ async function api(path, opts) {
       headers: opts?.body ? { 'content-type': 'application/json' } : undefined,
       body: opts?.body ? JSON.stringify(opts.body) : undefined,
     });
+    bridgeAnswers = true;
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       if (!body.error) body.error = `http ${resp.status}`;
@@ -165,6 +172,7 @@ async function api(path, opts) {
     noteApiResult(resp.ok, body);
     return body;
   } catch (e) {
+    bridgeAnswers = false;
     noteApiResult(false);
     return { error: `network error: ${e.message || e}` };
   }
@@ -204,7 +212,8 @@ function startCallFromIdentity(identity, { role, channel, grant, ws, transport, 
   // already works (adds immediately, not contingent on them ever replying).
   // myContacts.add is idempotent (Set-based dedup in localSetFor), so this
   // is safe to call on every call attempt without growing unbounded.
-  if (peerEmail && myContacts && !blockedEmails?.has(peerEmail)) myContacts.add(peerEmail);
+  // Marked as 'call': nobody has decided yet that this person may reach the child, see localSetFor.
+  if (peerEmail && myContacts && !blockedEmails?.has(peerEmail)) myContacts.add(peerEmail, 'call');
   // CADS-webconference-demo#13: holderPriv/noisePriv deliberately left out
   // of this URL -- see run()'s matching comment for why (localStorage
   // recovery via myEmail instead). myEmail is unconditional rather than
@@ -264,6 +273,9 @@ function startCallFromIdentity(identity, { role, channel, grant, ws, transport, 
 // last-write-wins per email, symmetric in both directions. Public API
 // (all/has/add/remove) is unchanged so existing call sites don't need to
 // change; merge() is new, used only by the sync loop.
+//
+// `by: 'call'` marks a contact that only exists because a call was answered. It counts everywhere except in the kids' mode:
+// there it is as if the person were unknown, until a grown-up adds or pins them, which writes the entry without the mark.
 function localSetFor(kind, email) {
   const key = `ct-webconference-${kind}:${email.toLowerCase()}`;
   function load() {
@@ -288,25 +300,28 @@ function localSetFor(kind, email) {
   function save(state) {
     localStorage.setItem(key, JSON.stringify(state));
   }
+  const counts = (entry) => !!entry?.present && !(entry.by === 'call' && kidMode());
+  function put(e, entry) {
+    const state = load();
+    const known = state.entries[e.toLowerCase()];
+    if (entry.by && known?.present) return;
+    // Later than what is there, even if another device's clock is fast: otherwise the next sync would undo this.
+    state.entries[e.toLowerCase()] = { ...entry, ts: Math.max(Date.now(), (Number(known?.ts) || 0) + 1) };
+    save(state);
+  }
   return {
     all() {
       const { entries } = load();
-      return Object.keys(entries).filter((e) => entries[e].present);
+      return Object.keys(entries).filter((e) => counts(entries[e]));
     },
-    has(e) {
-      const { entries } = load();
-      return !!entries[e.toLowerCase()]?.present;
+    has: (e) => counts(load().entries[e.toLowerCase()]),
+    // Whether somebody has decided this, and not only a call.
+    chosen(e) {
+      const entry = load().entries[e.toLowerCase()];
+      return !!entry?.present && entry.by !== 'call';
     },
-    add(e) {
-      const state = load();
-      state.entries[e.toLowerCase()] = { present: true, ts: Date.now() };
-      save(state);
-    },
-    remove(e) {
-      const state = load();
-      state.entries[e.toLowerCase()] = { present: false, ts: Date.now() };
-      save(state);
-    },
+    add: (e, by) => put(e, { present: true, ...(by && { by }) }),
+    remove: (e) => put(e, { present: false }),
     entriesRaw() {
       return load().entries;
     },
@@ -316,6 +331,7 @@ function localSetFor(kind, email) {
     merge(remoteEntries) {
       const state = load();
       for (const [email, remote] of Object.entries(remoteEntries || {})) {
+        if (!Number.isSafeInteger(remote?.ts)) continue;
         const local = state.entries[email];
         if (!local || remote.ts > local.ts) {
           state.entries[email] = remote;
@@ -436,7 +452,7 @@ async function doRefreshContacts() {
   const resp = mine.length ? await api(`/contacts?emails=${encodeURIComponent(mine.join(','))}`) : { contacts: [] };
   reachable = new Map((resp.error ? [] : resp.contacts || []).map((c) => [c.email, !!(c.online || c.reachable)]));
   const contacts = mine.map((email) => ({ email, online: canReach(email) || false }));
-  await renderContacts(contacts);
+  await renderContacts([...contacts, ...listedGroups().map((group) => ({ email: group.address, group, online: false }))]);
   // Reuses this SAME already-scoped presence fetch, same "no second poll"
   // reasoning as the open-conversation-header reuse just below -- simple
   // mode's tiles are a subset (simplePins) of the same myContacts/presence
@@ -449,6 +465,7 @@ async function doRefreshContacts() {
     blocked: blockedEmails ? blockedEmails.all() : [],
     onlyContacts: onlyAcceptFromContacts || kidMode(),
     kid: kidMode(),
+    groups: rulesForApp(),
   });
   // The open conversation's own header used to be set once, in
   // openConversation(), and never touched again -- if the peer's presence
@@ -469,14 +486,27 @@ async function doRefreshContacts() {
 // shows a preview, same as any real messenger; a contact with no history
 // yet just shows online/offline.
 let lastRendered = '';
+function previewOf(last, group) {
+  if (last.corrupted) return t('⚠ this message could not be decrypted');
+  if (group && last.from === 'peer' && !authorShown(last.author)) return t('Hidden: a message from {name}, who is not one of your contacts.', { name: authorName(last.author) });
+  const type = last.fileMimeType || '';
+  const summary = last.kind === 'file' // #50: a file has no text
+    ? (type.startsWith('audio/') ? `🎤 ${t('Voice message')}` : `${type.startsWith('image') ? '📷' : type.startsWith('video') ? '🎬' : '📎'} ${last.fileName || t('file')}`)
+    : last.text;
+  if (last.from !== 'me') return group ? `${authorName(last.author)}: ${summary}` : summary;
+  const waiting = last.of ? last.todo?.length >= last.of : last.pending;
+  return `${waiting ? '🕓' : '✓'} ${summary}`;
+}
+// `contacts` also has the groups: {email: address, group}
 async function renderContacts(contacts) {
-  const rows = await Promise.all(contacts.map(async ({ email, online }) => ({
-    email, online, missed: missedAt(email), name: nameOf(email), last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
+  const rows = await Promise.all(contacts.map(async ({ email, online, group }) => ({
+    email, online, group, missed: missedAt(email), name: group ? group.name : nameOf(email), muted: !!group && isMuted(email),
+    last: dialerChatStore ? await dialerChatStore.lastMessage(email) : null,
   })));
   if (myEmail) {
     const marks = readMarks();
     for (const row of rows) {
-      if (!marks.isUnread(row.last)) continue;
+      if (!marks.isUnread(row.last) || (row.group && !authorShown(row.last.author))) continue;
       if (row.email === currentConversationEmail && document.visibilityState === 'visible') marks.markRead(row.last);
       else row.unread = true;
     }
@@ -489,7 +519,7 @@ async function renderContacts(contacts) {
   lastRendered = state;
   contactsEmpty.hidden = rows.length > 0;
   const rendered = [];
-  for (const { email, online, name, last, unread, missed } of rows) {
+  for (const { email, online, group, name, muted, last, unread, missed } of rows) {
     const li = document.createElement('li');
     li.dataset.email = email;
     li.dataset.name = name;
@@ -499,7 +529,7 @@ async function renderContacts(contacts) {
     if (missed) li.classList.add('missed');
     const avatar = document.createElement('div');
     avatar.className = 'contact-avatar';
-    avatar.textContent = (name[0] || '?').toUpperCase();
+    avatar.textContent = group ? group.emoji : (name[0] || '?').toUpperCase();
     const body = document.createElement('div');
     body.className = 'msg-row-body';
     const top = document.createElement('div');
@@ -509,7 +539,7 @@ async function renderContacts(contacts) {
     // CADS-webconference-demo#54: shows the display name if one's been set
     // (myNames, local-only -- see nameMapFor's own comment), the raw email
     // otherwise -- exactly the same fallback openConversation's header uses.
-    nameEl.textContent = name;
+    nameEl.textContent = muted ? `${name} 🔕` : name;
     top.appendChild(nameEl);
     const preview = document.createElement('div');
     preview.className = 'msg-row-preview';
@@ -520,8 +550,7 @@ async function renderContacts(contacts) {
       time.className = 'msg-row-time';
       time.textContent = formatMsgTime(last.ts);
       top.appendChild(time);
-      const summary = last.kind === 'file' ? `${/^image/.test(last.fileMimeType) ? '📷' : /^video/.test(last.fileMimeType) ? '🎬' : '📎'} ${last.fileName || t('file')}` : last.text; // #50: a file has no text
-      preview.textContent = last.from === 'me' ? `${last.pending ? '🕓' : '✓'} ${summary}` : summary;
+      preview.textContent = previewOf(last, group);
     }
     body.append(top);
     if (missed) {
@@ -552,7 +581,7 @@ async function renderContacts(contacts) {
       ev.stopPropagation();
       showContactActions(email);
     });
-    actions.append(callBtn, moreBtn);
+    actions.append(...(group ? [] : [callBtn]), moreBtn);
 
     li.append(avatar, body, actions);
     li.addEventListener('click', () => openConversation(email));
@@ -569,11 +598,13 @@ function callContact(email) {
 function filterContacts() {
   const wanted = msgSearchInput.value.trim().toLowerCase();
   for (const li of contactsList.querySelectorAll('li[data-email]')) {
-    li.classList.toggle('filtered', !`${li.dataset.email} ${li.dataset.name}`.toLowerCase().includes(wanted));
+    const { email, name } = li.dataset;
+    li.classList.toggle('filtered', !`${isGroup(email) ? '' : email} ${name}`.toLowerCase().includes(wanted));
   }
 }
 
 function showContactActions(email) {
+  if (isGroup(email)) { showGroupActions(email); return; }
   const name = nameOf(email);
   const pinned = simplePins?.has(email) ?? false;
   const known = myContacts.has(email);
@@ -591,7 +622,14 @@ function showContactActions(email) {
     },
     simplePins && {
       icon: '📌', label: pinned ? t('Remove from the simple view') : t('Show in the simple view'),
-      run: () => { if (pinned) simplePins.remove(email); else simplePins.add(email); refreshContacts(); },
+      run: () => {
+        if (pinned) simplePins.remove(email);
+        else {
+          simplePins.add(email);
+          if (known) myContacts.add(email); // now somebody has decided it
+        }
+        refreshContacts();
+      },
     },
     { icon: '🖼', label: t('Choose a photo'), run: () => choosePhoto(email) },
     photosFor(myEmail).get(email) && { icon: '✖', label: t('Remove the photo'), run: () => { photosFor(myEmail).set(email, null); refreshContacts(); } },
@@ -667,15 +705,25 @@ function readMarks() {
 // nobody's looking at yet), same "safe on a hidden screen" reasoning this
 // consolidation already relies on elsewhere (e.g. camera.js's
 // btnSwitchCamera.hidden write from inside getLocalMedia).
+let lastTiles = '';
 function renderSimpleScreen(contacts) {
   if (!simpleTiles) return; // defensive -- only null if index.html's markup is missing
+  const pinned = simplePins ? simplePins.all().filter(mayCall) : [];
+  const groups = shownGroups();
+  const byEmail = new Map(contacts.map((c) => [c.email, c.online]));
+  // Redrawing under a finger loses the tap, see renderContacts.
+  const photos = photosFor(myEmail).all();
+  const state = JSON.stringify([
+    pinned.map((email) => [email, nameOf(email), photos[email.toLowerCase()], byEmail.get(email), missedAt(email)]),
+    groups.map((g) => [g.address, g.name, g.emoji, hasNews(g.address)]),
+  ]);
+  if (state === lastTiles) return;
+  lastTiles = state;
   // simple-practice-btn is a SIBLING of #simple-tiles (see index.html), not a
   // child -- this container only ever holds dynamically-rendered pinned-
   // contact tiles, safe to fully clear every render.
   simpleTiles.textContent = '';
-  const pinned = simplePins ? simplePins.all().filter(mayCall) : [];
-  const byEmail = new Map(contacts.map((c) => [c.email, c.online]));
-  simpleTilesEmpty.hidden = pinned.length > 0;
+  simpleTilesEmpty.hidden = pinned.length + groups.length > 0;
   for (const email of pinned) {
     const tile = document.createElement('button');
     tile.type = 'button';
@@ -703,53 +751,80 @@ function renderSimpleScreen(contacts) {
     tile.addEventListener('click', () => kidCall(email));
     simpleTiles.appendChild(tile);
   }
+  for (const { address, name, emoji } of groups) {
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = 'simple-tile simple-tile-group';
+    tile.dataset.group = address;
+    tile.toggleAttribute('data-news', hasNews(address));
+    const icon = document.createElement('span');
+    icon.className = 'simple-tile-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = emoji;
+    const label = document.createElement('span');
+    label.className = 'simple-tile-name';
+    label.textContent = name;
+    tile.append(icon, label);
+    tile.setAttribute('aria-label', t('Open {name}', { name }));
+    tile.addEventListener('click', () => openPost({ address }));
+    simpleTiles.appendChild(tile);
+  }
 }
 
 // ============ Requests (non-contact incoming attempts, held for review) ==
+const waitingRequest = document.getElementById('waiting-request');
+let lastRequests = '';
 function renderRequests() {
-  requestsList.querySelectorAll('li:not(#requests-empty)').forEach((li) => li.remove());
-  requestsEmpty.hidden = pendingRequests.length > 0;
-  requestsBadge.hidden = pendingRequests.length === 0;
-  requestsBadge.textContent = String(pendingRequests.length);
-  for (const { email } of pendingRequests) {
-    const li = document.createElement('li');
-    const avatar = document.createElement('div');
-    avatar.className = 'contact-avatar';
-    avatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
-    const body = document.createElement('div');
-    body.className = 'msg-row-body';
-    const nameEl = document.createElement('div');
-    nameEl.className = 'msg-row-name';
-    nameEl.textContent = nameOf(email);
-    const note = document.createElement('div');
-    note.className = 'msg-row-preview';
-    note.textContent = t('Wants to be added to your contacts');
-    body.append(nameEl, note);
-    const actions = document.createElement('div');
-    actions.className = 'msg-request-actions';
-    const acceptBtn = document.createElement('button');
-    acceptBtn.type = 'button';
-    acceptBtn.className = 'accept';
-    acceptBtn.textContent = t('Add');
-    acceptBtn.addEventListener('click', () => {
-      myContacts.add(email);
-      pendingRequests = pendingRequests.filter((r) => r.email !== email);
-      api('/contact-requests/clear', { body: { email: myEmail, fromEmail: email } }).catch(() => {});
-      refreshContacts();
-    });
-    const declineBtn = document.createElement('button');
-    declineBtn.type = 'button';
-    declineBtn.className = 'decline';
-    declineBtn.textContent = t('Dismiss');
-    declineBtn.addEventListener('click', () => {
-      pendingRequests = pendingRequests.filter((r) => r.email !== email);
-      api('/contact-requests/clear', { body: { email: myEmail, fromEmail: email } }).catch(() => {});
-      renderRequests();
-    });
-    actions.append(acceptBtn, declineBtn);
-    li.append(avatar, body, actions);
-    requestsList.appendChild(li);
-  }
+  const waiting = pendingRequests.map((r) => r.email).filter((email) => !myContacts.has(email));
+  const state = JSON.stringify(waiting.map((email) => [email, nameOf(email)]));
+  if (state === lastRequests) return; // redrawing under a finger loses the tap, see renderContacts
+  lastRequests = state;
+  requestsList.replaceChildren(requestsEmpty, ...waiting.map(requestRow));
+  requestsEmpty.hidden = waiting.length > 0;
+  requestsBadge.hidden = waiting.length === 0;
+  requestsBadge.textContent = String(waiting.length);
+  // The first one also stands above the chats: not everybody looks behind a second tab.
+  waitingRequest.replaceChildren(...waiting.slice(0, 1).map(requestRow));
+  waitingRequest.hidden = waiting.length === 0;
+}
+function requestRow(email) {
+  const li = document.createElement('li');
+  const avatar = document.createElement('div');
+  avatar.className = 'contact-avatar';
+  avatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
+  const body = document.createElement('div');
+  body.className = 'msg-row-body';
+  const nameEl = document.createElement('div');
+  nameEl.className = 'msg-row-name';
+  nameEl.textContent = nameOf(email);
+  const note = document.createElement('div');
+  note.className = 'msg-row-preview';
+  note.textContent = t('Wants to be added to your contacts');
+  body.append(nameEl, note);
+  const actions = document.createElement('div');
+  actions.className = 'msg-request-actions';
+  const acceptBtn = document.createElement('button');
+  acceptBtn.type = 'button';
+  acceptBtn.className = 'accept';
+  acceptBtn.textContent = t('Add');
+  acceptBtn.addEventListener('click', () => {
+    myContacts.add(email);
+    pendingRequests = pendingRequests.filter((r) => r.email !== email);
+    api('/contact-requests/clear', { body: { email: myEmail, fromEmail: email } }).catch(() => {});
+    refreshContacts();
+  });
+  const declineBtn = document.createElement('button');
+  declineBtn.type = 'button';
+  declineBtn.className = 'decline';
+  declineBtn.textContent = t('Dismiss');
+  declineBtn.addEventListener('click', () => {
+    pendingRequests = pendingRequests.filter((r) => r.email !== email);
+    api('/contact-requests/clear', { body: { email: myEmail, fromEmail: email } }).catch(() => {});
+    renderRequests();
+  });
+  actions.append(acceptBtn, declineBtn);
+  li.append(avatar, body, actions);
+  return li;
 }
 
 // Set while an outgoing call is ringing (placed but not yet accepted/declined/
@@ -762,6 +837,7 @@ function setOutgoingChannel(v) { outgoingChannel = v; }
 export {
   setCallNote,
   noteApiResult,
+  noInternet,
   pollEvery,
   api,
   pollCallStatus,

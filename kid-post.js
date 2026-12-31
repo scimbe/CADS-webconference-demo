@@ -1,9 +1,12 @@
-// Sending pictures, videos and stickers without a chat, and looking at what came in: for the kids' mode, for the simple
-// view, and for "share" from another Android app. Like kid.js: pictures and colours carry the meaning.
+// Sending pictures, videos, stickers and spoken messages without a chat, and looking at what came in: for the kids' mode,
+// for the simple view, and for "share" from another Android app. Like kid.js: pictures and colours carry the meaning.
+// A family group has a screen of its own here: its newest message, and what is made there goes to that group at once.
 import { round, row, show, person } from './kid.js';
 import { leaveKidScreen, reportShareTaken } from './native-app.js';
-import { kidMode, portrait, photosFor } from './kid-store.js';
+import { kidMode, portrait, photosFor, mapFor } from './kid-store.js';
 import { openStickerPicker, stickerNode } from './stickers.js';
+import { openChatCamera, openVoice, voicePlayer, stopVoice } from './chat-camera.js';
+import { splitMark } from './chatStore.js';
 import { MAX_MAIL_BYTES } from './mailbox.js';
 import { t } from './texts.js';
 
@@ -13,20 +16,40 @@ const DONE_MS = 1800;
 const LATER_MS = 4000;
 const SHOWN_MAX = 40;
 
-let me = null;       // {email, people(), send(email, {text} | {blob, name}) -> delivered?, received() -> newest first}
+// {email, people() -> [email], groups() -> [{address, name, emoji}], send(email or address, {text} | {blob, name}) -> delivered?,
+//  received(address?) -> newest first; without an address everything}
+let me = null;
 let urls = [];
 let timer = null;
 let onClose = null;
-let empty = false;    // "No mail yet" is on the screen
+let empty = false;    // "No mail yet" is on the screen, of this group or, with null, of everybody
 let round_ = 0;      // which screen is up; a slow answer for an earlier one is ignored
 
 const newsKey = () => `ct-webconference-post-news:${me.email.toLowerCase()}`;
+const groupNews = () => mapFor('group-news', me.email);
+const hasNews = (address) => !!me && !!groupNews().get(address);
+function setGroupNews(address, on) {
+  groupNews().set(address, on ? 1 : null);
+  for (const tile of document.querySelectorAll('.simple-tile-group')) if (tile.dataset.group === address) tile.toggleAttribute('data-news', on);
+}
+const groupOf = (address) => me.groups().find((g) => g.address === address);
+// Name and picture of whoever gets something: a person, or a group.
+function faceOf(to) {
+  const group = groupOf(to);
+  if (!group) return person(to, me.email);
+  const title = document.createElement('h1');
+  title.textContent = group.name;
+  const picture = portrait('');
+  picture.textContent = group.emoji;
+  return { name: group.name, parts: [picture, title] };
+}
 const urlOf = (blob) => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
 
 function clean() {
   clearTimeout(timer);
   round_++;
   empty = false;
+  stopVoice();
   stage.querySelectorAll('video').forEach((v) => v.pause());
   urls.forEach((u) => URL.revokeObjectURL(u));
   urls = [];
@@ -43,6 +66,7 @@ function close() {
 const home = () => round('🏠', t('Back'), 'light', close);
 
 function media(blob, { controls = true } = {}) {
+  if (blob.type.startsWith('audio/')) return voicePlayer(() => blob);
   const video = blob.type.startsWith('video/');
   const e = document.createElement(video ? 'video' : 'img');
   e.className = 'kid-post-media';
@@ -54,48 +78,48 @@ function media(blob, { controls = true } = {}) {
 // ---- Sending
 
 function choosePerson(what, preview) {
-  const people = me.people();
-  if (!people.length) {
+  const targets = [...me.groups().map((g) => g.address), ...me.people()];
+  if (!targets.length) {
     const note = document.createElement('p');
     note.textContent = t('Nobody is pinned yet.');
     show(stage, 'kid-post', t('Nobody there'), note, row(home()));
     return;
   }
-  if (people.length === 1 && kidMode()) { deliver(people[0], what, preview); return; }
+  if (targets.length === 1 && kidMode()) { deliver(targets[0], what, preview); return; }
   const title = document.createElement('h1');
   title.textContent = t('Who gets it?');
   const list = document.createElement('div');
   list.className = 'kid-people';
-  for (const email of people) {
-    const { name, parts } = person(email, me.email);
+  for (const to of targets) {
+    const { name, parts } = faceOf(to);
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'kid-person';
     b.setAttribute('aria-label', t('Send to {name}', { name }));
     b.append(parts[0], name);
-    b.onclick = () => deliver(email, what, preview);
+    b.onclick = () => deliver(to, what, preview);
     list.append(b);
   }
   show(stage, 'kid-post kid-choose', t('Send to whom?'), preview, title, list, row(home()));
 }
 
-async function deliver(email, what, preview) {
-  const p = person(email, me.email);
+async function deliver(to, what, preview, then = close) {
+  const p = faceOf(to);
   const mine = ++round_;
   show(stage, 'kid-post kid-pulse', t('Sending to {name}', { name: p.name }), preview, ...p.parts);
-  const delivered = await me.send(email, what).catch(() => null);
+  const delivered = await me.send(to, what).catch(() => null);
   if (mine !== round_ || stage.hidden) return;
   const note = document.createElement('h1');
   note.textContent = delivered ? t('✅ Sent!') : delivered === false ? t('🕓 Will arrive soon') : t('😕 That did not work');
-  show(stage, 'kid-post', note.textContent, preview, portrait(p.name, photosFor(me.email).get(email)), note, row(home()));
-  timer = setTimeout(close, delivered ? DONE_MS : LATER_MS);
+  show(stage, 'kid-post', note.textContent, preview, faceOf(to).parts[0], note, row(home()));
+  timer = setTimeout(then, delivered ? DONE_MS : LATER_MS);
 }
 
-function openStickers() {
+function openStickers(pick = (text) => choosePerson({ text }, stickerNode(text))) {
   clean();
   const box = document.createElement('div');
   box.className = 'sticker-box';
-  openStickerPicker(box, (text) => choosePerson({ text }, stickerNode(text)));
+  openStickerPicker(box, pick);
   show(stage, 'kid-post', t('Stickers'), box, row(home()));
 }
 
@@ -127,59 +151,102 @@ async function openShare({ url, name, size }) {
 
 // ---- What came in
 
-async function openPost({ leave = false } = {}) {
+// The buttons of a group's screen: what is made there is for the group, nobody asks "Who gets it?".
+function groupTools(address) {
+  const send = (what, preview) => deliver(address, what, preview, () => openPost({ address }));
+  const made = (blob, name) => { clean(); send({ blob, name }, media(blob, { controls: false })); };
+  const tools = row(
+    round('😊', t('Stickers'), 'light', () => openStickers((text) => send({ text }, stickerNode(text)))),
+    round('📷', t('Camera'), 'light', () => { stopVoice(); openChatCamera(made); }),
+    round('🎤', t('Voice message'), 'light', () => openVoice(made)),
+    home(),
+  );
+  tools.classList.add('kid-tools');
+  return tools;
+}
+
+// With an address the screen of that group, otherwise everything that came in.
+async function openPost({ leave = false, address = null } = {}) {
+  if (address && !groupOf(address)) { close(); return; } // gone meanwhile
   clean();
   onClose = leave ? leaveKidScreen : null;
   const mine = round_;
-  const all = (await me.received()).slice(0, SHOWN_MAX);
+  const all = (await me.received(address)).slice(0, SHOWN_MAX);
   if (mine !== round_) return;
-  localStorage.removeItem(newsKey());
-  showNews();
+  if (address) setGroupNews(address, false);
+  else {
+    localStorage.removeItem(newsKey());
+    showNews();
+  }
   if (!all.length) {
     const note = document.createElement('h1');
     note.textContent = t('No mail yet');
-    empty = true;
-    show(stage, 'kid-post', note.textContent, note, row(home()));
+    empty = { address };
+    if (address) show(stage, 'kid-post kid-group', faceOf(address).name, ...faceOf(address).parts, note, groupTools(address));
+    else show(stage, 'kid-post', note.textContent, note, row(home()));
     return;
   }
   const at = async (i) => {
     clean();
     const turn = round_;
     const m = all[i];
-    const who = person(m.peerEmail, me.email);
+    const who = person(m.author || m.peerEmail, me.email);
+    const group = m.author && groupOf(m.peerEmail);
+    if (group) setGroupNews(m.peerEmail, false);
+    // from somebody whose group this device does not know, or knew nothing of then: the name is in the message
+    const { mark, rest } = splitMark((m.kind === 'file' ? m.fileName : m.text) || '');
     let what;
     if (m.kind === 'file') {
       const blob = m.blob || await m.load().catch(() => null);
       if (turn !== round_) return;
-      if (blob && /^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/)/.test(blob.type)) what = media(blob);
-      else { what = document.createElement('p'); what.textContent = `📎 ${m.fileName || t('file')}`; }
+      if (blob && /^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/|audio\/)/.test(blob.type)) what = media(blob);
+      else { what = document.createElement('p'); what.textContent = `📎 ${rest || t('file')}`; }
     } else {
-      what = stickerNode(m.text);
-      if (!what) { what = document.createElement('p'); what.className = 'kid-post-text'; what.textContent = m.text; }
+      what = stickerNode(rest);
+      if (!what) { what = document.createElement('p'); what.className = 'kid-post-text'; what.textContent = rest; }
     }
     const from = document.createElement('div');
     from.className = 'kid-post-from';
     from.append(...who.parts);
+    if (!address && (group || mark)) {
+      const where = document.createElement('small');
+      where.textContent = group ? `${group.emoji} ${group.name}` : mark;
+      who.parts[1].append(where);
+    }
     const newer = round('◀', t('Newer'), 'light', () => at(i - 1));
     const older = round('▶', t('Older'), 'light', () => at(i + 1));
     newer.disabled = i === 0;
     older.disabled = i === all.length - 1;
+    if (address) {
+      from.prepend(newer);
+      from.append(older);
+      show(stage, 'kid-post kid-group', t('From {name}', { name: who.name }), from, what, groupTools(address));
+      return;
+    }
     show(stage, 'kid-post', t('From {name}', { name: who.name }), from, what, row(newer, home(), older));
   };
   at(0);
 }
 
 const showNews = () => openBtn.toggleAttribute('data-news', localStorage.getItem(newsKey()) === '1');
-function postArrived() {
+// Without an address from one person, otherwise into that group.
+function postArrived(address = null) {
   if (!me) return;
-  localStorage.setItem(newsKey(), '1');
-  showNews();
-  if (empty) openPost({ leave: onClose === leaveKidScreen });
+  if (address) setGroupNews(address, true);
+  else {
+    localStorage.setItem(newsKey(), '1');
+    showNews();
+  }
+  if (empty && (!empty.address || empty.address === address)) openPost({ leave: onClose === leaveKidScreen, address: empty.address });
 }
 
 function setupPost(wiring) {
   me = wiring;
-  document.getElementById('simple-sticker-btn').onclick = openStickers;
+  document.getElementById('simple-sticker-btn').onclick = () => openStickers();
+  document.getElementById('simple-camera-btn').onclick = () => openChatCamera((blob, name) => {
+    clean();
+    choosePerson({ blob, name }, media(blob, { controls: false }));
+  });
   openBtn.onclick = () => openPost();
   showNews();
 }
@@ -187,4 +254,4 @@ function setupPost(wiring) {
 // For the back gesture (navigation.js)
 const postLayer = { open: () => !stage.hidden, close };
 
-export { setupPost, openShare, openPost, postArrived, postLayer };
+export { setupPost, openShare, openPost, postArrived, hasNews, postLayer };

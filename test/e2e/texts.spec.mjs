@@ -41,6 +41,9 @@ test('signing out asks first', async ({ page }) => {
   await page.route('https://bunsenbrenner.org/**', (r) => r.fulfill({ body: 'signed out' }));
   await page.goto(start());
   await expect(page.locator('#id-entry')).toBeHidden(); // signed in already: no question for the address
+  await expect(ok(page)).toBeVisible();
+  for (const gone of ['#site-hero', '#why-different', '.support-note', '#setup-screen h1']) await expect(page.locator(gone)).toBeHidden(); // one question, nothing else behind it
+  await expect(page.getByText('Impressum')).toBeVisible();
   await ok(page).click();
   await expect(page.locator('#messenger-shell')).toBeVisible();
   await page.click('#msg-menu-toggle');
@@ -66,7 +69,20 @@ test('buttons are large enough for an unsteady finger', async ({ page }) => {
   });
   expect(banner).toBeGreaterThan(20);
   expect(banner).toBeLessThan(120); // the contacts stay in sight
-  for (const id of ['#msg-menu-toggle', '#tab-chats', '#tab-requests']) expect((await page.locator(id).boundingBox()).height).toBeGreaterThanOrEqual(48);
+  for (const id of ['#msg-menu-toggle', '#tab-chats', '#tab-requests', '#new-group-btn', '#msg-search']) expect((await page.locator(id).boundingBox()).height).toBeGreaterThanOrEqual(48);
+
+  const OMA = 'oma@example.org';
+  await page.evaluate(async (OMA) => {
+    (await import('/contacts.js')).myContacts.add(OMA);
+    const { openConversation, appendConvMessage } = await import('/messenger-ui.js');
+    await openConversation(OMA);
+    appendConvMessage({ from: 'peer', kind: 'file', fileName: 'Brief.pdf', fileMimeType: 'application/pdf', fileSize: 9, blob: new Blob(['x']) });
+  }, OMA);
+  const size = (s) => page.locator(s).first().evaluate((e) => parseFloat(getComputedStyle(e).fontSize));
+  for (const s of ['#conv-status', '.chat-msg .meta', '.msg-row-preview', '.chat-file-size']) expect(await size(s), s).toBeGreaterThanOrEqual(14);
+  for (const s of ['#msg-search', '#msg-compose-input']) expect(await size(s), s).toBeGreaterThanOrEqual(16);
+  for (const s of ['.chat-file-link', '#msg-compose-form [type=submit]', '#msg-compose-input']) expect((await page.locator(s).first().boundingBox()).height, s).toBeGreaterThanOrEqual(48);
+  await expect(page.locator('#call-note')).toHaveAttribute('role', 'status');
 });
 
 test('locking a device asks first', async ({ page }) => {
@@ -102,7 +118,7 @@ async function pairing(browser, { swapKey = false } = {}) {
       const answer = (json) => route.fulfill({ json });
       if (url.pathname.endsWith('/offer')) { offers.set(body.code, { ...body }); return answer({ ok: true }); }
       if (url.pathname.endsWith('/lookup')) return answer(offer ? { tempPubKeyJwk: swapKey ? seen.foreignKey : offer.tempPubKeyJwk } : { error: 'no such pending pairing code' });
-      if (url.pathname.endsWith('/deliver')) { seen.delivered++; offer.result = body; return answer({ ok: true }); }
+      if (url.pathname.endsWith('/deliver')) { seen.delivered++; seen.size = route.request().postData().length; offer.result = body; return answer({ ok: true }); }
       return answer(offer?.result ? { ready: true, ...offer.result } : { ready: false });
     });
     const page = await context.newPage();
@@ -138,8 +154,31 @@ test('a second device: the code stays on the screen, and it goes on by itself', 
   expect(code).toMatch(/^[A-Z2-9]{8}$/);
   expect(code).not.toBe(first);
   await expect(ok(p.fresh)).toBeHidden();
+  // the names, pinned people and photos come along, but nothing that is set on the new device already is replaced
+  await p.old.evaluate(async (me) => {
+    const c = document.createElement('canvas'); c.width = c.height = 256;
+    const g = c.getContext('2d');
+    for (let i = 0; i < 4000; i++) { g.fillStyle = `hsl(${Math.random() * 360} 80% 50%)`; g.fillRect(Math.random() * 256, Math.random() * 256, 9, 9); }
+    const people = [...Array(20).keys()].map((i) => `p${i}@example.org`);
+    const { nameMapFor, localSetFor } = await import('/contacts.js');
+    const { photosFor } = await import('/kid-store.js');
+    for (const who of people) { nameMapFor(me).set(who, `Name ${who}`); photosFor(me).set(who, c.toDataURL('image/jpeg')); }
+    localSetFor('simple-pins', me).add('p7@example.org');
+    localSetFor('simple-pins', me).add(`group:${'a'.repeat(32)}`); // stays here: a child's tablet asks for itself
+  }, ME);
+  await p.fresh.evaluate((me) => localStorage.setItem(`ct-webconference-names:${me}`, JSON.stringify({ 'p1@example.org': 'Tante' })), ME);
   await p.type(code.toLowerCase());
   await expect(p.fresh.locator('#messenger-shell')).toBeVisible({ timeout: 15000 });
+  const came = await p.fresh.evaluate(async (me) => {
+    const { nameMapFor, localSetFor } = await import('/contacts.js');
+    const { photosFor } = await import('/kid-store.js');
+    const { loadStoredIdentity, storageKeyFor } = await import('/identity.js');
+    return { names: ['p1@example.org', 'p2@example.org'].map((e) => nameMapFor(me).get(e)), pins: localSetFor('simple-pins', me).all(), photos: Object.keys(photosFor(me).all()), identity: Object.keys(await loadStoredIdentity(storageKeyFor(me))) };
+  }, ME);
+  expect(came).toMatchObject({ names: ['Tante', 'Name p2@example.org'], pins: ['p7@example.org'] });
+  expect(came.photos).toContain('p7@example.org'); // pinned people first, the rest as far as it fits
+  expect(came.identity).not.toContain('along');
+  expect(p.seen.size).toBeLessThan(65_536); // more than that the bridge does not take
   await expect(p.fresh.locator('#confirm-overlay')).toBeHidden();
   await expect(p.old.locator('#confirm-overlay')).toContainText('Geschafft!');
   expect(await p.key(p.fresh)).toBe(await p.key(p.old));

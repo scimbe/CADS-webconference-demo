@@ -26,15 +26,16 @@ form.addEventListener('submit', async (ev) => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email }),
     });
-    const body = await resp.json();
-    if (!resp.ok || body.error) throw new Error(body.error || `request failed (${resp.status})`);
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok || body.error) throw Object.assign(new Error(body.error || `request failed (${resp.status})`), { status: resp.status });
     note.dataset.kind = 'ok';
     note.textContent = t('Request sent. An existing member needs to admit you before you can sign in.');
     form.querySelector('input').value = '';
   } catch (e) {
     note.dataset.kind = 'error';
     console.error('access request:', e.message);
-    note.textContent = t('The request could not be sent. Please try again later.');
+    note.textContent = e.status === 429 ? t('There are too many requests right now. Please contact the person who invited you directly.')
+      : t('The request could not be sent. Please try again later.');
   } finally {
     btn.disabled = false;
   }

@@ -15,6 +15,8 @@ function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-backup-'));
   const [state, target] = ['state', 'target'].map((d) => { fs.mkdirSync(path.join(dir, d)); return path.join(dir, d); });
   fs.writeFileSync(path.join(state, 'sync-store.json'), '{"oma@x.com":"geheim"}');
+  fs.mkdirSync(path.join(state, 'sync-store.json.d'));
+  fs.writeFileSync(path.join(state, 'sync-store.json.d', 'abc.json'), '{}');
   fs.mkdirSync(path.join(state, 'mailbox'), { mode: 0o700 });
   fs.writeFileSync(path.join(state, 'mailbox', 'item 1'), Buffer.from([0, 255, 10, 13]));
   return { dir, state, target };
@@ -37,8 +39,9 @@ function roundTrip(suffix, backupKey, restoreKey) {
     assert.equal(fs.readFileSync(path.join(state, 'sync-store.json'), 'utf8'), '{"oma@x.com":"geheim"}');
     assert.deepEqual([...fs.readFileSync(path.join(state, 'mailbox', 'item 1'))], [0, 255, 10, 13]);
     const [old] = fs.readdirSync(state).filter((f) => f.startsWith('before-restore-'));
-    assert.deepEqual(fs.readdirSync(state).sort(), [old, 'mailbox', 'sync-store.json']);
-    assert.deepEqual(fs.readdirSync(path.join(state, old)).sort(), ['mailbox', 'newer.json', 'sync-store.json']);
+    assert.deepEqual(fs.readdirSync(state).sort(), [old, 'mailbox', 'sync-store.json', 'sync-store.json.d']);
+    assert.deepEqual(fs.readdirSync(path.join(state, 'sync-store.json.d')), ['abc.json', 'abc.unsaved']); // see bridge/sync-store.js
+    assert.deepEqual(fs.readdirSync(path.join(state, old)).sort(), ['mailbox', 'newer.json', 'sync-store.json', 'sync-store.json.d']);
     fs.appendFileSync(path.join(target, file), 'x');
     assert.match(run('restore.sh', ...keyArgs(restoreKey), '-s', state, path.join(target, file)).stderr, /damaged/);
   } finally { fs.rmSync(dir, { recursive: true }); }

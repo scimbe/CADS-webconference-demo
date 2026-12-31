@@ -28,7 +28,9 @@ import { noiseHandshake, onPeerNote, signAs, takeNote } from './peer-keys.js';
 import { peerNoteText } from './messenger-ui.js';
 import { kidMode } from './kid-store.js';
 import { openStickerPicker } from './stickers.js';
-import { openChatCamera } from './chat-camera.js';
+import { openChatCamera, openVoice } from './chat-camera.js';
+import { openGroupDialog } from './group-ui.js';
+import { kidStuck } from './kid.js';
 import {
   setupScreen, callScreen, btnHangup, addChatMessage,
   routeYou, routeSignal,
@@ -55,6 +57,7 @@ import {
   pairingSharedKey,
   pairingEncrypt,
   pairingCodeFor,
+  packAlong,
 } from './pairing.js';
 import {
   writeFramed,
@@ -288,7 +291,7 @@ document.getElementById('pair-device-btn')?.addEventListener('click', async () =
     const keyPair = await pairingKeyPair();
     const myPubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
     const sharedKey = await pairingSharedKey(keyPair.privateKey, myPubJwk, lookup.tempPubKeyJwk, code, 'encrypt');
-    const { iv, ciphertext } = await pairingEncrypt(sharedKey, myIdentity);
+    const { iv, ciphertext } = await pairingEncrypt(sharedKey, { ...myIdentity, along: await packAlong(myIdentity) });
     const resp = await api('/pair/deliver', { body: { code, oldDevicePubKeyJwk: myPubJwk, iv, ciphertext } });
     if (resp.error) return await failed(resp.error, checkCode);
     await showAlertOverlay({ title: t('Done!'), body: t('The other device is ready in a few seconds.') });
@@ -379,6 +382,7 @@ msgSearchForm.addEventListener('submit', async (ev) => {
   await refreshContacts();
   openConversation(email);
 });
+document.getElementById('new-group-btn').addEventListener('click', () => openGroupDialog());
 msgBackBtn.addEventListener('click', closeConversation);
 msgCallBtn.addEventListener('click', () => dialForm.requestSubmit());
 convTitle.addEventListener('click', () => { if (currentConversationEmail) showContactActions(currentConversationEmail); });
@@ -394,14 +398,27 @@ msgComposeForm.addEventListener('submit', async (ev) => {
   const text = msgComposeInput.value.trim();
   if (!text || !currentConversationEmail || !dialerChatStore || !myIdentity) return;
   msgComposeInput.value = '';
-  await sendMessage(myIdentity, currentConversationEmail, { text });
+  if (!await sendTo(currentConversationEmail, { text }) && !msgComposeInput.value) msgComposeInput.value = text; // not even stored
 });
+// `to`: a person or a group. Says whether it is in the chat now; whether it has arrived is another question.
+async function sendTo(to, content) {
+  if (!to || !dialerChatStore || !myIdentity) return false;
+  try {
+    await sendMessage(myIdentity, to, content);
+    return true;
+  } catch (e) {
+    log(`message not sent: ${e.message || e}`);
+    const why = { empty: t('This file is empty.'), group: t('You are no longer in this group.') }[e.code];
+    showAlertOverlay({ title: t('That did not work'), body: why || (e.notStored || e.name === 'QuotaExceededError' ? t('The storage is full. Please delete photos or apps.') : t('Please try again later.')) });
+    return false;
+  }
+}
 const stickerPanel = document.getElementById('msg-sticker-panel');
 document.getElementById('msg-sticker-btn').addEventListener('click', () => {
   if (!stickerPanel.childElementCount) {
     openStickerPicker(stickerPanel, (text) => {
       stickerPanel.hidden = true;
-      if (currentConversationEmail && dialerChatStore && myIdentity) sendMessage(myIdentity, currentConversationEmail, { text });
+      sendTo(currentConversationEmail, { text });
     });
   }
   stickerPanel.hidden = !stickerPanel.hidden;
@@ -418,7 +435,8 @@ msgAttachBtn.addEventListener('click', () => {
   if (!to) return;
   stickerPanel.hidden = true;
   showActions(t('Send'), [
-    { icon: '📷', label: t('Camera'), run: () => openChatCamera((blob, name) => { if (dialerChatStore && myIdentity) sendMessage(myIdentity, to, { blob, name }); }) },
+    { icon: '📷', label: t('Camera'), run: () => openChatCamera((blob, name) => sendTo(to, { blob, name })) },
+    { icon: '🎤', label: t('Voice message'), run: () => openVoice((blob, name) => sendTo(to, { blob, name })) },
     { icon: '📎', label: t('Attachment'), run: () => msgAttachInput.click() },
   ]);
 });
@@ -430,7 +448,7 @@ msgAttachInput.addEventListener('change', async () => {
     setCallNote('warn', t('{name} is too large ({size}). At most {limit} can be sent.', { name: file.name, size: formatFileSize(file.size), limit: formatFileSize(MAX_MAIL_BYTES) }));
     return;
   }
-  await sendMessage(myIdentity, currentConversationEmail, { blob: file, name: file.name });
+  await sendTo(currentConversationEmail, { blob: file, name: file.name });
 });
 tabChats.addEventListener('click', () => {
   tabChats.classList.add('active');
@@ -659,7 +677,8 @@ run().catch((e) => {
     return;
   }
   if (setupScreen.hidden) {
-    setupScreen.hidden = false;
+    showSetupScreen(); // the waiting screen would cover the message
+    kidStuck();
     idEntry.hidden = true;
     idVerifyErrorDetail.textContent = '';
     idVerifyError.hidden = false;

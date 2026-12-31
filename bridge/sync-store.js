@@ -3,6 +3,11 @@
 //
 // It used to be the single file `file`. That is taken over once and then left alone: an older bridge can start from it
 // again. What an older bridge adds to it in the meantime is merged in when this one is back.
+//
+// A crash, a damaged file or a restored backup can take rows away that devices have already seen or handed over. Two things
+// keep devices from missing messages after that: numbers go on from the current time at every start, so new rows are above
+// whatever a device has seen; and the account gets a new random `store`, which tells its devices to compare everything once.
+// The sign for it is an <account>.unsaved file: there while rows wait to be written, and made by scripts/restore.sh.
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -25,24 +30,29 @@ const compactRow = (m) => (Array.isArray(m.ciphertext) && m.ciphertext.every(isB
 
 const rowKey = (m) => JSON.stringify([m.conversation, m.seq, m.from]);
 
-// Last write wins, the same rule as the client's own merge(). -> whether anything changed
+// Last write wins, the same rule as the client's own merge(). Without a real time an entry would win for ever, or never.
+// -> whether anything changed
+const isTime = (ts) => Number.isSafeInteger(ts) && ts <= 8.64e15; // the last date there is; leaves room to count on
 function mergeEntries(local, remote) {
   let changed = false;
   for (const [email, r] of Object.entries(remote || {})) {
     const l = local[email];
-    if (l && !(r.ts > l.ts)) continue;
+    if (!isTime(r?.ts) || (isTime(l?.ts) && r.ts <= l.ts)) continue;
     local[email] = r;
     changed = true;
   }
   return changed;
 }
 
-const emptyState = () => ({ nextRevision: 1, messages: [], contacts: { entries: {} }, blocked: { entries: {} }, approxMessageBytes: 0 });
+const newStore = () => crypto.randomBytes(8).toString('hex');
+const FIRST_STORE = '0'; // files from before there was a `store`, also after a while with an older bridge: nothing was lost
+const emptyState = () => ({ store: newStore(), nextRevision: Date.now(), messages: [], contacts: { entries: {} }, blocked: { entries: {} }, approxMessageBytes: 0 });
 
 function stateFrom(saved) {
   const messages = saved.messages.filter((m) => isObject(m) && Number.isFinite(m.rev)).map(compactRow);
   return {
-    nextRevision: messages.reduce((next, m) => Math.max(next, m.rev + 1), Number(saved.nextRevision) || 1),
+    store: typeof saved.store === 'string' ? saved.store : FIRST_STORE,
+    nextRevision: messages.reduce((next, m) => Math.max(next, m.rev + 1), Math.max(Number(saved.nextRevision) || 1, Date.now())),
     messages,
     contacts: { entries: isObject(saved.contacts?.entries) ? saved.contacts.entries : {} },
     blocked: { entries: isObject(saved.blocked?.entries) ? saved.blocked.entries : {} },
@@ -54,6 +64,7 @@ function createSyncStore({ file }) {
   const dir = `${file}.d`;
   const accounts = new Map(); // email -> state
   const fileOf = (email) => path.join(dir, `${crypto.createHash('sha256').update(email).digest('hex')}.json`);
+  const unsavedFile = (email) => fileOf(email).replace(/json$/, 'unsaved');
   const content = (email) => {
     const { approxMessageBytes, ...state } = accounts.get(email);
     return { email, ...state };
@@ -61,11 +72,14 @@ function createSyncStore({ file }) {
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   let lost = false;
+  const incomplete = [];
   for (const name of fs.readdirSync(dir)) {
     if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
-    const saved = loadJson(path.join(dir, name), (s) => isObject(s) && typeof s.email === 'string' && Array.isArray(s.messages));
-    if (saved) accounts.set(saved.email, stateFrom(saved));
-    else lost = true;
+    let damaged = false;
+    const saved = loadJson(path.join(dir, name), (s) => isObject(s) && typeof s.email === 'string' && Array.isArray(s.messages), () => { damaged = true; });
+    if (!saved) { lost = true; continue; }
+    accounts.set(saved.email, stateFrom(saved));
+    if (damaged || fs.existsSync(unsavedFile(saved.email))) incomplete.push(saved.email);
   }
 
   function takeOverSingleFile() {
@@ -128,9 +142,13 @@ function createSyncStore({ file }) {
     timer.unref();
   }
   function changed(email) {
+    if (!unsaved.has(email)) {
+      try { fs.writeFileSync(unsavedFile(email), '', { mode: 0o600, flush: true }); } catch (_) { /* saving will fail as well, and says so */ }
+    }
     unsaved.add(email);
     schedule(WRITE_DELAY_MS);
   }
+  const written = (email) => { if (!unsaved.has(email)) fs.rmSync(unsavedFile(email), { force: true }); };
   // One account after the other: each has to be turned into text in this thread, and calls get their turn in between.
   async function writeUnsaved() {
     if (writing.size) return; // it comes back for the rest itself
@@ -140,6 +158,7 @@ function createSyncStore({ file }) {
       writing.add(email);
       try {
         await saveJsonLater(fileOf(email), content(email));
+        written(email);
       } catch (e) {
         failed = true;
         unsaved.add(email);
@@ -152,14 +171,26 @@ function createSyncStore({ file }) {
   // At shutdown there is no later.
   function flush() {
     for (const email of new Set([...unsaved, ...writing])) {
-      try { saveJson(fileOf(email), content(email)); } catch (e) { console.error(`bridge: could not persist sync state: ${e.message}`); }
+      unsaved.delete(email);
+      try {
+        saveJson(fileOf(email), content(email));
+        written(email);
+      } catch (e) { console.error(`bridge: could not persist sync state: ${e.message}`); }
     }
-    unsaved.clear();
     writing.clear();
   }
 
   takeOverSingleFile();
-  return { get, changed, flush, size: accounts.size };
+  for (const email of incomplete) {
+    accounts.get(email).store = newStore();
+    changed(email);
+  }
+  // without creating anything for an address nobody uses
+  const isContact = (email, other) => {
+    const { contacts, blocked } = accounts.get(email) || emptyState();
+    return !!(contacts.entries[other]?.present || blocked.entries[other]?.present);
+  };
+  return { get, changed, flush, isContact, size: accounts.size };
 }
 
 module.exports = { createSyncStore, mergeEntries, compactRow };

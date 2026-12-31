@@ -7,14 +7,16 @@
 // device, see peer-keys.js; the bridge alone cannot make one up.
 import * as wasm from './pkg/ct_agent_wasm.js';
 import { ensureWasmInit } from './identity.js';
-import { isValidSeq } from './chatStore.js';
+import { isValidSeq, splitMark, GROUP_MARK } from './chatStore.js';
 import { log } from './ui-dom.js';
 import { sign, signer, met } from './peer-keys.js';
 
 const PART = 512 * 1024; // PART_BYTES in bridge/mailbox.js minus the GCM tag
 const MAX_MAIL_BYTES = 60 * 1024 * 1024;
 const TRIES = 4;
-const HEX64 = /^[0-9a-f]{64}$/;
+const MOST_SKIPPED = 20;
+const isKey = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+const isTextOrNone = (s) => s === undefined || typeof s === 'string';
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 const unhex = (text) => new Uint8Array((text.match(/../g) || []).map((h) => parseInt(h, 16)));
@@ -38,6 +40,8 @@ async function request(path, options) {
       // 408: the part did not get through a slow line in time. The bridge accepts it again.
       error.final = r.status !== 408 && (r.status < 500 || r.status === 503 || r.status === 507);
       error.noMailbox = [401, 404, 503].includes(r.status);
+      error.unfit = [400, 413].includes(r.status); // this one message will never go
+      error.status = r.status;
       throw error;
     } catch (e) {
       if (e.final || i === TRIES) throw e;
@@ -47,33 +51,98 @@ async function request(path, options) {
 }
 const post = (path, body) => request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-const facts = (from, to, seq, size, key, noise) => [from.toLowerCase(), to.toLowerCase(), seq, size, key, noise];
+const facts = (from, to, seq, size, key, noise) => [from.toLowerCase(), to.toLowerCase(), seq ?? null, size, key, noise];
 
-// message: {seq, text} or {seq, blob, name, mime}. Rejects with .noMailbox if the other side cannot be reached this way:
-// it has not opened the client since the mailbox exists, or this bridge has none.
-async function sendMail(identity, to, { seq, text, blob = new Blob([text]), name, mime }) {
-  await ensureWasmInit();
-  const { size } = blob;
-  if (!size || size > MAX_MAIL_BYTES) throw new Error('empty or too large');
+async function keysOf(identity, to) {
   const { keys } = await (await request(`keys?email=${encodeURIComponent(to)}`)).json();
-  if (!keys.length) throw Object.assign(new Error('no device to send to'), { noMailbox: true });
-  met(identity.email, to, { holder: null, noises: keys, trusted: true });
-  const raw = crypto.getRandomValues(new Uint8Array(32));
-  const about = text === undefined ? { name: String(name || '').slice(0, 200), mime: String(mime || '').slice(0, 100) } : { text: true };
-  const header = new TextEncoder().encode(JSON.stringify({
-    seq, size, ...about, key: hex(raw), noise: identity.noisePub, proof: sign(identity, 'mail', facts(identity.email, to, seq, size, hex(raw), identity.noisePub)),
-  }));
-  const sealed = keys.map((noisePub) => ({
+  if (keys.length) met(identity.email, to, { holder: null, noises: keys, trusted: true });
+  return keys;
+}
+
+// The header for every device of one recipient.
+function seal(identity, to, keys, { seq, size, key, ...rest }) {
+  const proof = sign(identity, 'mail', facts(identity.email, to, seq, size, key, identity.noisePub));
+  const header = new TextEncoder().encode(JSON.stringify({ seq, size, ...rest, key, noise: identity.noisePub, proof }));
+  return keys.map((noisePub) => ({
     noisePub, data: base64(wasm.NoiseHandshake.newInitiator(identity.noisePriv, noisePub).writeMessage(header)),
   }));
-  const parts = Math.ceil(size / PART);
-  const { id } = await (await post('start', { to, parts, sealed })).json();
-  const key = await aesKey(raw, 'encrypt');
-  for (let n = 0; n < parts; n++) {
-    const piece = await blob.slice(n * PART, (n + 1) * PART).arrayBuffer();
-    const body = await crypto.subtle.encrypt(partRules(n, parts), key, piece);
-    await request(`part?id=${id}&n=${n}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body });
+}
+
+// Large uploads that a bad line has cut off: which -> {raw, id, next, refused}. The next try goes on with part `next`.
+const halfway = new Map();
+
+// start(raw) announces the item to the bridge, with the key in its headers, and gives its answer.
+async function upload(which, blob, start) {
+  const parts = Math.ceil(blob.size / PART);
+  let up = halfway.get(which);
+  if (!up) {
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    up = { ...await start(raw, parts), raw, next: 0 };
+    if (parts > 1) halfway.set(which, up);
   }
+  const key = await aesKey(up.raw, 'encrypt');
+  try {
+    for (; up.next < parts; up.next++) {
+      const piece = await blob.slice(up.next * PART, (up.next + 1) * PART).arrayBuffer();
+      const body = await crypto.subtle.encrypt(partRules(up.next, parts), key, piece);
+      await request(`part?id=${up.id}&n=${up.next}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body });
+    }
+  } catch (e) {
+    if (!e.status || e.status >= 500 || e.status === 408) throw e;
+    halfway.delete(which); // the bridge does not know it any more, or does not want it: start anew
+    throw Object.assign(e, { noMailbox: false });
+  }
+  halfway.delete(which);
+  return up;
+}
+
+const checked = (blob) => {
+  if (!blob.size || blob.size > MAX_MAIL_BYTES) throw Object.assign(new Error('empty or too large'), { unfit: true });
+  return blob;
+};
+
+// message: {seq, text} or {seq, blob, name, mime}. Rejects with .noMailbox if the other side cannot be reached this way:
+// it has not opened the client since the mailbox exists, or this bridge has none. With .unfit if this message can never go.
+async function sendMail(identity, to, { seq, text, blob = new Blob([text]), name, mime }) {
+  await ensureWasmInit();
+  const { size } = checked(blob);
+  const about = text === undefined ? { name: String(name || '').slice(0, 200), mime: String(mime || '').slice(0, 100) } : { text: true };
+  await upload(JSON.stringify([to, seq, size]), blob, async (raw, parts) => {
+    const keys = await keysOf(identity, to);
+    if (!keys.length) throw Object.assign(new Error('no device to send to'), { noMailbox: true });
+    return (await post('start', { to, parts, sealed: seal(identity, to, keys, { seq, size, ...about, key: hex(raw) }) })).json();
+  });
+}
+
+// The same for a group: uploaded once, with an own header for every recipient. recipients: [{email, tag}], message as above
+// plus `group` (its signed state), or {about, group} for a change. Older clients show it in the private chat, so the text
+// begins with the name of the group. -> {sent, missed}: missed have no device yet or no room.
+async function sendMailTo(identity, recipients, { seq, text, blob, name, mime, group, about }) {
+  await ensureWasmInit();
+  const mark = `${group.emoji} ${group.name}: ${GROUP_MARK}`;
+  const body = checked(blob || new Blob([about ? '.' : mark + text]));
+  const head = {
+    ...(blob ? { name: mark + String(name || '').slice(0, 120), mime: String(mime || '').slice(0, 100) } : { text: true }),
+    group, ...(about && { about }),
+  };
+  const emails = recipients.map((r) => r.email);
+  const nobody = { sent: [], missed: emails };
+  let up;
+  try {
+    up = await upload(JSON.stringify([emails, seq, body.size, group.id, group.v, about]), body, async (raw, parts) => {
+      const to = [];
+      for (const { email, tag, keys } of await Promise.all(recipients.map(async (r) => ({ ...r, keys: await keysOf(identity, r.email) })))) {
+        if (keys.length) to.push({ email, tag, sealed: seal(identity, email, keys, { seq, size: body.size, ...head, key: hex(raw) }) });
+      }
+      if (!to.length) throw Object.assign(new Error('no device to send to'), { nobody: true });
+      const { id, refused } = await (await post('start', { parts, ...(about && { quiet: true }), to })).json();
+      return { id, sent: to.map((r) => r.email).filter((e) => !refused.includes(e)) };
+    });
+  } catch (e) {
+    if (e.nobody || [409, 507].includes(e.status)) return nobody;
+    throw e;
+  }
+  return { sent: up.sent, missed: emails.filter((e) => !up.sent.includes(e)) };
 }
 
 // Names this installation to the bridge: devices paired with each other have the same keys, and each has to get everything.
@@ -84,41 +153,67 @@ function installId() {
   return id;
 }
 
-// Picks up everything that waits. use(from, message) stores one message ({seq, ts, text} or {seq, ts, name, mime, bytes});
-// if it throws, the bridge keeps the message for the next time.
+// The header of an item, or what is wrong with it. It comes from another person's device, so nothing in it is certain.
+function openHeader(identity, item) {
+  let m = null;
+  try {
+    m = JSON.parse(new TextDecoder().decode(wasm.NoiseHandshake.newResponder(identity.noisePriv).readMessage(unbase64(item.sealed))));
+  } catch (_) { /* not readable with this key: nothing will ever change that */ }
+  if (!m || typeof m !== 'object') return { wrong: 'not for this key' };
+  const { seq, size, group, about } = m;
+  const what = about === undefined ? isValidSeq(seq) : !!group && ['state', 'leave'].includes(about); // changes of a group have no number
+  if (!what || !Number.isInteger(size) || size <= 0 || size > MAX_MAIL_BYTES || Math.ceil(size / PART) !== item.parts
+    || !isKey(m.key) || !isTextOrNone(m.name) || !isTextOrNone(m.mime)) return { wrong: `invalid (seq ${JSON.stringify(seq)}, size ${JSON.stringify(size)})` };
+  return { message: m };
+}
+
+// Picks up everything that waits. use(from, message) stores one message ({seq, ts, text} or {seq, ts, name, mime, bytes}, from
+// a group also {group}, or {group, about}); if it throws, the bridge keeps the message for the next time. One that cannot be
+// stored or read right now is left out for this round: it must not keep the others waiting.
 async function receiveMail(identity, use) {
   await ensureWasmInit();
   const me = identity.noisePub, install = installId();
-  for (;;) {
-    const { items: [item] } = await (await request(`inbox?key=${me}&install=${install}`)).json();
-    if (!item) return;
-    let message = null;
-    try {
-      message = JSON.parse(new TextDecoder().decode(wasm.NoiseHandshake.newResponder(identity.noisePriv).readMessage(unbase64(item.sealed))));
-    } catch (_) { /* not readable with this key: nothing will ever change that */ }
-    const size = message?.size;
-    const valid = message && isValidSeq(message.seq)
-      && Number.isInteger(size) && size > 0 && size <= MAX_MAIL_BYTES && Math.ceil(size / PART) === item.parts;
-    let intact = !!valid;
-    if (valid) {
+  const skipped = [];
+  while (skipped.length < MOST_SKIPPED) {
+    const { items: [item] } = await (await request(`inbox?key=${me}&install=${install}${skipped.length ? `&skip=${skipped.join()}` : ''}`)).json();
+    if (!item || skipped.includes(item.id)) return; // the second: a bridge that does not know `skip`
+    const later = (why) => { log(`mailbox: an item from ${item.from} has to wait: ${why}`); skipped.push(item.id); };
+    let { message, wrong } = openHeader(identity, item);
+    if (message) {
+      const { seq, size, name, mime, noise, group, about } = message;
       const key = await aesKey(unhex(message.key), 'decrypt');
       const bytes = new Uint8Array(size);
-      for (let n = 0; n < item.parts && intact; n++) {
-        const body = await (await request(`read?key=${me}&install=${install}&id=${item.id}&n=${n}`)).arrayBuffer();
-        const piece = await crypto.subtle.decrypt(partRules(n, item.parts), key, body).catch(() => null);
-        intact = piece?.byteLength === Math.min(PART, size - n * PART);
-        if (intact) bytes.set(new Uint8Array(piece), n * PART);
+      try {
+        for (let n = 0; n < item.parts && !wrong; n++) {
+          const body = await (await request(`read?key=${me}&install=${install}&id=${item.id}&n=${n}`)).arrayBuffer();
+          const piece = await crypto.subtle.decrypt(partRules(n, item.parts), key, body).catch(() => null);
+          if (piece?.byteLength === Math.min(PART, size - n * PART)) bytes.set(new Uint8Array(piece), n * PART); else wrong = 'damaged';
+        }
+      } catch (e) {
+        if (!e.status) throw e; // no network
+        later(e.message);
+        continue;
       }
-      const { seq, name, mime, noise } = message;
-      if (intact) {
-        const holder = await signer(message.proof, 'mail', facts(item.from, identity.email, seq, size, message.key, noise));
-        met(identity.email, item.from, { holder, noises: HEX64.test(noise) ? [noise] : [] });
+      const holder = wrong ? null : await signer(message.proof, 'mail', facts(item.from, identity.email, seq, size, message.key, noise));
+      // Whoever knows groups signs properly. So this is one member's message, delivered under the name of another.
+      if (group && holder === false) wrong = 'wrong signature';
+      if (!wrong) {
+        met(identity.email, item.from, { holder, noises: isKey(noise) ? [noise] : [] });
+        const clean = (s) => (group && s ? splitMark(s).rest : s);
+        try {
+          await use(item.from, {
+            seq, ts: item.ts, ...(group && { group, about }),
+            ...(message.text ? { text: clean(new TextDecoder().decode(bytes)) } : { name: clean(name), mime, bytes }),
+          });
+        } catch (e) {
+          later(e.message || e);
+          continue;
+        }
       }
-      if (intact) await use(item.from, message.text ? { seq, ts: item.ts, text: new TextDecoder().decode(bytes) } : { seq, ts: item.ts, name, mime, bytes });
     }
-    if (!intact) log(`mailbox: dropped an item from ${item.from}: ${message ? valid ? 'damaged' : `invalid (seq ${message.seq}, size ${size})` : 'not for this key'}`);
+    if (wrong) log(`mailbox: dropped an item from ${item.from}: ${wrong}`);
     await post('done', { id: item.id, key: me, install });
   }
 }
 
-export { sendMail, receiveMail, installId, MAX_MAIL_BYTES };
+export { sendMail, sendMailTo, receiveMail, installId, MAX_MAIL_BYTES };

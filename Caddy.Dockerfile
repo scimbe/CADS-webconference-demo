@@ -48,6 +48,8 @@ COPY mailbox.js /srv/mailbox.js
 COPY peer-keys.js /srv/peer-keys.js
 COPY stickers.js /srv/stickers.js
 COPY chat-camera.js /srv/chat-camera.js
+COPY groups.js /srv/groups.js
+COPY group-ui.js /srv/group-ui.js
 COPY kid-post.js /srv/kid-post.js
 COPY navigation.js /srv/navigation.js
 COPY touch.js /srv/touch.js

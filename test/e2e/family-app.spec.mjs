@@ -622,6 +622,97 @@ test.describe('kids\' mode', () => {
     });
   });
 
+  test('a stranger answered once does not become a contact of the child; a grown-up can make one', async ({ page }) => {
+    const STRANGER = 'fremd@x.com';
+    await withTablet(page, async ({ state }) => {
+      const known = () => page.evaluate(async (e) => { const { myContacts, mayCall } = await import('/contacts.js'); return [myContacts.has(e), mayCall(e)]; }, STRANGER);
+      await page.evaluate(async ([OMA, e]) => (await import('/contacts.js')).startCallFromIdentity({ email: OMA }, { role: 'callee', channel: 'x', grant: 'x', ws: 'x', peerEmail: e }), [OMA, STRANGER]);
+      await page.waitForURL(/grant=x/);
+      state.sent.length = 0;
+      await page.goto(new URL('/', page.url()).href);
+      await expect(mamaTile(page)).toBeVisible();
+      expect(await known()).toEqual([false, false]);
+      await expect.poll(() => last(state, 'contacts')?.contacts.map((c) => c.email)).toEqual([MAMA]);
+      await page.evaluate(async (e) => (await import('/contacts.js')).myContacts.add(e), STRANGER);
+      expect((await known())[0]).toBe(true);
+    });
+  });
+
+  test('no login, no bridge or no keys: one picture, and the pages behind it only for a grown-up', async ({ page }) => {
+    await withTablet(page, async ({ state, url }) => {
+      const screen = page.locator('.kid-stuck'), tool = page.getByRole('button', { name: 'For grown-ups' });
+      // what a finger could reach outside the child's screen
+      const reachable = () => page.evaluate(() => [...document.querySelectorAll('button,a[href],input')].filter((e) => {
+        const r = e.getBoundingClientRect();
+        const x = r.width && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return x && e.contains(x) && !e.closest('.kid-stuck');
+      }).map((e) => e.id || e.textContent));
+      const setPin = () => page.evaluate(async (e) => (await import('/kid-store.js')).setPin(e, '2580'), OMA);
+      await setPin();
+
+      await page.route('**/api/whoami*', (r) => r.abort());
+      await page.reload();
+      await expect(screen).toBeVisible({ timeout: 20000 });
+      expect(await reachable()).toEqual([]);
+      await shot(page, 'geht-nicht');
+      page.once('dialog', (d) => d.accept('1111'));
+      await tool.click();
+      await expect(page.locator('#confirm-overlay')).toContainText('Wrong PIN');
+      await page.click('#confirm-overlay-ok');
+      await expect(screen).toBeVisible();
+      page.once('dialog', (d) => d.accept('2580'));
+      await tool.click();
+      await expect(screen).toBeHidden();
+      await expect(page.locator('#id-verify-error')).toBeVisible();
+      await page.unroute('**/api/whoami*');
+
+      // the keys are gone: no question "start fresh?" for a child
+      const key = `ct-webconference-identity:${OMA}`;
+      const keys = await page.evaluate((k) => localStorage.getItem(k), key);
+      expect(keys).toBeTruthy();
+      await page.evaluate((k) => localStorage.removeItem(k), key);
+      await page.reload();
+      await expect(screen).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(await reachable()).toEqual([]);
+      expect(await page.evaluate((k) => localStorage.getItem(k), key)).toBeNull();
+      page.once('dialog', (d) => d.accept('2580'));
+      await tool.click();
+      await expect(page.locator('#confirm-overlay-ok')).toHaveText('Start fresh on this device');
+      await page.evaluate(([k, v]) => localStorage.setItem(k, v), [key, keys]);
+
+      // locked by a grown-up elsewhere: the PIN is gone with the login, so the tool has to be held
+      state.signedIn = false;
+      await page.reload();
+      await expect(screen).toBeVisible();
+      await tool.click();
+      await expect(screen).toBeVisible();
+      await tool.hover();
+      await page.mouse.down();
+      await expect(screen).toBeHidden({ timeout: 6000 });
+      await page.mouse.up();
+      await expect(page.locator('#id-gate-login-btn')).toBeVisible();
+      // signed in again: a new PIN is asked for once, here with a slip at the first try
+      const answers = ['1111', '2222', '4711', '4711', '2580', '4711'];
+      const answer = (d) => d.accept(answers.shift());
+      page.on('dialog', answer);
+      await page.locator('#id-gate-login-btn').click();
+      await page.waitForURL(`${url}/`);
+      await expect(mamaTile(page)).toBeVisible();
+      await page.click('#confirm-overlay-ok');
+      await expect.poll(() => answers.length).toBe(2);
+      await page.reload();
+      await expect(mamaTile(page)).toBeVisible();
+      await page.click('#simple-exit-btn'); // the old one no longer opens
+      await expect(page.locator('#confirm-overlay')).toContainText('Wrong PIN');
+      await page.click('#confirm-overlay-ok');
+      await page.click('#simple-exit-btn');
+      await expect(page.locator('#messenger-shell')).toBeVisible();
+      expect(answers).toEqual([]);
+      page.off('dialog', answer);
+    });
+  });
+
   test('strangers do not ring', async ({ page }) => {
     await withTablet(page, async ({ ring: callOma }) => {
       await page.evaluate((OMA) => localStorage.setItem(`ct-webconference-contacts:${OMA}`, '{"entries":{}}'), OMA);
@@ -723,6 +814,10 @@ test.describe('simple view', () => {
       await ring();
       await expect(page.locator('#incoming-who')).toContainText('Mama');
       expect(await page.locator('#incoming-from').evaluate((e) => e.textContent)).toBe(MAMA);
+      const card = page.getByRole('dialog', { name: 'Mama' });
+      await expect(card).toBeFocused(); // read out, and a stray Enter answers nothing
+      await page.keyboard.press('Enter');
+      await expect(card).toBeVisible();
       if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'oma-klingelt.png') });
       const yes = await page.locator('#btn-accept').boundingBox(), no = await page.locator('#btn-decline').boundingBox();
       for (const b of [yes, no]) { expect(b.height).toBeGreaterThanOrEqual(72); expect(b.width).toBeCloseTo(yes.width, 0); }
@@ -746,6 +841,38 @@ test.describe('simple view', () => {
       await page.evaluate(async ([OMA, MAMA]) => (await import('/contacts.js')).startCallFromIdentity({ email: OMA }, { role: 'caller', channel: 'x', grant: 'x', ws: 'x', peerEmail: MAMA }), [OMA, MAMA]);
       await page.waitForURL(/grant=x/);
       expect(await page.evaluate((OMA) => localStorage.getItem(`ct-webconference-contacts:${OMA}`), OMA)).toBe(JSON.stringify(present(false)));
+    });
+  });
+
+  test('no internet is said above the pictures, and goes away by itself', async ({ page }) => {
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.reload();
+      await expect(mamaTile(page)).toBeVisible();
+      const banner = page.locator('#simple-no-internet');
+      await expect(banner).toBeHidden();
+      await page.context().setOffline(true);
+      await expect(banner).toHaveText('📡 No internet. Please check the Wi-Fi.', { timeout: 30000 });
+      await mamaTile(page).click();
+      await expect(page.locator('#simple-screen')).toContainText('No internet');
+      await expect(page.getByText("Couldn't reach Mama.")).toHaveCount(0);
+      await page.evaluate(() => document.documentElement.classList.add('kid'));
+      expect(await banner.evaluate((e) => getComputedStyle(e, '::after').content)).toContain('📡');
+      await page.context().setOffline(false);
+      await expect(banner).toBeHidden({ timeout: 70000 });
+    });
+  });
+
+  test('nothing beside the pictures leads away, the legal links stay', async ({ page }) => {
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await expect(page.locator('.support-links')).toHaveCSS('display', /flex|block|grid/);
+      await store(page, simpleView);
+      await page.reload();
+      await expect(mamaTile(page)).toBeVisible();
+      for (const gone of ['.support-note', '.support-links']) await expect(page.locator(gone)).toBeHidden();
+      await expect(page.getByText('Legal Notice')).toBeVisible();
     });
   });
 

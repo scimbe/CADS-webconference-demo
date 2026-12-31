@@ -5,7 +5,7 @@
 // once THIS device already holds the real holderPriv/noisePriv, letting
 // multiple already-paired devices reconcile chat history + contacts/
 // blocklist without needing to be online at the same time. Scoped to
-// conversations in myContacts.all() -- a conversation with someone who was
+// conversations in myContacts.all() and the family groups -- a conversation with someone who was
 // never added as a contact isn't covered by this pass (rare in practice;
 // flagged, not silently pretended to be complete). nameMapFor's per-
 // contact display-name labels are also out of scope for this pass -- see
@@ -23,6 +23,7 @@
 
 import { myEmail, myContacts, blockedEmails, api, refreshContacts } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
+import { syncAddresses } from './groups.js';
 
 function syncCursorKeyFor(email) {
   return `ct-webconference-sync-cursor:${email.toLowerCase()}`;
@@ -39,7 +40,7 @@ function loadSyncCursor(email) {
     // before this fix is simply dropped rather than misread as pushedId --
     // the one-time cost is re-pushing already-synced history, which the
     // bridge already dedupes by (conversation, seq, from).
-    return { pushedId: parsed.pushedId || {}, pulledRevision: parsed.pulledRevision || 0 };
+    return { pushedId: parsed.pushedId || {}, pulledRevision: parsed.pulledRevision || 0, store: parsed.store };
   } catch (_) {
     return { pushedId: {}, pulledRevision: 0 };
   }
@@ -124,7 +125,7 @@ async function doSyncNow() {
     }
     return true;
   }
-  for (const peerEmail of myContacts.all()) {
+  for (const peerEmail of [...myContacts.all(), ...syncAddresses()]) {
     const sinceId = cursor.pushedId[peerEmail] || 0;
     const rows = await dialerChatStore.rowsSince(peerEmail, sinceId);
     if (!rows.length) continue;
@@ -201,11 +202,18 @@ async function doSyncNow() {
   for (let guard = 0; guard < 50; guard++) {
     const resp = await api(`/sync/pull?email=${encodeURIComponent(myEmail)}&since=${cursor.pulledRevision}`);
     if (resp.error) break;
+    // The bridge may have lost rows (a crash, a restored backup): fetch everything again now, send everything next time.
+    if (resp.store && resp.store !== (cursor.store || '0')) {
+      Object.assign(cursor, { pushedId: {}, pulledRevision: 0, store: resp.store });
+      saveSyncCursor(myEmail, cursor);
+      continue;
+    }
     for (const row of resp.messages || []) {
       const prefix = `${myEmail.toLowerCase()}->`;
       if (!row.conversation.startsWith(prefix)) continue; // defense in depth -- should never happen, this identity's own pull can't return another identity's rows
       const peerEmail = row.conversation.slice(prefix.length);
-      await dialerChatStore.mergeEncryptedRow(peerEmail, row).catch(() => {});
+      // An unusable row is left out. With a full disk the cursor has to stay, or the row would never come again.
+      await dialerChatStore.mergeEncryptedRow(peerEmail, row).catch((e) => { if (e.notStored) throw e; });
     }
     if (resp.contacts?.entries) {
       myContacts.merge(resp.contacts.entries);

@@ -125,9 +125,12 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
 
   // Resolves to whether FCM accepted the message for at least one device. Accepted is not the same as delivered.
   // Only devices holding `holderPub` are addressed: the grant is minted for that key, no other device can use it.
-  async function send(email, holderPub, message, ttlSeconds) {
+  const send = (email, holderPub, message, ttlSeconds) => sendTo(email, (d) => d.holderPub === holderPub, message, ttlSeconds);
+  // For what is not tied to a key: every device of this account.
+  const sendAll = (email, message, ttlSeconds) => sendTo(email, () => true, message, ttlSeconds);
+  async function sendTo(email, match, message, ttlSeconds) {
     if (!account) return false;
-    const targets = (devices.get(email) || []).filter((d) => d.holderPub === holderPub);
+    const targets = (devices.get(email) || []).filter(match);
     const results = await Promise.all(targets.map((d) => sendOne(d, message, ttlSeconds).catch((e) => {
       console.error(`bridge: push failed: ${e.message}`);
       return false;
@@ -138,7 +141,7 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
   // The key to mint a grant for when the directory does not know this email (closed app, bridge restarted).
   const holderPubOf = (email) => (account ? devices.get(email)?.at(-1)?.holderPub : undefined);
 
-  return { enabled: !!account, register, unregister, dropPass, send, holderPubOf };
+  return { enabled: !!account, register, unregister, dropPass, send, sendAll, holderPubOf };
 }
 
 module.exports = { createPush };

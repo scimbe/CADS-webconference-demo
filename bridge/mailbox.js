@@ -4,6 +4,10 @@
 // An item is a small header per recipient device, sealed to that device's Noise key, plus the body in numbered parts.
 // It is deleted as soon as every device it was sealed for has it, at the latest after ITEM_TTL_MS. Paired devices share
 // a key; each names itself with a random installation id, and the key counts as served once all of them have the item.
+//
+// A message to a group is uploaded once, with headers for every recipient. When it is complete, each recipient gets an item
+// of their own whose body is a hard link to the one file: the last one to pick it up frees the space, and picking up,
+// deleting and cleaning up do not have to know that there were several. An older bridge reads these items as well.
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -16,9 +20,18 @@ const UPLOAD_TTL_MS = 3600 * 1000;
 const PART_BYTES = 512 * 1024 + 16; // plain part + GCM tag
 const MAX_PARTS = 120; // 60 MB
 const MAX_SEALED_CHARS = 4096; // a key, a file name, a type
-const MAX_ITEMS_PER_RECIPIENT = 200;
-const MAX_BYTES_PER_RECIPIENT = 500 * 1024 * 1024;
-const MAX_BYTES_TOTAL = 3 * 1024 * 1024 * 1024;
+const MAX_RECIPIENTS = 20;
+const MB = 1024 * 1024;
+const MAX_ITEMS_PER_RECIPIENT = 500;
+const MAX_BYTES_PER_RECIPIENT = 500 * MB;
+const MAX_BYTES_TOTAL = 3 * 1024 * MB;
+// One sender alone cannot fill a mailbox, or the whole store, for everybody else.
+const MAX_ITEMS_PER_SENDER = 150; // to one recipient
+const MAX_BYTES_PER_SENDER = 260 * MB; // to one recipient: four of the largest films
+const MAX_BYTES_SENT = 1536 * MB; // to all of them
+const MAX_OPEN_UPLOADS = 8;
+const SMALL_RESERVE = 25 * MB; // on top of every limit in bytes, for items of one part: texts arrive when films fill the rest
+const STALLED_MS = 5 * 60 * 1000; // longer than one part may take (requestTimeout in server.js)
 const KEYS_PER_EMAIL = 5;
 const KEY_UNUSED_MS = 90 * DAY_MS;
 
@@ -30,11 +43,17 @@ const INSTALLS_PER_KEY = 5;
 // Without `dir` the mailbox is off and every route answers 503.
 function createMailbox({ dir, now = Date.now }) {
   const enabled = !!dir;
-  const items = new Map(); // id -> {id, from, to, parts, sealed: {noisePub: base64}, got: [noisePub], has: {noisePub: [installation]}, received, bytes, createdAt, readyAt, pickedUpAt}
+  // of: the upload this came from, if others got it as well
+  const items = new Map(); // id -> {id, from, to, parts, sealed: {noisePub: base64}, got: [noisePub], has: {noisePub: [installation]}, received, bytes, createdAt, readyAt, pickedUpAt, of}
+  // Complete ones stay listed for a while (readyAt set): the sender may have missed the answer to the last part.
+  const uploads = new Map(); // id -> {id, from, parts, received, bytes, createdAt, activeAt, readyAt, recipients: [{to, sealed, tag, quiet}]}
   let keys = {}; // email -> [{noisePub, holderPub, seenAt, by: [device pass id or 'login'], installs: {id: seenAt}}], newest last
   const keysFile = enabled && path.join(dir, 'keys.json');
   const metaFile = (id) => path.join(dir, `${id}.json`);
   const bodyFile = (id) => path.join(dir, `${id}.bin`);
+
+  const newId = () => crypto.randomBytes(16).toString('hex');
+  const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
 
   function writeJson(file, value) {
     const tmp = `${file}.tmp`;
@@ -53,11 +72,27 @@ function createMailbox({ dir, now = Date.now }) {
         if (!fs.existsSync(metaFile(id))) fs.rmSync(path.join(dir, name), { force: true });
         continue;
       }
-      try { items.set(id, JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))); } catch (e) {
-        console.error(`bridge: setting unreadable mailbox item ${id} aside (${e.code || e.name})`);
-        for (const f of [bodyFile(id), metaFile(id)]) if (fs.existsSync(f)) fs.renameSync(f, path.join(dir, `damaged-${path.basename(f)}`));
-      }
+      try {
+        const item = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        if (!isItem(item, id)) throw new Error('unexpected content');
+        // a power cut may have kept the header but not all of the body
+        if (fs.statSync(bodyFile(id)).size < sum(item.bytes)) throw new Error('body incomplete');
+        items.set(id, item);
+      } catch (e) { setAside(id, e); }
     }
+  }
+
+  function isItem(item, id) {
+    return isObject(item) && item.id === id && typeof item.from === 'string' && typeof item.to === 'string'
+      && isObject(item.sealed) && Array.isArray(item.got) && Number.isFinite(item.readyAt) && Number.isFinite(item.createdAt)
+      && Array.isArray(item.bytes) && item.bytes.length === item.parts && item.bytes.every((n) => Number.isInteger(n) && n > 0);
+  }
+
+  function setAside(id, e) {
+    items.delete(id);
+    // not the message of a parse error: it quotes part of the content
+    console.error(`bridge: setting unusable mailbox item ${id} aside (${e.code || (e.name === 'Error' ? e.message : e.name)})`);
+    for (const f of [bodyFile(id), metaFile(id)]) if (fs.existsSync(f)) fs.renameSync(f, path.join(dir, `damaged-${path.basename(f)}`));
   }
 
   function remove(id) {
@@ -66,11 +101,15 @@ function createMailbox({ dir, now = Date.now }) {
     fs.rmSync(bodyFile(id), { force: true });
   }
 
+  function dropUpload({ id, readyAt }) {
+    uploads.delete(id);
+    if (!readyAt) fs.rmSync(bodyFile(id), { force: true }); // else the body belongs to the items
+  }
+
   function sweep() {
+    for (const upload of uploads.values()) if (now() > upload.createdAt + UPLOAD_TTL_MS) dropUpload(upload);
     for (const item of items.values()) {
-      const end = !item.readyAt ? item.createdAt + UPLOAD_TTL_MS
-        : Math.min(item.readyAt + ITEM_TTL_MS, item.pickedUpAt ? item.pickedUpAt + AFTER_FIRST_PICKUP_MS : Infinity);
-      if (now() > end) remove(item.id);
+      if (now() > Math.min(item.readyAt + ITEM_TTL_MS, item.pickedUpAt ? item.pickedUpAt + AFTER_FIRST_PICKUP_MS : Infinity)) remove(item.id);
     }
   }
 
@@ -89,7 +128,7 @@ function createMailbox({ dir, now = Date.now }) {
   }
 
   // A device was locked: nothing more is encrypted for its key, and what already waits for it goes. Unless the key is
-  // still in use elsewhere: paired devices share one.
+  // still in use elsewhere: paired devices share one. An upload still under way is checked when it is complete.
   function dropPass(email, passId, isActive) {
     if (!enabled || !Object.hasOwn(keys, email)) return;
     const before = keys[email];
@@ -103,73 +142,135 @@ function createMailbox({ dir, now = Date.now }) {
       for (const noisePub of gone) delete item.sealed[noisePub];
       item.got = item.got.filter((noisePub) => !gone.includes(noisePub));
       if (item.got.length === Object.keys(item.sealed).length) remove(item.id);
-      else if (item.readyAt) try { writeJson(metaFile(item.id), item); } catch (e) { console.error(`bridge: could not persist a mailbox item: ${e.message}`); }
+      else try { writeJson(metaFile(item.id), item); } catch (e) { console.error(`bridge: could not persist a mailbox item: ${e.message}`); }
     }
   }
   const keysOf = (email) => (Object.hasOwn(keys, email) ? keys[email] : []).filter((k) => now() - k.seenAt < KEY_UNUSED_MS);
 
-  // -> {id} or {error, status}
-  function start(from, { to, parts, sealed }) {
-    sweep();
+  // null if `to` can be sent this, else {error, status}, with `full` if a limit is in the way (`of`: that recipient's)
+  function refusal(from, to, parts, sealed) {
     const known = new Set(keysOf(to).map((k) => k.noisePub));
     const list = Array.isArray(sealed) ? sealed : [];
-    if (!Number.isInteger(parts) || parts < 1 || parts > MAX_PARTS) return { status: 413, error: 'too large' };
     if (!list.length || list.length > KEYS_PER_EMAIL
       || !list.every((s) => HEX64.test(s?.noisePub) && typeof s.data === 'string' && s.data.length <= MAX_SEALED_CHARS)) {
       return { status: 400, error: 'bad header' };
     }
     if (!list.every((s) => known.has(s.noisePub))) return { status: 409, error: 'unknown device' };
-    const waiting = [...items.values()];
-    const theirs = waiting.filter((i) => i.to === to);
-    const size = parts * PART_BYTES;
-    const sum = (l) => l.reduce((n, i) => n + i.parts * PART_BYTES, 0);
-    if (theirs.length >= MAX_ITEMS_PER_RECIPIENT || sum(theirs) + size > MAX_BYTES_PER_RECIPIENT || sum(waiting) + size > MAX_BYTES_TOTAL) {
-      return { status: 507, error: 'mailbox full' };
-    }
-    const item = {
-      id: crypto.randomBytes(16).toString('hex'), from, to, parts, received: 0, bytes: [],
-      sealed: Object.fromEntries(list.map((s) => [s.noisePub, s.data])), got: [], createdAt: now(),
-    };
-    items.set(item.id, item);
-    fs.writeFileSync(bodyFile(item.id), '', { mode: 0o600 });
-    return { id: item.id };
+
+    const small = parts === 1;
+    const open = [...uploads.values()].filter((u) => !u.readyAt);
+    const waiting = [...open, ...items.values()];
+    const own = (l) => l.filter((i) => i.from === from);
+    if (own(open).length >= MAX_OPEN_UPLOADS * (small ? 2 : 1)) return { status: 429, error: 'too many uploads at once', full: true };
+    const over = (l, limit) => sum(l.map((i) => (i.readyAt ? sum(i.bytes) : i.parts * PART_BYTES))) + parts * PART_BYTES > limit + (small ? SMALL_RESERVE : 0);
+    const theirs = waiting.filter((i) => (i.recipients ? i.recipients.some((r) => r.to === to) : i.to === to));
+    if (theirs.length >= MAX_ITEMS_PER_RECIPIENT || own(theirs).length >= MAX_ITEMS_PER_SENDER
+      || over(theirs, MAX_BYTES_PER_RECIPIENT) || over(own(theirs), MAX_BYTES_PER_SENDER)) return { status: 507, error: 'mailbox full', full: true, of: to };
+    const bodies = [...new Map(waiting.map((i) => [i.of || i.id, i])).values()]; // a shared one counts once
+    if (over(bodies, MAX_BYTES_TOTAL) || over(own(bodies), MAX_BYTES_SENT)) return { status: 507, error: 'mailbox full', full: true };
+    return null;
   }
 
-  function ready(item) {
-    item.readyAt = now();
-    writeJson(metaFile(item.id), item);
+  // A film that broke off on a bad line is begun again as a new upload. What is left of the earlier tries must not take the
+  // room of the next one. -> whether there was one
+  function dropStalled(from, to) {
+    const [oldest] = [...uploads.values()]
+      .filter((u) => u.from === from && !u.readyAt && now() - u.activeAt > STALLED_MS && (!to || u.recipients.some((r) => r.to === to)))
+      .sort((a, b) => a.activeAt - b.activeAt);
+    if (oldest) dropUpload(oldest);
+    return !!oldest;
   }
 
-  // Parts come in order. Sending one again (its answer got lost) is fine. -> {ready} or {error, status}
-  function part(from, id, n, bytes) {
-    const item = items.get(id);
-    if (!item || item.from !== from) return { status: 404, error: 'no such upload' };
-    if (n < item.received) return { ready: !!item.readyAt, again: true };
-    if (n !== item.received || n >= item.parts) return { status: 409, error: 'part out of order' };
-    if (!bytes.length || bytes.length > PART_BYTES) return { status: 413, error: 'bad part size' };
-    // an earlier try may have stopped halfway, on a full disk for example
-    fs.truncateSync(bodyFile(id), item.bytes.reduce((a, b) => a + b, 0));
-    fs.appendFileSync(bodyFile(id), bytes);
-    item.bytes.push(bytes.length);
-    item.received++;
-    try { if (item.received === item.parts) ready(item); } catch (e) { // not stored: the sender has to send this part again
-      delete item.readyAt;
-      item.bytes.pop();
-      item.received--;
+  // to: one address with its `sealed`, or a list of {email, sealed, tag} which share one body.
+  // -> {id, refused: [email]}, or {error, status} if nobody can be sent this
+  function start(from, { to, parts, sealed, quiet }) {
+    sweep();
+    if (!Number.isInteger(parts) || parts < 1 || parts > MAX_PARTS) return { status: 413, error: 'too large' };
+    const all = Array.isArray(to) ? to : [{ email: to, sealed }];
+    if (!all.length || all.length > MAX_RECIPIENTS || new Set(all.map((r) => r?.email)).size !== all.length
+      || !all.every((r) => r && typeof r.email === 'string' && (r.tag === undefined || ID.test(r.tag)))) return { status: 400, error: 'bad recipients' };
+    let refusals;
+    do refusals = all.map((r) => refusal(from, r.email, parts, r.sealed)); while (refusals.some((r) => r?.full && dropStalled(from, r.of)));
+    const recipients = all.filter((r, i) => !refusals[i]).map((r) => ({
+      to: r.email, sealed: Object.fromEntries(r.sealed.map((s) => [s.noisePub, s.data])), tag: r.tag, quiet: quiet === true,
+    }));
+    if (!recipients.length) return refusals[0];
+    const id = newId();
+    fs.writeFileSync(bodyFile(id), '', { mode: 0o600 });
+    uploads.set(id, { id, from, parts, received: 0, bytes: [], createdAt: now(), activeAt: now(), recipients });
+    return { id, refused: all.filter((r, i) => refusals[i]).map((r) => r.email) };
+  }
+
+  // Everybody gets an item. -> [{to, tag, quiet}]: whom to tell. Throws if it could not be stored, then nobody has one.
+  function ready(upload) {
+    const { id, from, parts, received, bytes, createdAt } = upload;
+    const readyAt = now();
+    const made = [], stored = [];
+    try {
+      for (const { to, sealed, tag, quiet } of upload.recipients) {
+        const known = keysOf(to).map((k) => k.noisePub);
+        const open = Object.entries(sealed).filter(([noisePub]) => known.includes(noisePub)); // the others were locked meanwhile
+        if (!open.length) continue;
+        const item = { id: made.length ? newId() : id, from, to, parts, received, bytes: [...bytes], sealed: Object.fromEntries(open), got: [], createdAt, readyAt };
+        made.push(item);
+        if (item.id !== id) {
+          try {
+            fs.linkSync(bodyFile(id), bodyFile(item.id));
+            item.of = id;
+          } catch (_) { fs.copyFileSync(bodyFile(id), bodyFile(item.id)); } // a disk without links: a file of its own, counted as such
+        }
+        writeJson(metaFile(item.id), item);
+        stored.push({ to, tag, quiet });
+      }
+    } catch (e) {
+      for (const item of made) fs.rmSync(metaFile(item.id), { force: true });
+      for (const item of made) if (item.id !== id) fs.rmSync(bodyFile(item.id), { force: true });
       throw e;
     }
-    return { ready: !!item.readyAt };
+    for (const item of made) items.set(item.id, item);
+    return stored;
+  }
+
+  // Parts come in order. Sending one again (its answer got lost) is fine. -> {ready, stored} or {error, status}
+  function part(from, id, n, bytes) {
+    const upload = uploads.get(id) || items.get(id); // an item: complete, and the bridge was restarted since
+    if (!upload || upload.from !== from) return { status: 404, error: 'no such upload' };
+    if (n < upload.received) return { ready: !!upload.readyAt, again: true };
+    if (n !== upload.received || n >= upload.parts) return { status: 409, error: 'part out of order' };
+    if (!bytes.length || bytes.length > PART_BYTES) return { status: 413, error: 'bad part size' };
+    upload.activeAt = now();
+    // an earlier try may have stopped halfway, on a full disk for example
+    fs.truncateSync(bodyFile(id), sum(upload.bytes));
+    // flush: once the sender hears "stored" a power cut must not take it away. Part by part, so that nothing waits long.
+    fs.appendFileSync(bodyFile(id), bytes, { flush: true });
+    upload.bytes.push(bytes.length);
+    upload.received++;
+    if (upload.received < upload.parts) return { ready: false };
+    let stored;
+    try { stored = ready(upload); } catch (e) { // the sender has to send this part again
+      upload.bytes.pop();
+      upload.received--;
+      throw e;
+    }
+    if (!stored.length) { // all devices were locked meanwhile: the sender asks for the keys again
+      dropUpload(upload);
+      return { status: 409, error: 'unknown device' };
+    }
+    upload.readyAt = now();
+    upload.recipients = [];
+    return { ready: true, stored };
   }
 
   const mine = (email, id, noisePub, install) => {
     const item = items.get(id);
-    return item?.readyAt && item.to === email && Object.hasOwn(item.sealed, noisePub) && !item.got.includes(noisePub)
+    return item && item.to === email && Object.hasOwn(item.sealed, noisePub) && !item.got.includes(noisePub)
       && !(Object.hasOwn(item.has || {}, noisePub) && item.has[noisePub].includes(install)) ? item : null;
   };
 
-  function inbox(email, noisePub, install) {
+  // skip: what this client could not store just now; it must not hold back the rest
+  function inbox(email, noisePub, install, skip = []) {
     sweep();
-    return [...items.values()].filter((i) => mine(email, i.id, noisePub, install)).sort((a, b) => a.readyAt - b.readyAt)
+    return [...items.values()].filter((i) => !skip.includes(i.id) && mine(email, i.id, noisePub, install)).sort((a, b) => a.readyAt - b.readyAt)
       .slice(0, 1) // the client asks again after each
       .map((i) => ({ id: i.id, from: i.from, parts: i.parts, sealed: i.sealed[noisePub], ts: i.readyAt }));
   }
@@ -178,8 +279,16 @@ function createMailbox({ dir, now = Date.now }) {
     const item = mine(email, id, noisePub, install);
     if (!item || !Number.isInteger(n) || n < 0 || n >= item.parts) return null;
     const bytes = Buffer.alloc(item.bytes[n]);
-    const fd = fs.openSync(bodyFile(id), 'r');
-    try { fs.readSync(fd, bytes, 0, bytes.length, item.bytes.slice(0, n).reduce((a, b) => a + b, 0)); } finally { fs.closeSync(fd); }
+    try {
+      const fd = fs.openSync(bodyFile(id), 'r');
+      try {
+        if (fs.readSync(fd, bytes, 0, bytes.length, sum(item.bytes.slice(0, n))) < bytes.length) throw new Error('body incomplete');
+      } finally { fs.closeSync(fd); }
+    } catch (e) {
+      if (e.code && e.code !== 'ENOENT') throw e; // may work the next time
+      setAside(id, e); // never will: out of the way of what waits behind it
+      return null;
+    }
     return bytes;
   }
 
@@ -200,8 +309,7 @@ function createMailbox({ dir, now = Date.now }) {
     else writeJson(metaFile(id), item);
   }
 
-  const recipientOf = (id) => items.get(id)?.to;
-  return { enabled, sawKey, dropPass, keysOf, start, part, inbox, read, done, sweep, recipientOf };
+  return { enabled, sawKey, dropPass, keysOf, start, part, inbox, read, done, sweep };
 }
 
 module.exports = { createMailbox, PART_BYTES };

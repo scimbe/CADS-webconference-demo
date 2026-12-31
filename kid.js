@@ -3,15 +3,16 @@
 // page starts them ({type:'open'}) and gets the screen back when they end ({type:'kid-leave'}), see native-app.js.
 import { getLocalMedia } from './camera.js';
 import { attachPicker, stopVideoFilterCompositor } from './video-filters.js';
-import { btnHangup, connectingBanner, simpleScreen } from './ui-dom.js';
-import { nameMapFor, mayCall } from './contacts.js';
-import { leaveKidScreen, reportKidState } from './native-app.js';
-import { kidMode, photosFor, startCodesFor, portrait } from './kid-store.js';
+import { btnHangup, connectingBanner, simpleScreen, showSetupScreen, showAlertOverlay } from './ui-dom.js';
+import { nameMapFor, mayCall, noInternet } from './contacts.js';
+import { leaveKidScreen, reportKidState, goToHomePage, inFamilyApp } from './native-app.js';
+import { kidMode, photosFor, startCodesFor, portrait, anyPinSet, rightPinOfAny } from './kid-store.js';
 import { t, lang } from './texts.js';
 
 const stage = document.getElementById('kid-stage');
 const ring = document.getElementById('kid-ring');
 const NOBODY_MS = 5000;
+const HOLD_LONG_MS = 3000; // longer than a child holds anything by accident
 
 let me = null;         // {email, dial(email), cancel()} once the dialer runs
 let calling = null;    // the e-mail address being called
@@ -48,6 +49,23 @@ function show(el, kind, label, ...parts) {
   el.hidden = false;
 }
 
+function text(words) {
+  const p = document.createElement('p');
+  p.textContent = words;
+  return p;
+}
+function sign(picture, words) {
+  const box = document.createElement('div');
+  box.className = 'kid-sign';
+  const big = document.createElement('span');
+  big.textContent = picture;
+  big.setAttribute('aria-hidden', 'true');
+  const title = document.createElement('h1');
+  title.textContent = words;
+  box.append(big, title);
+  return box;
+}
+
 function callingScreen(email, myEmail, onHangup) {
   const p = person(email, myEmail);
   show(stage, 'kid-pulse', t('Calling {name}', { name: p.name }), ...p.parts, row(round('✖', t('Hang up'), 'red', onHangup)));
@@ -71,9 +89,10 @@ function kidNobody() {
   const p = person(calling, me.email);
   calling = null;
   const done = () => { clearTimeout(nobodyTimer); finish('unanswered'); };
-  const note = document.createElement('p');
-  note.textContent = t('Cannot talk right now. Try again later.');
-  show(stage, 'kid-nobody', t('{name} cannot talk right now', { name: p.name }), ...p.parts, note, row(round('🏠', t('Back'), 'light', done)));
+  const home = row(round('🏠', t('Back'), 'light', done));
+  if (noInternet()) { // not the other person's doing
+    show(stage, 'kid-nobody', t('No internet'), sign('📡', t('No internet')), text(t('Please check the Wi-Fi.')), home);
+  } else show(stage, 'kid-nobody', t('{name} cannot talk right now', { name: p.name }), ...p.parts, text(t('Cannot talk right now. Try again later.')), home);
   nobodyTimer = setTimeout(done, NOBODY_MS);
 }
 
@@ -172,6 +191,37 @@ function leaveMirror() {
 // The camera never runs behind another app.
 document.addEventListener('visibilitychange', () => { if (document.hidden) closeMirror(); });
 
+// ---- Before the dialer runs: no connection, signed out, or no account on this device any more
+
+// In kids' mode a child must not meet the pages for that, with their links, the sign-in and the offer to start afresh.
+// Resolves once a grown-up has uncovered them, with the PIN or, where none is set, by holding the button. Whatever tries
+// again by itself goes on underneath.
+function kidStuck() {
+  if (!kidMode()) return Promise.resolve();
+  showSetupScreen(); // takes the waiting screen away
+  return new Promise((uncover) => {
+    const open = () => { stage.hidden = true; stage.replaceChildren(); uncover(); };
+    const grownUp = document.createElement('button');
+    grownUp.type = 'button';
+    grownUp.className = 'kid-grown-up';
+    grownUp.textContent = '🔧';
+    grownUp.setAttribute('aria-label', t('For grown-ups'));
+    let held = null;
+    const letGo = () => clearTimeout(held);
+    grownUp.onpointerdown = () => { if (!anyPinSet()) held = setTimeout(open, HOLD_LONG_MS); };
+    grownUp.onpointerup = grownUp.onpointerleave = grownUp.onpointercancel = letGo;
+    grownUp.oncontextmenu = (ev) => ev.preventDefault();
+    grownUp.onclick = async () => {
+      if (!anyPinSet()) return;
+      const pin = (prompt(t('Enter the PIN:')) || '').trim();
+      if (!pin) return;
+      if (await rightPinOfAny(pin)) open(); else showAlertOverlay({ title: t('Wrong PIN'), body: '' });
+    };
+    const home = inFamilyApp ? round('🏠', t('Back to the home page'), 'light', goToHomePage) : round('🔄', t('Try again'), 'light', () => location.reload());
+    show(stage, 'kid-stuck', t('It does not work right now'), sign('😴', t('It does not work right now')), row(home), grownUp);
+  });
+}
+
 // ---- Wiring
 
 function setupKid(dialer) { me = dialer; }
@@ -192,4 +242,4 @@ const kidLayer = {
   close: () => stage.querySelector('.kid-round')?.click(),
 };
 
-export { round, row, show, person, setupKid, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };
+export { round, row, show, person, setupKid, kidStuck, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };

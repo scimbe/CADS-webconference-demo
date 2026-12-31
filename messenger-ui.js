@@ -13,9 +13,9 @@
 
 import {
   blockedList, blockedEmpty, dialEmailInput, msgConvPlaceholder, msgConversation,
-  messengerShell, convAvatar, convName, convMessages,
+  messengerShell, convAvatar, convName, convMessages, convStatus, msgCallBtn, msgComposeForm,
 } from './ui-dom.js';
-import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts } from './contacts.js';
+import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts, myEmail } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
 import { stickerNode } from './stickers.js';
 import { inFamilyApp, canSave, saveToDevice } from './native-app.js';
@@ -23,6 +23,10 @@ import { missedSeen } from './missed-calls.js';
 import { report } from './reports.js';
 import { onPeerNote, takeNote } from './peer-keys.js';
 import { kidMode } from './kid-store.js';
+import { isGroup, splitMark } from './chatStore.js';
+import { groupAt, isMember, authorShown, takeJoined } from './groups.js';
+import { authorName, namesOf } from './group-ui.js';
+import { voicePlayer, stopVoice } from './chat-camera.js';
 import { t } from './texts.js';
 
 function formatMsgTime(ts) {
@@ -115,29 +119,64 @@ function ensureLiveUpdatesRegistered() {
     if (msg.peerEmail === currentConversationEmail) appendConvMessage(msg);
   });
 }
+// Name, members and what is possible in the open group; again whenever the group changes.
+function showGroupTitle(group) {
+  convAvatar.textContent = group.emoji;
+  convName.textContent = group.name;
+  convStatus.textContent = namesOf(group.members.filter((e) => e !== myEmail.toLowerCase()));
+  convStatus.dataset.online = '0';
+}
+function showGroupHeader() {
+  const group = currentConversationEmail && groupAt(currentConversationEmail);
+  if (!group) return;
+  showGroupTitle(group);
+  const member = isMember(group);
+  const over = !member || group.members.length === 1; // left, taken out or dissolved
+  if (over && !msgComposeForm.hidden) systemLine(member ? t('Nobody can write in it any more. The messages stay.') : t('You are no longer in this group.'));
+  msgComposeForm.hidden = over;
+  const joined = takeJoined(group.address);
+  if (joined.length) systemLine(t('New in the group: {names}', { names: namesOf(joined) }));
+}
+function systemLine(text, className = '') {
+  const line = document.createElement('div');
+  line.className = `chat-msg system ${className}`;
+  line.textContent = text;
+  convMessages.append(line);
+  line.scrollIntoView({ block: 'nearest' });
+  return line;
+}
+// `email`: a person or the address of a group.
 async function openConversation(email) {
+  const group = isGroup(email) ? groupAt(email) : null;
+  if (isGroup(email) && !group) return;
   const myGeneration = ++conversationGeneration;
   // What became of a call to somebody else does not belong into this chat; a call that still rings keeps its note.
   if (email !== currentConversationEmail && !outgoingChannel) setCallNote('', '');
   currentConversationEmail = email;
   ensureLiveUpdatesRegistered();
   missedSeen(email);
-  dialEmailInput.value = email; // dial-form's existing submit handler reads this as the call target
+  dialEmailInput.value = group ? '' : email; // dial-form's existing submit handler reads this as the call target
+  msgCallBtn.hidden = !!group;
+  msgComposeForm.hidden = false;
   msgConvPlaceholder.hidden = true;
   msgConversation.hidden = false;
   messengerShell.dataset.conversationOpen = '1';
-  convAvatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
-  convName.textContent = nameOf(email); // CADS-webconference-demo#54
-  const there = canReach(email) ?? (await api(`/presence?email=${encodeURIComponent(email)}`)).online;
-  if (myGeneration !== conversationGeneration) return; // superseded by a newer openConversation call while this one was in flight
-  showPresence(there);
+  if (group) showGroupTitle(group);
+  else {
+    convAvatar.textContent = (nameOf(email)[0] || '?').toUpperCase();
+    convName.textContent = nameOf(email); // CADS-webconference-demo#54
+    const there = canReach(email) ?? (await api(`/presence?email=${encodeURIComponent(email)}`)).online;
+    if (myGeneration !== conversationGeneration) return; // superseded by a newer openConversation call while this one was in flight
+    showPresence(there);
+  }
+  stopVoice();
   revokeConvBlobUrls(); // #59 -- release the previous render's file-attachment blob URLs before creating new ones
   convMessages.innerHTML = '';
   if (dialerChatStore) {
     const history = await dialerChatStore.history(email);
     if (myGeneration !== conversationGeneration) return; // superseded again during the history load -- don't render into a pane a newer call already owns
     for (const m of history) appendConvMessage(m);
-    showPeerNote(email);
+    if (group) { showGroupHeader(); group.members.forEach(showPeerNote); } else showPeerNote(email);
   }
   await refreshContacts(); // updates the .active row highlight
 }
@@ -232,7 +271,7 @@ function formatFileSize(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-const MARKS = { pending: ['🕓', t('waiting to be delivered')], delivered: ['✓', t('delivered')] };
+const MARKS = { pending: ['🕓', t('waiting to be delivered')], delivered: ['✓', t('sent')] };
 function setMeta(meta, time, state) {
   meta.dataset.time = time;
   meta.textContent = time;
@@ -242,6 +281,15 @@ function setMeta(meta, time, state) {
   mark.setAttribute('role', 'img');
   mark.setAttribute('aria-label', mark.title);
   meta.append(' ', mark);
+}
+// For my message in a group: 🕓 while nobody has it, then ✓ and who is still missing. Without `of` it is a private one.
+function setDelivery(meta, time, { waiting, todo = [], of }) {
+  setMeta(meta, time, (of ? todo.length >= of : waiting) ? 'pending' : 'delivered');
+  if (!of || !todo.length || todo.length >= of) return;
+  const missing = document.createElement('span');
+  missing.className = 'not-yet';
+  missing.textContent = t('not yet: {names}', { names: namesOf(todo) });
+  meta.append(' ', missing);
 }
 function appendDayLine(ts) {
   const day = new Date(ts).toDateString();
@@ -254,7 +302,7 @@ function appendDayLine(ts) {
     : new Date(ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
   convMessages.appendChild(line);
 }
-function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load }) {
+function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load, author, todo, of }) {
   // Robustness audit finding (round 3 spot-check, not yet live-reproduced --
   // needs a message to arrive via background chat delivery (chat-glue.js's
   // backgroundChatSession, the only caller of this function outside this
@@ -277,9 +325,28 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
   // this function).
   const shown = seq != null && convMessages.querySelector(`.chat-msg.${from}[data-seq="${CSS.escape(String(seq))}"]`);
   if (shown && (corrupted || !shown.dataset.corrupted)) return;
+  if (!shown) appendDayLine(ts);
+  const before = (shown ? shown.previousElementSibling : convMessages.lastElementChild)?.dataset.author;
+  if (from === 'peer' && author && !authorShown(author)) {
+    if (before === `hidden ${author}`) return; // once is enough
+    systemLine(t('Hidden: a message from {name}, who is not one of your contacts.', { name: authorName(author) })).dataset.author = `hidden ${author}`;
+    return;
+  }
+  // From a client that took a group message for a private one: the name of the group stands in front.
+  const { mark } = splitMark(kind === 'file' ? fileName : text);
+  if (mark && kind === 'file') fileName = splitMark(fileName).rest;
+  else if (mark) text = splitMark(text).rest;
   const div = document.createElement('div');
-  div.className = `chat-msg ${from}${pending ? ' pending' : ''}`;
+  div.className = `chat-msg ${from}${pending && !(of && todo.length < of) ? ' pending' : ''}`;
   if (seq != null) div.dataset.seq = seq;
+  if (from === 'peer' && author) div.dataset.author = author;
+  const heading = mark || (from === 'peer' && author && before !== author && authorName(author));
+  if (heading) {
+    const who = document.createElement('div');
+    who.className = 'chat-author';
+    who.textContent = heading;
+    div.append(who);
+  }
   const body = document.createElement('div');
   if (corrupted) {
     // CADS-webconference-demo#24: a record chatStore.history() couldn't
@@ -347,6 +414,19 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
         if (canSave() && !body.querySelector('.chat-file-save')) body.append(saveButtonFor(film, fileName));
       };
       body.append(play);
+    } else if (fileMimeType?.startsWith('audio/')) {
+      body.append(voicePlayer(() => blob || load(), (sound) => {
+        if (body.childElementCount > 1) return;
+        if (canSave()) { body.append(saveButtonFor(sound, fileName)); return; }
+        if (inFamilyApp) return;
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(sound);
+        convBlobUrls.push(link.href);
+        link.download = fileName || 'audio';
+        link.className = 'chat-file-link';
+        link.textContent = t('💾 Save on this device');
+        body.append(link);
+      }));
     } else if (blob) fill(blob);
     else {
       const show = document.createElement('button');
@@ -373,10 +453,10 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
   }
   const meta = document.createElement('div');
   meta.className = 'meta';
-  setMeta(meta, new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), from === 'me' ? (pending ? 'pending' : 'delivered') : null);
+  const time = new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (from === 'me' && of !== 0) setDelivery(meta, time, { waiting: pending, todo, of }); else setMeta(meta, time);
   div.append(body, meta);
   if (shown) { shown.replaceWith(div); return; } // the readable copy came after all
-  appendDayLine(ts);
   convMessages.appendChild(div);
   convMessages.scrollTop = convMessages.scrollHeight;
 }
@@ -388,12 +468,14 @@ function appendConvMessage({ from, text, ts = Date.now(), pending, corrupted, se
 // or this pane hasn't been opened at all this session) -- chatStore itself
 // already has the correct pending:false state either way; this only keeps
 // whatever's currently rendered in sync with it.
-function markConvMessageDelivered(seq) {
+// In a group `todo` are those of its `of` members who do not have it yet, and `final` says that nobody tries any more.
+function markConvMessageDelivered(seq, { todo = [], of = 0, final = true } = {}) {
   const bubble = convMessages.querySelector(`.chat-msg.me[data-seq="${CSS.escape(String(seq))}"]`);
   if (!bubble) return;
-  bubble.classList.remove('pending');
+  bubble.classList.toggle('pending', of ? todo.length >= of : !final);
   const meta = bubble.querySelector('.meta');
-  if (meta) setMeta(meta, meta.dataset.time, 'delivered');
+  if (meta) setDelivery(meta, meta.dataset.time, { waiting: !final, todo, of });
+  if (bubble === convMessages.lastElementChild) bubble.scrollIntoView({ block: 'nearest' }); // it may have grown a line
 }
 
 const peerNoteText = (note, name) => (note === 'new'
@@ -401,20 +483,18 @@ const peerNoteText = (note, name) => (note === 'new'
   : t('It is not certain that this really came from {name}. If something seems odd, please call back.', { name }));
 
 // Said once, to grown-ups only.
+// In their own chat or in that of a group they are in, whichever is open first.
 function showPeerNote(email) {
-  if (kidMode() || currentConversationEmail !== email) return;
+  if (kidMode() || (currentConversationEmail !== email && !groupAt(currentConversationEmail)?.members.includes(email))) return;
   const note = takeNote(dialerChatStore.identity.email, email);
   if (!note) return;
-  const line = document.createElement('div');
-  line.className = 'chat-msg system peer-note';
-  line.textContent = peerNoteText(note, nameOf(email));
-  convMessages.append(line);
-  line.scrollIntoView({ block: 'nearest' });
+  systemLine(peerNoteText(note, nameOf(email)), 'peer-note');
 }
 onPeerNote(showPeerNote);
 
 function closeConversation() {
   conversationGeneration++; // supersedes any still-in-flight openConversation() -- see its own comment; otherwise a pending call's continuation could re-render a conversation the user just explicitly closed
+  stopVoice();
   revokeConvBlobUrls(); // #59 -- nothing left open to re-render into, so release now rather than waiting for the next openConversation
   currentConversationEmail = null;
   messengerShell.dataset.conversationOpen = '0';
@@ -431,6 +511,7 @@ export {
   renderBlockedList,
   currentConversationEmail,
   openConversation,
+  showGroupHeader,
   formatFileSize,
   appendConvMessage,
   markConvMessageDelivered,

@@ -12,6 +12,7 @@ import { closeFilterMenu } from './video-filters.js';
 import { kidLayer } from './kid.js';
 import { postLayer } from './kid-post.js';
 import { cameraLayer } from './chat-camera.js';
+import { groupLayer } from './group-ui.js';
 
 const confirmOverlay = document.getElementById('confirm-overlay');
 const confirmCancel = document.getElementById('confirm-overlay-cancel');
@@ -29,6 +30,7 @@ const LAYERS = [
   { open: () => !actionSheet.hidden, close: () => { actionSheet.hidden = true; } },
   { open: () => !mediaViewer.hidden, close: () => mediaViewer.click() },
   cameraLayer,
+  groupLayer,
   postLayer,
   kidLayer,
   { open: () => !practiceScreen.hidden, close: () => practiceDoneBtn.click() },
@@ -65,7 +67,7 @@ function setupNavigation() {
     });
   }
   const watch = new MutationObserver(sync);
-  for (const el of [confirmOverlay, actionSheet, document.getElementById('kid-stage'), document.getElementById('kid-post'), document.getElementById('chat-camera'), mediaViewer, stickerPanel, practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
+  for (const el of [confirmOverlay, actionSheet, document.getElementById('kid-stage'), document.getElementById('kid-post'), document.getElementById('chat-camera'), document.getElementById('group-dialog'), mediaViewer, stickerPanel, practiceScreen, callScreen, filterMenu, msgMenu, messengerShell, incomingCard, tabRequests]) {
     watch.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'data-conversation-open'] });
   }
   phoneLayout.addEventListener('change', sync);

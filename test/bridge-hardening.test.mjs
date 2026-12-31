@@ -210,7 +210,7 @@ test('the TURN user name does not name anybody', async () => {
   });
 });
 
-test('access requests: junk locks nobody out, old ones go, a full list makes room', async () => {
+test('access requests: junk locks nobody out, old ones go, a full list keeps who is waiting', async () => {
   const dir = tmp();
   const DAY = 24 * 3600 * 1000;
   const waiting = Array.from({ length: 200 }, (_, i) => ({ email: `p${i}@x.com`, createdAt: Date.now() - DAY }));
@@ -219,12 +219,17 @@ test('access requests: junk locks nobody out, old ones go, a full list makes roo
     const ask = async (email) => (await send(base, '/api/access-requests', { body: { email } })).status;
     for (let i = 0; i < 40; i++) assert.equal(await ask(i % 2 ? 'unsinn' : 7), 400);
     for (let i = 0; i < 40; i++) assert.equal(await ask('p5@x.com'), 200);
-    assert.equal(await ask('oma-neu@x.com'), 200);
-    const list = (await send(base, '/api/access-requests', { as: MAMA })).body.requests.map((r) => r.email);
+    const refused = await send(base, '/api/access-requests', { body: { email: 'oma-neu@x.com' } });
+    assert.deepEqual([refused.status, refused.body.code], [429, 'full']);
+    const { requests, full } = (await send(base, '/api/access-requests', { as: MAMA })).body;
+    const list = requests.map((r) => r.email);
     assert.equal(list.length, 200);
-    assert.ok(list.includes('oma-neu@x.com') && list.includes('p1@x.com'));
-    assert.ok(!list.includes('alt@x.com') && !list.includes('p0@x.com'));
-    for (let i = 0; i < 29; i++) assert.equal(await ask(`n${i}@x.com`), 200);
+    assert.ok(full && list.includes('p0@x.com') && !list.includes('alt@x.com'));
+    assert.equal((await send(base, '/api/access-requests/clear', { as: OMA, body: {} })).status, 403);
+    assert.equal((await send(base, '/api/access-requests/clear', { as: MAMA, body: {} })).status, 200);
+    assert.equal(await ask('oma-neu@x.com'), 200);
+    assert.equal((await send(base, '/api/access-requests', { as: MAMA })).body.full, false);
+    for (let i = 0; i < 28; i++) assert.equal(await ask(`n${i}@x.com`), 200);
     assert.equal(await ask('zuviel@x.com'), 429);
   }, { dir });
 });

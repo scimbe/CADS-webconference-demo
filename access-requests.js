@@ -8,7 +8,7 @@
 // move, comments included, with no behavior change.
 
 import { t } from './texts.js';
-import { accessRequestsList, accessRequestsEmpty, accessRequestsBadge, log } from './ui-dom.js';
+import { accessRequestsList, accessRequestsEmpty, accessRequestsBadge, msgMenuToggle, showAlertOverlay, showConfirmOverlay, log } from './ui-dom.js';
 import { api } from './contacts.js';
 
 const KEYCLOAK_ADMIN_CONSOLE_BASE = 'https://auth.bunsenbrenner.org/admin/master/console/#/ct-demo/users';
@@ -23,7 +23,33 @@ function keycloakAdminConsoleLink(email) {
 // admin-gated independently of this UI (see the bridge's own comment).
 async function refreshAccessRequests() {
   const resp = await api('/access-requests');
-  renderAccessRequests(resp.error ? [] : resp.requests || []);
+  if (!resp.error) { renderAccessRequests(resp.requests || [], resp.full); return; }
+  accessRequestsEmpty.textContent = t('The access requests could not be loaded.'); // those already shown stay
+  accessRequestsEmpty.hidden = false;
+}
+const failed = () => showAlertOverlay({ title: t('That did not work'), body: t('Please try again later.') });
+
+// Somebody has flooded the list, and the bridge refuses new requests until there is room.
+function clearRow() {
+  const li = document.createElement('li');
+  li.style.cursor = 'default';
+  const text = document.createElement('div');
+  text.className = 'msg-row-body';
+  text.textContent = t('Too many requests. New ones are refused until the list has been cleared.');
+  const actions = document.createElement('div');
+  actions.className = 'msg-request-actions';
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'decline';
+  b.textContent = t('Clear the list');
+  b.addEventListener('click', async () => {
+    if (!await showConfirmOverlay({ title: t('Clear the list?'), body: t('Whoever really wants to join has to ask again.'), confirmLabel: t('Clear the list') })) return;
+    if ((await api('/access-requests/clear', { body: {} })).error) failed();
+    refreshAccessRequests();
+  });
+  actions.append(b);
+  li.append(text, actions);
+  return li;
 }
 
 // Robustness audit finding (proactive review, not yet live-reproduced):
@@ -48,11 +74,16 @@ async function refreshAccessRequests() {
 // the (freshly recreated every render) button element itself.
 const inFlightRequestActions = new Set(); // emails currently mid-approve/decline
 
-function renderAccessRequests(requests) {
+function renderAccessRequests(requests, full = false) {
   accessRequestsList.querySelectorAll('li:not(#access-requests-empty)').forEach((li) => li.remove());
+  accessRequestsEmpty.textContent = t('No pending requests.');
   accessRequestsEmpty.hidden = requests.length > 0;
-  accessRequestsBadge.hidden = requests.length === 0;
-  accessRequestsBadge.textContent = String(requests.length);
+  for (const badge of [accessRequestsBadge, document.getElementById('menu-badge')]) {
+    badge.hidden = requests.length === 0;
+    badge.textContent = String(requests.length);
+  }
+  msgMenuToggle.setAttribute('aria-label', requests.length ? t('Menu, access requests: {n}', { n: requests.length }) : t('Menu'));
+  if (full) accessRequestsList.append(clearRow());
   for (const { email } of requests) {
     const li = document.createElement('li');
     li.style.cursor = 'default';
@@ -77,7 +108,7 @@ function renderAccessRequests(requests) {
         // same as /api/is-admin (#46). Never actually a real admin proof to
         // begin with; sending it was misleading.
         const resp = await api('/access-requests/approve', { body: { email } });
-        if (resp.error) log(`couldn't admit ${email}: ${resp.error}`);
+        if (resp.error) { log(`couldn't admit ${email}: ${resp.error}`); failed(); }
       } finally {
         inFlightRequestActions.delete(email);
       }
@@ -98,7 +129,7 @@ function renderAccessRequests(requests) {
       approveBtn.disabled = true;
       declineBtn.disabled = true;
       try {
-        await api('/access-requests/decline', { body: { email } });
+        if ((await api('/access-requests/decline', { body: { email } })).error) failed();
       } finally {
         inFlightRequestActions.delete(email);
       }

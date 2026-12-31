@@ -16,6 +16,16 @@ Klingeln, Postfach). Bild und Ton laufen möglichst direkt zwischen den Geräten
   (X25519, ChaCha20-Poly1305, BLAKE2s), Bild und Ton über WebRTC (DTLS-SRTP) oder denselben Kanal.
 - **Nachrichten, Bilder und Videos** im Postfach werden auf dem Gerät für die Geräte des Empfängers verschlüsselt. Die
   Brücke löscht sie nach der Zustellung, spätestens nach 30 Tagen.
+- **Gruppen** haben keinen gemeinsamen Schlüssel. Jede Nachricht wird einmal hochgeladen, der Schlüssel dazu einzeln für jedes
+  Gerät jedes Mitglieds versiegelt. Wer aus der Gruppe genommen wurde, bekommt keinen mehr, sobald das Gerät des Absenders
+  von der Änderung weiß. Name, Symbol und Mitglieder sind von der Person unterschrieben, die die Gruppe angelegt hat; nur sie
+  kann etwas ändern. Eine unehrliche Brücke könnte sich mit einem neuen Schlüssel als sie ausgeben, so wie bei jedem Kontakt;
+  das ergibt die Zeile aus Punkt 2 unten.
+- **Kinder und Gruppen:** Eine Gruppe erscheint auf dem Kinder-Tablet erst, wenn ein Erwachsener sie dort hinter der PIN
+  erlaubt hat. Auch dann sieht das Kind nur Nachrichten von Kontakten dieses Tablets und schreibt nur an sie. Das wird jedes
+  Mal geprüft: Kommt später eine fremde Person in die Gruppe, erreicht sie das Kind nicht. Die Erlaubnis gilt nur für dieses
+  Gerät und kommt auch beim Koppeln nicht mit. Endet die Anmeldung des Geräts (abgelaufen oder gesperrt), ist auch die PIN
+  weg. Nach dem neuen Anmelden fragt ein Gerät im Kinder-Modus einmal nach einer neuen.
 - **Neue oder fremde Geräte** eines Kontakts fallen auf: siehe Punkt 2 unten und `peer-keys.js`.
 - **Zugang** hat nur, wen ein Verwalter eingeladen hat und wer sich anmeldet. Caddy entfernt jede Identität, die ein Client
   selbst behauptet. Die Brücke verlangt eine bestätigte Identität (`WEBCONFERENCE_REQUIRE_LOGIN`) und, wenn gesetzt, den
@@ -32,16 +42,22 @@ Klingeln, Postfach). Bild und Ton laufen möglichst direkt zwischen den Geräten
    Verschlüsselung hilft dann nicht. Das gilt auch für die App, denn sie zeigt dieselbe Webseite.
 2. **Der allererste Kontakt ist Vertrauenssache.** Jedes Gerät merkt sich ab dann die Schlüssel eines Kontakts und
    unterschreibt Nachrichten und Anrufe. Ein unbekannter Schlüssel oder eine fehlende Unterschrift ergibt eine Zeile im
-   Chat, wird aber nie abgewiesen; im Kinder-Modus erscheint sie nicht. Wer Brücke oder Tunnel-Eingang schon vor dem ersten
-   Kontakt beherrscht, bleibt unbemerkt. Dem neuen Gerät beim Koppeln könnte die Brücke noch ein selbst gemachtes Konto geben.
+   Chat, wird aber nie abgewiesen; im Kinder-Modus erscheint sie nicht. Nur eine falsche Unterschrift in einer Gruppe wird
+   verworfen. Wer Brücke oder Tunnel-Eingang schon vor dem ersten Kontakt beherrscht, bleibt unbemerkt. Dem neuen Gerät beim Koppeln könnte die Brücke noch ein selbst gemachtes Konto geben.
 3. **Verbindungsdaten sind sichtbar.** Die Brücke weiß, wer wann mit wem spricht oder schreibt und wie groß Dateien sind.
    Im Abgleich zwischen eigenen Geräten stehen Kontakte, Dateinamen und Zeiten im Klartext.
+   Bei Gruppen sieht sie, an wen eine Nachricht geht, und ein Kennzeichen je Person und Gruppe, das nichts über die Gruppe
+   sagt. Name und Symbol sieht sie nicht. Wer die Gruppe verwaltet, kann sie erraten: Änderungen gehen als stille Nachricht
+   an alle, ein Austritt nur an diese Person. In Gruppen steht im Abgleich vor dem Dateinamen auch, von wem die Datei ist.
 4. **Kein Schutz gegen Quantencomputer.** Wer heute mitschneidet, könnte es später entschlüsseln.
 5. **Ein gestohlenes, entsperrtes Gerät** ist offen. Sperren beendet den Zugang, holt aber nichts zurück, was dort liegt.
    Schlüssel, die durch Koppeln auf zwei Geräten liegen, lassen sich nicht einzeln ersetzen.
 6. **Geheimnisse des Betriebs** stehen in `.env.selfservice` und in der Umgebung der Container. Wer auf dem Server root ist
    oder Docker bedienen darf, kann sie lesen. Caddy und der Agent laufen im Container als root, Caddy mit wenigen Rechten.
-7. **Ausfall:** Es gibt genau einen Server. Fällt er aus, ist niemand erreichbar. **Kein Ersatz für den Notruf.**
+7. **Mitglieder einer Gruppe sehen einander**, auch die Adressen. Wer sie verlässt oder herausgenommen wird, behält, was
+   schon angekommen ist. Wer für dich kein Kontakt ist, erscheint in der Gruppe mit der ganzen Adresse. Mit einer älteren
+   Version der Webseite erscheinen Gruppennachrichten im Einzelchat mit dem Absender.
+8. **Ausfall:** Es gibt genau einen Server. Fällt er aus, ist niemand erreichbar. **Kein Ersatz für den Notruf.**
 
 ## Einordnung: BSI IT-Grundschutz
 
@@ -100,10 +116,15 @@ Portal.
 
 Die Brücke ist dabei kurz aus. Der alte Stand bleibt im Ordner `before-restore-…` erhalten. Geräte, die nach der Sicherung
 angemeldet wurden, müssen sich neu anmelden; **ein seitdem gesperrtes Gerät ist wieder zugelassen und muss erneut gesperrt
-werden**. Einmal im Halbjahr üben: mit `-s <leerer Ordner>` landet die Sicherung dort statt im Betrieb.
+werden**. Danach gleichen alle Geräte ihre Chats einmal vollständig mit der Brücke ab. Einmal im Halbjahr üben: mit `-s <leerer Ordner>` landet die Sicherung dort statt im Betrieb.
 
 **Überwachung.** `scripts/check-host.sh` alle fünf Minuten per cron meldet Ausfälle und das Ende eines Ausfalls. Weil es auf
 demselben Server läuft, bemerkt es dessen Totalausfall nicht; dafür braucht es eine Prüfung von außen.
+
+Mit `WEBCONFERENCE_ADMIN_NOTICES=1` meldet sich zusätzlich die Familien-App bei den Verwaltern: bei einer Störung, einer
+fehlenden Sicherung, einer fast vollen Platte, wenn alles wieder läuft, und höchstens einmal in der Stunde, wenn jemand um
+Zugang bittet. Übertragen wird nur ein Stichwort, verschlüsselt wie bei Anrufen, ohne Namen. **Steht die Brücke oder der ganze
+Server, kann diese Meldung nicht ankommen.** `NOTIFY_CMD` oder eine Prüfung von außen bleiben also nötig.
 
 **Verdacht auf Einbruch.** Dienst stoppen, `.env.selfservice` komplett erneuern (Betreiberschlüssel, Zugangsdaten, TURN,
 Tunnel), alle Geräte sperren, Server neu aufsetzen und eine Sicherung von vor dem Einbruch einspielen.

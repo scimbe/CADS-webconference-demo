@@ -78,6 +78,9 @@ test('device passes behind the real Caddy', { skip: !process.env.CADDY_TEST }, a
         assert.equal(resp.headers['x-gate-email'], undefined, route);
         assert.notEqual(resp.status, 204, route);
       }
+      for (const route of ['/internal/notice/server', '/api/play/../../internal/notice/server', '/api/play/..%2f..%2finternal%2fnotice%2fserver']) {
+        assert.ok(!(await call(route, { cookie, body: {} })).text.includes('sent'), route);
+      }
       const forged = '__Host-wc_device=falsch';
       assert.equal((await call('/api/whoami', { cookie: forged, 'x-gate-email': OMA })).status, 302);
       // a useless pass must not get in the way of a real login

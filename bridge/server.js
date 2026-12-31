@@ -40,7 +40,7 @@ const { createPush } = require('./push.js');
 const { createDevicePasses } = require('./device-passes.js');
 const { createMailbox, PART_BYTES } = require('./mailbox.js');
 const { createReports } = require('./reports.js');
-const { loadJson, saveJson, writesFailing } = require('./state-file.js');
+const { loadJson, saveJson, isObject, writesFailing } = require('./state-file.js');
 const { createSyncStore, mergeEntries, compactRow } = require('./sync-store.js');
 
 // CADS-webconference-demo#30: these three are this bridge's highest-value
@@ -193,8 +193,8 @@ const pendingCalls = new Map();
 // toEmail (lowercased) -> [{ fromEmail, createdAt }]. "A adds B as a
 // contact" also asks B to add A back -- otherwise A can message/call B
 // (allowlist/add already grants B login) while B's own contact list never
-// hears about it. In-memory only, same durability tier as pendingCalls
-// above: a same-session convenience, not a persisted notification.
+// hears about it. The one who added sends it only once, so it is kept on
+// disk next to the access requests, see persistContactRequests.
 const contactRequests = new Map();
 // email (lowercased) -> { email, createdAt }. CADS-webconference-demo#36 --
 // someone not yet on the login allow-list asking to be admitted.
@@ -203,11 +203,7 @@ const contactRequests = new Map();
 // approve/decline, so a bridge restart no longer silently drops every
 // pending request -- the in-memory Map stays the runtime source of truth
 // (every read goes through it), the file is only a load-on-boot /
-// write-through backup. Out-of-band admin notification (nothing pings
-// anyone when a request arrives) is deliberately NOT built here -- that
-// needs a real SMTP/webhook config surface and is a separate feature, not a
-// data-loss bug fix; the admin UI already lists pending requests whenever
-// an admin next signs in, and now they'll actually still be there.
+// write-through backup. The admins' phones can be told, see notifyAdmins.
 // A state file whose directory the process cannot write to used to fail only as a log line on every later
 // persist, so access requests and the sync store silently stopped surviving a restart (seen after the bridge
 // image started running as the unprivileged `node` user against an existing, root-owned volume). Check at start
@@ -239,6 +235,15 @@ function persistAccessRequests() {
     saveJson(ACCESS_REQUESTS_FILE, [...accessRequests.values()]);
   } catch (e) {
     console.log(`could not persist access requests to ${ACCESS_REQUESTS_FILE}: ${e.message}`);
+  }
+}
+const CONTACT_REQUESTS_FILE = path.join(path.dirname(ACCESS_REQUESTS_FILE), 'contact-requests.json');
+for (const [to, list] of Object.entries(loadJson(CONTACT_REQUESTS_FILE, isObject) || {})) {
+  if (Array.isArray(list)) contactRequests.set(to, list.filter((r) => typeof r?.fromEmail === 'string' && Number.isFinite(r.createdAt)));
+}
+function persistContactRequests() {
+  try { saveJson(CONTACT_REQUESTS_FILE, Object.fromEntries(contactRequests)); } catch (e) {
+    console.error(`bridge: could not persist contact requests: ${e.message}`);
   }
 }
 const ACCESS_REQUEST_STALE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -309,7 +314,11 @@ if (devicePasses.enabled) assertStateDirWritable(DEVICE_PASSES_FILE, 'device pas
 const MAILBOX_DIR = process.env.WEBCONFERENCE_MAILBOX_DIR || '';
 if (MAILBOX_DIR) assertStateDirWritable(path.join(MAILBOX_DIR, 'keys.json'), 'mailbox');
 const mailbox = createMailbox({ dir: MAILBOX_DIR });
-if (mailbox.enabled) setInterval(() => mailbox.sweep(), 3600 * 1000).unref();
+if (mailbox.enabled) {
+  setInterval(() => {
+    try { mailbox.sweep(); } catch (e) { console.error(`bridge: could not clean up the mailbox: ${e.message}`); }
+  }, 3600 * 1000).unref();
+}
 // Error reports of the clients -- see reports.js. Off without the variable.
 const REPORTS_FILE = process.env.WEBCONFERENCE_REPORTS_FILE || '';
 if (REPORTS_FILE) assertStateDirWritable(REPORTS_FILE, 'error reports');
@@ -317,9 +326,30 @@ const reports = createReports({ file: REPORTS_FILE });
 if (reports.enabled) { reports.sweep(); setInterval(() => reports.sweep(), 24 * 3600 * 1000).unref(); }
 const MAIL_PUSH_TTL_S = 3 * 24 * 3600;
 // Tells an open client, and wakes the family app on every device that is registered with one of the recipient's keys.
-function announceMail(from, to) {
+// tag: names the group to the recipient's app and to nobody else. quiet: nothing to show, a group was changed.
+function announceMail(from, { to, tag, quiet }) {
   wsPush(to, { type: 'mail' });
-  for (const holderPub of new Set(mailbox.keysOf(to).map((k) => k.holderPub))) void push.send(to, holderPub, { type: 'mail', from }, MAIL_PUSH_TTL_S);
+  if (quiet) return;
+  for (const holderPub of new Set(mailbox.keysOf(to).map((k) => k.holderPub))) void push.send(to, holderPub, { type: 'mail', from, ...(tag && { tag }) }, MAIL_PUSH_TTL_S);
+}
+
+// Tells the administrators' phones that something needs them. Off unless WEBCONFERENCE_ADMIN_NOTICES is 1. Only a keyword
+// goes out, the app has the sentence for it; apps that do not know the type ignore it.
+// server, disk, backup, ok: from scripts/check-host.sh through /internal/notice. request: somebody wants to be admitted.
+const ADMIN_NOTICES = process.env.WEBCONFERENCE_ADMIN_NOTICES === '1';
+const HOST_NOTICES = ['server', 'disk', 'backup', 'ok'];
+async function notifyAdmins(what) {
+  if (!ADMIN_NOTICES) return false;
+  const told = await Promise.all([...ADMIN_EMAILS].map((email) => push.sendAll(email, { type: 'notice', what }, MAIL_PUSH_TTL_S)));
+  return told.includes(true);
+}
+// Everybody on the internet can cause this one.
+const REQUEST_NOTICE_EVERY_MS = 3600 * 1000;
+let requestNoticeAt = 0;
+function notifyAccessRequest() {
+  if (Date.now() - requestNoticeAt < REQUEST_NOTICE_EVERY_MS) return;
+  requestNoticeAt = Date.now();
+  void notifyAdmins('request');
 }
 
 // A lost device must go silent as well: no more pushes with callers' names, no open presence socket.
@@ -473,7 +503,8 @@ const pairingRateLimited = makeRateLimiter(20, 5 * 60 * 1000);
 // fixed-window per-IP cap (not sliding, not persisted across restarts --
 // this whole feature is already in-memory-only per the comment above) plus
 // a hard ceiling on total pending requests, so flooding this can't grow
-// memory or spam the admin panel unbounded.
+// memory or spam the admin panel unbounded. At the ceiling new requests are
+// refused: making room would let a flood push out the people who really wait.
 const ACCESS_REQUEST_RATE_LIMIT = 30; // new addresses per window; through the tunnel everybody comes from the same IP
 const ACCESS_REQUEST_RATE_WINDOW_MS = 10 * 60 * 1000;
 const ACCESS_REQUEST_MAX_PENDING = 200;
@@ -512,6 +543,8 @@ const CALL_RATE_LIMIT = 20;
 const CALL_RATE_WINDOW_MS = 60 * 1000;
 const callRateLimited = makeRateLimiter(CALL_RATE_LIMIT, CALL_RATE_WINDOW_MS);
 const mailRateLimited = makeRateLimiter(60, 60 * 1000); // new items; their parts are bounded by the item
+const contactRequestRateLimited = makeRateLimiter(30, 3600 * 1000); // new ones per sender; each writes a file
+const contactPushRateLimited = makeRateLimiter(1, 24 * 3600 * 1000); // per sender and recipient, also if it is sent again
 const reportRateLimited = makeRateLimiter(10, 60 * 1000);
 const pushRegisterRateLimited = makeRateLimiter(30, 60 * 1000); // once per page load, and each one writes a file
 // CADS-webconference-demo#134/#517-V2 hardening pass: unlike /api/call above, both
@@ -1056,13 +1089,16 @@ function sweepExpired() {
   for (const [email, entry] of directory) {
     if (now - entry.lastSeen > DIRECTORY_STALE_MS) directory.delete(email);
   }
+  let expired = false;
   for (const [toEmail, list] of contactRequests) {
     const fresh = list.filter((r) => now - r.createdAt <= CONTACT_REQUEST_STALE_MS);
     if (fresh.length !== list.length) {
+      expired = true;
       if (fresh.length) contactRequests.set(toEmail, fresh);
       else contactRequests.delete(toEmail);
     }
   }
+  if (expired) persistContactRequests();
   // Defensive only -- wsHeartbeatSweep (its own, faster interval) already
   // removes a destroyed socket the moment its ping/pong watchdog notices;
   // this just catches anything that ever slips past that for another
@@ -1361,8 +1397,18 @@ function health(res) {
   return json(res, ok ? 200 : 503, { ok, lowSpace, failedWrites });
 }
 
+// For scripts/check-host.sh, which calls it with docker exec: only from inside the bridge's own container. Caddy is
+// another container, passes no such path on and always adds X-Forwarded-For.
+async function notice(req, res) {
+  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  const what = req.url.slice('/internal/notice/'.length);
+  if (!local || req.headers['x-forwarded-for'] || req.method !== 'POST' || !HOST_NOTICES.includes(what)) return json(res, 404, { error: 'not found' });
+  return json(res, 200, { sent: await notifyAdmins(what) });
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.url === '/healthz') return health(res);
+  if (req.url.startsWith('/internal/notice/')) return notice(req, res);
   if (!cameThroughProxy(req)) return json(res, 403, { error: 'forbidden' });
   // CADS-webconference-demo#161: this parse used to run before the try block
   // below even starts -- a request target the WHATWG URL parser rejects
@@ -1620,22 +1666,24 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { keys: mailbox.keysOf(q('email').trim().toLowerCase()).map((k) => k.noisePub) });
       }
       if (what === 'POST start') {
-        const { to, parts, sealed } = await readBody(req);
-        if (typeof to !== 'string') return json(res, 400, { error: 'to required' });
+        // headers for 20 people with 5 devices each do not fit into readBody's 64 KB
+        const { to, parts, sealed, quiet } = JSON.parse((await readBytes(req, 512 * 1024)).toString() || '{}') || {};
+        const several = Array.isArray(to);
+        if (!several && typeof to !== 'string') return json(res, 400, { error: 'to required' });
         if (mailRateLimited(me)) return json(res, 429, { error: 'too many messages -- try again in a moment' });
-        const recipient = to.trim().toLowerCase();
-        const r = mailbox.start(me, { to: recipient, parts, sealed });
+        const address = (email) => (typeof email === 'string' ? email.trim().toLowerCase() : null);
+        const r = mailbox.start(me, { to: several ? to.map((one) => ({ ...one, email: address(one?.email) })) : address(to), parts, sealed, quiet });
         if (r.error) return json(res, r.status, { error: r.error });
-        return json(res, 200, { id: r.id });
+        return json(res, 200, several ? r : { id: r.id });
       }
       if (what === 'POST part') {
         const bytes = await readBytes(req, PART_BYTES);
         const r = mailbox.part(me, q('id'), Number(q('n')), bytes);
         if (r.error) return json(res, r.status, { error: r.error });
-        if (r.ready && !r.again) announceMail(me, mailbox.recipientOf(q('id')));
+        for (const one of r.stored || []) announceMail(me, one);
         return json(res, 200, { ready: r.ready });
       }
-      if (what === 'GET inbox') return json(res, 200, { items: mailbox.inbox(me, q('key'), q('install')) });
+      if (what === 'GET inbox') return json(res, 200, { items: mailbox.inbox(me, q('key'), q('install'), q('skip').split(',', 20)) });
       if (what === 'GET read') {
         const bytes = mailbox.read(me, q('key'), q('id'), Number(q('n')), q('install'));
         if (!bytes) return json(res, 404, { error: 'gone' });
@@ -1743,7 +1791,7 @@ const server = http.createServer(async (req, res) => {
     // the recipient accepts or declines it.
     if (req.method === 'POST' && url.pathname === '/api/contact-requests') {
       const { fromEmail, toEmail } = await readBody(req);
-      if (!fromEmail || !toEmail) return json(res, 400, { error: 'fromEmail and toEmail required' });
+      if (![fromEmail, toEmail].every((e) => typeof e === 'string' && e.trim() && e.length <= 254)) return json(res, 400, { error: 'fromEmail and toEmail required' });
       // CADS-webconference-demo#73: fromEmail was trusted outright -- a
       // gate-verified caller could POST {fromEmail:"victim@...", toEmail:
       // "anyone@..."} and the recipient would see a request that appears
@@ -1752,10 +1800,16 @@ const server = http.createServer(async (req, res) => {
       // class #9/f2d199f fixed for /api/call and /api/register.
       if (!identityAllowed(req, fromEmail)) return json(res, 403, { error: 'fromEmail does not match your verified identity', code: 'identity_mismatch' });
       const to = toEmail.trim().toLowerCase();
+      const from = fromEmail.trim().toLowerCase();
       const list = contactRequests.get(to) || [];
-      if (!list.some((r) => r.fromEmail.toLowerCase() === fromEmail.trim().toLowerCase())) {
+      if (!list.some((r) => r.fromEmail.toLowerCase() === from)) {
+        if (contactRequestRateLimited(from)) return json(res, 429, { error: 'too many contact requests -- try again later' });
         list.push({ fromEmail: fromEmail.trim(), createdAt: Date.now() });
         contactRequests.set(to, list);
+        persistContactRequests();
+        // As a message from them, which every app version understands. Not to somebody who has them already (or blocked
+        // them): there would be nothing to see.
+        if (gateVerifiedEmail(req) && !syncStore.isContact(to, from) && !contactPushRateLimited(`${from} ${to}`)) void push.sendAll(to, { type: 'mail', from }, MAIL_PUSH_TTL_S);
       }
       return json(res, 200, { ok: true });
     }
@@ -1781,7 +1835,10 @@ const server = http.createServer(async (req, res) => {
       const to = (email || '').trim().toLowerCase();
       const list = contactRequests.get(to);
       if (list) {
-        contactRequests.set(to, list.filter((r) => r.fromEmail.toLowerCase() !== (fromEmail || '').trim().toLowerCase()));
+        const rest = list.filter((r) => r.fromEmail.toLowerCase() !== String(fromEmail || '').trim().toLowerCase());
+        if (rest.length) contactRequests.set(to, rest);
+        else contactRequests.delete(to);
+        if (rest.length !== list.length) persistContactRequests();
       }
       return json(res, 200, { ok: true });
     }
@@ -1825,10 +1882,11 @@ const server = http.createServer(async (req, res) => {
       pruneAccessRequests();
       if (!accessRequests.has(key)) {
         if (accessRequestRateLimited(clientIp(req))) return json(res, 429, { error: 'too many requests -- try again later' });
-        // full: the one that has waited longest makes room
-        if (accessRequests.size >= ACCESS_REQUEST_MAX_PENDING) accessRequests.delete(accessRequests.keys().next().value);
+        // Full: whoever is waiting stays. This one is told, and the admin sees `full` and can clear the list.
+        if (accessRequests.size >= ACCESS_REQUEST_MAX_PENDING) return json(res, 429, { error: 'too many people are waiting -- please contact the administrator directly', code: 'full' });
         accessRequests.set(key, { email: email.trim(), createdAt: Date.now() });
         persistAccessRequests();
+        notifyAccessRequest();
       }
       return json(res, 200, { ok: true });
     }
@@ -1844,7 +1902,15 @@ const server = http.createServer(async (req, res) => {
       // the client.
       if (!requireAdmin(req, res)) return;
       pruneAccessRequests();
-      return json(res, 200, { requests: [...accessRequests.values()].sort((a, b) => a.createdAt - b.createdAt) });
+      return json(res, 200, { requests: [...accessRequests.values()].sort((a, b) => a.createdAt - b.createdAt), full: accessRequests.size >= ACCESS_REQUEST_MAX_PENDING });
+    }
+    // Somebody flooded the list. People who really wait have to ask again, or are admitted by their address.
+    if (req.method === 'POST' && url.pathname === '/api/access-requests/clear') {
+      await readBody(req);
+      if (!requireAdmin(req, res)) return;
+      accessRequests.clear();
+      persistAccessRequests();
+      return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/access-requests/approve') {
       if (!TUNNEL_ID) return json(res, 503, { error: 'WEBCONFERENCE_TUNNEL_ID not configured' });
@@ -2241,7 +2307,8 @@ const server = http.createServer(async (req, res) => {
         rows.push(m);
       }
       const nextSince = rows.length ? rows[rows.length - 1].rev : asked;
-      return json(res, 200, { messages: rows, nextSince, contacts: state.contacts, blocked: state.blocked });
+      // store: changes when rows may have been lost, see sync-store.js. The client then sends and fetches everything once.
+      return json(res, 200, { messages: rows, nextSince, store: state.store, contacts: state.contacts, blocked: state.blocked });
     }
 
     // New device: publishes its ephemeral ECDH public key under a short

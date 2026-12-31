@@ -160,3 +160,9 @@ test('every client module reachable from app.js is copied into the Caddy image',
   assert.ok(seen.has('ice-watchdog.js'));
   for (const f of seen) assert.match(docker, new RegExp(`^COPY ${f.replace('.', '\\.')} /srv/${f.replace('.', '\\.')}$`, 'm'), `${f} missing from Caddy.Dockerfile`);
 });
+
+test('started after the path is already up: it does not keep the first ten seconds', () => {
+  const w = createIceWatchdog(fakePc('connected'), { timeoutMs: 10000, onTrigger: assert.fail, ...clock() });
+  w.start();
+  assert.equal(w.active, false);
+});
