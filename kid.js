@@ -1,12 +1,13 @@
-// The screens of the kids' mode (kid-store.js) and, for calling somebody, of the simple view: calling, being called, nobody there, and the magic mirror. Pictures and
+// The screens of the kids' mode (kid-store.js): calling, being called, nobody there, and the magic mirror. The one for calling is everybody's. Pictures and
 // colours carry the meaning, the texts are for grown-ups and screen readers. In the Android app the tablet's own home
 // page starts them ({type:'open'}) and gets the screen back when they end ({type:'kid-leave'}), see native-app.js.
 import { getLocalMedia } from './camera.js';
 import { attachPicker, stopVideoFilterCompositor } from './video-filters.js';
-import { btnHangup, connectingBanner, simpleScreen, showSetupScreen, showAlertOverlay } from './ui-dom.js';
+import { btnHangup, connectingBanner, remoteVideo, setCallStep, showSetupScreen, showAlertOverlay } from './ui-dom.js';
 import { nameMapFor, mayCall, noInternet } from './contacts.js';
 import { leaveKidScreen, reportKidState, goToHomePage, inFamilyApp } from './native-app.js';
 import { kidMode, photosFor, startCodesFor, portrait, anyPinSet, rightPinOfAny } from './kid-store.js';
+import { callWentWrong } from './reports.js';
 import { t, lang } from './texts.js';
 
 const stage = document.getElementById('kid-stage');
@@ -17,7 +18,6 @@ const HOLD_LONG_MS = 3000; // longer than a child holds anything by accident
 let me = null;         // {email, dial(email), cancel()} once the dialer runs
 let calling = null;    // the e-mail address being called
 let nobodyTimer = null;
-const ownScreens = () => kidMode() || !simpleScreen.hidden; // the messenger with its call note is not on the screen
 const MIRROR_IDLE_MS = 10 * 60_000;
 let mirrorTimer = null;
 let mirror = null;     // {media} while the mirror is open; media comes later, after the camera question
@@ -68,25 +68,39 @@ function sign(picture, words) {
   return box;
 }
 
-function callingScreen(email, myEmail, onHangup) {
+const look = () => stage.classList.toggle('grown', !kidMode());
+function callingScreen(email, myEmail, step, onHangup) {
   const p = person(email, myEmail);
-  show(stage, 'kid-pulse', t('Calling {name}', { name: p.name }), ...p.parts, row(round('✖', t('Hang up'), 'red', onHangup)));
+  const line = document.createElement('p');
+  line.className = 'call-step';
+  line.setAttribute('role', 'status');
+  const picture = document.createElement('span');
+  picture.setAttribute('aria-hidden', 'true');
+  line.append(picture, document.createElement('span'));
+  show(stage, 'kid-pulse', t('Calling {name}', { name: p.name }), ...p.parts, line, row(round('✖', t('Hang up'), 'red', onHangup)));
+  look();
+  setCallStep(step);
 }
 
 // ---- Calling somebody
 
 function kidCall(email) {
   if (calling || !ring.hidden || !mayCall(email)) return;
+  callPlaced(email);
+  me.dial(email);
+}
+// Also for a call from the messenger, which does not come by kidCall.
+function callPlaced(email) {
+  if (calling) return;
   closeMirror();
   clearTimeout(nobodyTimer);
   calling = email;
-  callingScreen(email, me.email, () => { calling = null; me.cancel(); finish(); });
+  callingScreen(email, me.email, 'searching', () => { calling = null; me.cancel(); finish(); });
   reportKidState('calling');
-  me.dial(email);
 }
 
-// The dialer could not reach the other side, whatever the reason: a child can only try again later.
-function kidNobody() {
+// The dialer could not reach the other side. Grown-ups read why, a child can only try again later.
+function kidNobody(why) {
   if (!calling) return;
   const p = person(calling, me.email);
   calling = null;
@@ -94,7 +108,8 @@ function kidNobody() {
   const home = row(round('🏠', t('Back'), 'light', done));
   if (noInternet()) { // not the other person's doing
     show(stage, 'kid-nobody', t('No internet'), sign('📡', t('No internet')), text(t('Please check the Wi-Fi.')), home);
-  } else show(stage, 'kid-nobody', t('{name} cannot talk right now', { name: p.name }), ...p.parts, text(t('Cannot talk right now. Try again later.')), home);
+  } else show(stage, 'kid-nobody', t('{name} cannot talk right now', { name: p.name }), ...p.parts, text(kidMode() ? t('Cannot talk right now. Try again later.') : why), home);
+  look();
   nobodyTimer = setTimeout(done, NOBODY_MS);
 }
 
@@ -120,31 +135,50 @@ function kidRingOver() {
 }
 // Answered, until the page has reloaded into the call.
 function kidConnecting(email) {
-  if (!ownScreens()) return;
   closeMirror();
-  callingScreen(email, me.email, () => { leaveKidScreen(); location.reload(); });
+  callingScreen(email, me.email, 'starting', () => { leaveKidScreen(); location.reload(); });
   reportKidState('calling');
 }
-function kidCallGone() {
-  if (ownScreens()) finish();
+const kidCallGone = () => finish();
+
+// ---- In the call: the same picture until the other side can be seen and heard, then the call screen, in kids' mode styled by kid.css
+
+const LOOK_MS = 250;
+const ONE_MISSING_MS = 4000; // the other device has no camera, or it is switched off
+const NOTHING_MS = 8000;     // neither camera nor microphone there: the call screen says so
+const SLOW_MS = 20_000;
+const HOPELESS_MS = 90_000;  // longer than every way of connecting together takes
+
+// Connected is not enough: a video without its first picture shows an empty symbol.
+function whatArrived() {
+  const some = remoteVideo.readyState >= 2;
+  const sounds = remoteVideo.srcObject?.getAudioTracks();
+  return { picture: some && remoteVideo.videoWidth > 0, sound: sounds ? sounds.some((s) => !s.muted) : some };
 }
 
-// ---- In the call: the same picture until the other side is there, then the call screen, styled by kid.css
-
 function kidCallScreen(peerEmail, myEmail) {
-  if (!kidMode()) return;
-  if (peerEmail && myEmail) {
-    const { name, parts } = person(peerEmail, myEmail);
-    document.getElementById('kid-peer').replaceChildren(portrait(name, photosFor(myEmail).get(peerEmail)));
-    show(stage, 'kid-pulse', t('Calling {name}', { name }), ...parts,
-      row(round('✖', t('Hang up'), 'red', () => (btnHangup.onclick ? btnHangup.click() : (leaveKidScreen(), location.replace(location.pathname))))));
-  }
-  const watch = new MutationObserver(() => {
-    if (!connectingBanner.hidden) return;
-    stage.hidden = true;
-    watch.disconnect();
-  });
-  watch.observe(connectingBanner, { attributes: true, attributeFilter: ['hidden'] });
+  if (!peerEmail || !myEmail) return;
+  if (kidMode()) document.getElementById('kid-peer').replaceChildren(portrait(person(peerEmail, myEmail).name, photosFor(myEmail).get(peerEmail)));
+  callingScreen(peerEmail, myEmail, 'starting', () => (btnHangup.onclick ? btnHangup.click() : (leaveKidScreen(), location.replace(location.pathname))));
+  const since = Date.now();
+  let connected = 0, slow = null;
+  const timer = setInterval(() => {
+    const now = Date.now();
+    if (connectingBanner.hidden) connected ||= now; else connected = 0;
+    const { picture, sound } = whatArrived(), waited = connected && now - connected;
+    if (connected && ((picture && sound) || ((picture || sound) && waited > ONE_MISSING_MS) || waited > NOTHING_MS)) {
+      clearInterval(timer);
+      stage.hidden = true;
+      stage.replaceChildren();
+    } else if (!connected && now - since > HOPELESS_MS) {
+      clearInterval(timer);
+      callWentWrong(`no connection after ${HOPELESS_MS / 1000} s`);
+      btnHangup.click();
+    } else if (!slow && now - since > SLOW_MS) {
+      stage.querySelector('.call-step')?.after(slow = text(t('This is taking longer than usual.')));
+      slow.className = 'call-slow';
+    }
+  }, LOOK_MS);
 }
 
 // ---- The magic mirror: the own picture, mirrored, with filters. Camera only, nothing is sent.
@@ -253,4 +287,4 @@ const kidLayer = {
   close: () => stage.querySelector('.kid-round')?.click(),
 };
 
-export { round, row, show, person, setupKid, kidStuck, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };
+export { round, row, show, person, setupKid, kidStuck, kidCall, callPlaced, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, kidCallScreen, openMirror, closeMirror, openFromHome, kidLayer };

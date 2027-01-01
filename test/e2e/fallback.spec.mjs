@@ -513,3 +513,30 @@ test('a connected WebRTC call survives an ICE restart', async ({ browser }) => {
   await expect(c.caller.page.locator('#transport-badge')).toHaveText('webrtc');
   await c.caller.ctx.close(); await c.callee.ctx.close();
 });
+
+for (const blockIce of [false, true]) {
+  test(`the calling screen stays until the other side can be seen and heard${blockIce ? ', also by the direct channel' : ''}`, async ({ browser }) => {
+    test.setTimeout(120000);
+    const withNames = () => {
+      sessionStorage.setItem('ct-webconference-call-emails', JSON.stringify({ myEmail: 'ich@example.org', peerEmail: 'oma@example.org' }));
+      window.steps = [];
+      new MutationObserver(() => {
+        const stage = document.getElementById('kid-stage'), video = document.getElementById('remote-video');
+        const step = stage?.querySelector('.call-step')?.dataset.step;
+        if (step && window.steps.at(-1) !== step) window.steps.push(step);
+        if (stage && !stage.hidden) window.shown = true;
+        else if (window.shown && !window.atTheEnd) window.atTheEnd = { width: video.videoWidth, ready: video.readyState };
+      }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'data-step'] });
+    };
+    const c = await call(browser, { blockIce, init: { caller: withNames, callee: withNames } });
+    for (const p of [c.caller, c.callee]) {
+      await expect.poll(() => p.page.evaluate(() => window.atTheEnd), { timeout: 60000 }).toBeTruthy();
+      const { steps, atTheEnd } = await p.page.evaluate(() => ({ steps: window.steps, atTheEnd: window.atTheEnd }));
+      console.log(JSON.stringify(steps));
+      expect(atTheEnd.width).toBeGreaterThan(0);
+      expect(atTheEnd.ready).toBeGreaterThanOrEqual(2);
+      await expect(p.page.locator('#call-screen')).toBeVisible();
+    }
+    for (const p of [c.caller, c.callee]) await p.ctx.close();
+  });
+}

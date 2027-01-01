@@ -19,7 +19,7 @@ import {
   setupScreen, siteHero, landingMain, messengerShell, myEmailEl, revokeAccessDetails,
   accessRequestsDetails, logoutLink, dialForm, dialEmailInput, incomingCard, incomingFrom,
   btnAccept, btnDecline, btnCancelCall, transportChannelCheckbox, onlyContactsToggle,
-  log, notifyIfHidden, playIncomingCallSound, isValidEmail, ensureNotificationPermission,
+  log, notifyIfHidden, playIncomingCallSound, startRingback, stopRingback, buzz, setCallStep, isValidEmail, ensureNotificationPermission,
   showSetupScreen, idEntry, idForm, idEmailInput, idVerifyError, idVerifyErrorDetail, idVerifyRetry,
   idGateRequired, idGateLoginBtn,
   simpleModeEnterBtn, simpleExitBtn, simplePracticeBtn, showSimpleScreen, showMessengerShell,
@@ -55,7 +55,7 @@ import { signAs } from './peer-keys.js';
 import { installId } from './mailbox.js';
 import { t } from './texts.js';
 import {
-  setupKid, kidStuck, kidCall, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
+  setupKid, kidStuck, kidCall, callPlaced, kidNobody, kidRing, kidRingOver, kidConnecting, kidCallGone, openMirror, closeMirror, openFromHome,
 } from './kid.js';
 
 // Live-requested large-button call screen for kids/grandparents -- a
@@ -224,7 +224,7 @@ async function runDialer(identity, { verified = false } = {}) {
   };
 
   let currentDial = null;
-  const notReached = (text) => { setCallNote('warn', text); kidNobody(); };
+  const notReached = (text) => { stopRingback(); setCallNote('warn', text); kidNobody(text); };
   setupKid({
     email: identity.email,
     dial: (email) => { dialEmailInput.value = email; dialForm.requestSubmit(); },
@@ -275,6 +275,7 @@ async function runDialer(identity, { verified = false } = {}) {
     if (submitBtn?.disabled) return;
     if (submitBtn) submitBtn.disabled = true;
     missedSeen(toEmail);
+    callPlaced(toEmail);
     const dial = currentDial = { cancelled: false };
     const name = nameOf(toEmail);
     try {
@@ -314,12 +315,15 @@ async function runDialer(identity, { verified = false } = {}) {
         return;
       }
       if (attestResp.status?.state === 'accepted_and_registered') {
+        setCallStep('accepted');
         startCallFromIdentity(identity, { role: 'caller', channel: resp.channel, grant: resp.grant, ws: resp.ws, transport: resp.transport, peerEmail: toEmail });
         return;
       }
       setCallNote('info', t('Ringing {name}… waiting for them to accept.', { name }));
       setOutgoingChannel(resp.channel);
       btnCancelCall.hidden = false;
+      setCallStep('ringing');
+      startRingback();
       await pollCallStatus(resp.channel, {
         timeoutMs: 60000, // a real ringing phase -- give the callee time to actually notice and answer
         shouldAbort: () => outgoingChannel !== resp.channel,
@@ -327,7 +331,9 @@ async function runDialer(identity, { verified = false } = {}) {
           if (dial.cancelled) return; // hung up during the last question; another call may ring by now
           btnCancelCall.hidden = true;
           setOutgoingChannel(null);
+          stopRingback();
           if (ok) {
+            setCallStep('accepted');
             startCallFromIdentity(identity, { role: 'caller', channel: resp.channel, grant: resp.grant, ws: resp.ws, transport: resp.transport, peerEmail: toEmail });
           } else if (status.state === 'pending_core_credential') {
             log(`channel registration failed: ${status.detail || 'unknown reason'}`);
@@ -345,6 +351,7 @@ async function runDialer(identity, { verified = false } = {}) {
   });
 
   btnCancelCall.addEventListener('click', () => {
+    stopRingback();
     if (!outgoingChannel) return;
     const channel = outgoingChannel;
     if (currentDial) currentDial.cancelled = true;
@@ -375,7 +382,9 @@ async function runDialer(identity, { verified = false } = {}) {
   // no way to clear it except a manual Decline.
   const INCOMING_CARD_TIMEOUT_MS = 45000;
 
+  const RING_BUZZ = Array.from({ length: 40 }, (_, i) => (i % 2 ? 1000 : 700));
   function clearIncoming() {
+    if (currentIncoming && !inFamilyApp) buzz(0);
     if (incomingCard.contains(document.activeElement)) focusBefore?.focus({ preventScroll: true });
     incomingCard.hidden = true;
     kidRingOver();
@@ -484,6 +493,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // at the ringing card).
     notifyIfHidden(t('Incoming call'), t('{name} is calling…', { name }));
     playIncomingCallSound();
+    if (!inFamilyApp && !kidMode()) buzz(RING_BUZZ); // the app does it itself
     currentIncomingTimer = setTimeout(() => {
       // CADS-webconference-demo#39 (finding 4): this only ever cleared
       // local state -- the bridge/caller had no idea this side gave up,

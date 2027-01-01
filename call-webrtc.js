@@ -514,8 +514,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
       // in that same run (browsers don't guarantee the two fire together, or
       // even both fire at all -- connectionState is the spec's own aggregate
       // signal, arguably the more authoritative one to begin with). Hooking
-      // both, plus ontrack below, so any one of the three real-connectivity
-      // signals that actually fires is enough to clear it.
+      // both, so either of the two signals that actually fires is enough to
+      // clear it.
       hideConnecting();
     }
   };
@@ -523,7 +523,7 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
     remoteVideo.srcObject = ev.streams[0];
     remoteEmpty.style.display = 'none';
     log(`remote track received: ${ev.track.kind}`);
-    hideConnecting(); // decrypted remote media arriving is itself unambiguous proof the call is live
+    // Says nothing about the connection: this comes with the other side's description, before any way there is found.
   };
 
   function sendSignal(bytes) {

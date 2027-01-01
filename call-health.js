@@ -17,7 +17,8 @@ function watchCallHealth(pc, media) {
         const audio = s.kind === 'audio';
         if (s.type === 'media-source' && audio) { now.mic = s.totalAudioEnergy; out.micLevel = short(s.audioLevel); out.echoLoss = short(s.echoReturnLossEnhancement); }
         if (s.type === 'outbound-rtp' && audio) now.sent = s.bytesSent;
-        if (s.type === 'inbound-rtp' && audio) { now.heard = s.totalAudioEnergy; now.got = s.bytesReceived; }
+        if (s.type === 'inbound-rtp' && audio) { now.heard = s.totalAudioEnergy; now.got = s.bytesReceived; now.lost = s.packetsLost; now.filled = s.concealedSamples; }
+        if (s.type === 'remote-inbound-rtp' && audio) out.lostThere = short(s.fractionLost); // what the other side misses of us
       }
     } catch (_) { return; }
     for (const k of Object.keys(now)) out[k] = short((now[k] ?? 0) - (before[k] ?? 0)); // since the last line

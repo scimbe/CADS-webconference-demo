@@ -201,6 +201,31 @@ function playChime(freqs, toneMs = 150) {
     });
   } catch (_) {}
 }
+// What the caller hears while it rings at the other end: the German ringing tone, 425 Hz, one second on, four off.
+let ringback = null;
+function startRingback() {
+  if (ringback) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume?.().catch(() => {});
+    const rate = audioCtx.sampleRate, tone = audioCtx.createBuffer(1, rate * 5, rate), wave = tone.getChannelData(0);
+    for (let i = 0; i < rate; i++) wave[i] = 0.12 * Math.min(1, i / 400, (rate - i) / 400) * Math.sin(2 * Math.PI * 425 * i / rate); // no click at either end
+    ringback = audioCtx.createBufferSource();
+    ringback.buffer = tone;
+    ringback.loop = true;
+    ringback.connect(audioCtx.destination);
+    ringback.start();
+  } catch (_) { ringback = null; }
+  document.documentElement.dataset.ringback = '1';
+}
+function stopRingback() {
+  delete document.documentElement.dataset.ringback;
+  try { ringback?.stop(); ringback?.disconnect(); } catch (_) {}
+  ringback = null;
+}
+// Phones only, and not where the phone is set to silent: the browser sees to both.
+function buzz(pattern) { try { navigator.vibrate?.(pattern); } catch (_) {} }
+
 function playIncomingCallSound() { playChime([880, 660], 180); }
 function playMessageSound() { playChime([660], 100); }
 
@@ -239,9 +264,34 @@ function log(msg) {
   console.log(`[${ts}] ${msg}`);
 }
 
+// What this device is doing right now, for the calling screen (kid.js): a picture for a child, words for everybody else.
+const CALL_STEPS = {
+  searching: ['🔎', 'Looking for the other device…'],
+  ringing: ['🔔', 'It is ringing…'],
+  accepted: ['👍', 'Accepted. Connecting…'],
+  starting: ['📞', 'Preparing the call…'],
+  joining: ['📡', 'Waiting for the other device…'],
+  'noise-handshake': ['🔒', 'Securing the connection…'],
+  'connecting-webrtc': ['📷', 'Switching on camera and microphone…'],
+  'signaling-active': ['🔗', 'Looking for the best way…'],
+  'connecting-media': ['🔀', 'Trying another way…'],
+  'in-call': ['🎥', 'Connected. Picture and sound are on their way…'],
+  'you-hung-up': ['👋', 'Call ended'],
+  'peer-hung-up': ['👋', 'Call ended'],
+  error: ['😕', 'That did not work'],
+};
+function setCallStep(step) {
+  const line = document.querySelector('#kid-stage .call-step'), [picture, words] = CALL_STEPS[step] || [];
+  if (!line || !picture) return;
+  line.dataset.step = step;
+  line.firstChild.textContent = picture;
+  line.lastChild.textContent = t(words);
+}
+
 function setStatus(s) {
   statusEl.textContent = s;
   statusEl.dataset.status = s;
+  setCallStep(s.startsWith('error') ? 'error' : s);
   // The pill is for people, the internal word stays in #status (Technical readout).
   statusText.textContent = s === 'in-call' ? t('Connected') : s.endsWith('-hung-up') ? t('Call ended')
     : s.startsWith('error') ? t('That did not work') : t('Connecting…');
@@ -433,7 +483,7 @@ export {
   convAvatar, convName, convTitle, convStatus, convMessages, onlyContactsToggle,
   blockedList, blockedEmpty, tabChats, tabRequests, requestsBadge, requestsList, requestsEmpty,
   sanitizeErrorMessage, isValidEmail, ensureNotificationPermission, notifyIfHidden,
-  playIncomingCallSound, playMessageSound, log, setStatus, setIceState, showConnecting,
+  playIncomingCallSound, playMessageSound, startRingback, stopRingback, buzz, setCallStep, log, setStatus, setIceState, showConnecting,
   hideConnecting, addChatMessage, setCtlLabel, showSetupScreen, showCallScreen,
   showConfirmOverlay, showAlertOverlay, closeConfirmOverlay,
 };

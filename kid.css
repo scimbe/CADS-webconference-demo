@@ -14,6 +14,13 @@
 .kid-round.red{background:#c8322b}.kid-round.green{background:#2a9d5c}.kid-round.light{background:#fff6df;color:#3b2314}
 .kid-round:active,.kid-filter:active{transform:scale(.95)}
 .kid-pulse .kid-portrait,.kid-pulse .green{animation:kid-pulse 1s infinite}
+/* The calling screen: what is going on. A child gets the picture only, grown-ups a calm dark screen with words. */
+.kid-screen .call-step{display:flex;align-items:center;justify-content:center;gap:.7rem;min-height:1.4em;font-size:clamp(1.15rem,4.4vmin,1.6rem);max-width:90vw}
+.kid-screen:not(.grown) .call-step{font-size:min(4.4rem,11vmin)}
+.kid-screen:not(.grown) :is(.call-step span:last-child,.call-slow){display:none}
+.kid-screen.grown{background:#16233a;color:#eef1f7}
+.kid-screen.grown .call-slow{font-size:1.1rem;max-width:34rem;opacity:.85}
+.kid-screen.grown .kid-round{width:min(6.5rem,22vmin);font-size:min(3rem,10vmin)}
 @keyframes kid-pulse{50%{transform:scale(1.06)}}
 
 .kid-filters{display:flex;gap:.6rem;justify-content:center}

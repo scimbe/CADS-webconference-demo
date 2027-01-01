@@ -1031,6 +1031,16 @@ test.describe('kids\' mode', () => {
       }, { OMA, MAMA });
       await expect(stage(page)).toBeVisible();
       await page.evaluate(async () => (await import('/ui-dom.js')).hideConnecting());
+      await page.waitForTimeout(800);
+      await expect(stage(page)).toBeVisible(); // connected, but nothing to see or hear yet
+      await expect(stage(page).locator('.call-step span:last-child')).toBeHidden(); // nothing to read for a child
+      await page.evaluate(() => {
+        const there = new AudioContext().createMediaStreamDestination().stream;
+        const video = document.getElementById('remote-video');
+        video.srcObject = new MediaStream([...there.getTracks(), window.tracks[0].clone()]);
+        video.muted = true;
+        video.play();
+      });
       await expect(stage(page)).toBeHidden();
       await expect(page.locator('#call-screen button.ctl:visible')).toHaveCount(2);
       await expect(page.locator('#transport-badge')).toBeHidden();
@@ -1312,6 +1322,52 @@ test('the chat says whether a call would reach somebody, and nothing about a cal
     await expect(page.locator('#conv-status')).toHaveText('reachable');
     await expect(page.locator('#call-note')).toHaveText('');
     await expect(row(page, MAMA)).toHaveAttribute('data-online', '1');
+  });
+});
+
+test.describe('calling from the messenger', () => {
+  test.use({ viewport: { width: 393, height: 780 }, actionTimeout: 5000 });
+  test('a screen of its own says what is going on, with a ringing tone that ends with the ringing', async ({ page }) => {
+    await withFamilyApp(page, async ({ url, post }) => {
+      await setUpDevice(page, url);
+      await store(page, { contacts: present(), names: { [MAMA]: 'Mama' } });
+      await page.reload();
+      await row(page, MAMA).click();
+      const stage = page.locator('#kid-stage'), step = stage.locator('.call-step'), html = page.locator('html');
+      for (const end of ['hang up', 'declined', 'accepted']) {
+        await post('/api/register', { email: MAMA, holderPub: HEX('a'), noisePub: HEX('a') }, MAMA);
+        let state = 'ringing', placed = null, letIn;
+        const held = new Promise((r) => { letIn = r; });
+        await page.route('**/api/call', async (r) => { await held; placed = await r.fetch(); await r.fulfill({ response: placed }); });
+        await page.route('**/api/call-status?**', (r) => r.fulfill({ json: { status: { state } } }));
+        await page.click('#msg-call-btn');
+        await expect(stage).toHaveAttribute('aria-label', 'Calling Mama');
+        await expect(step).toContainText('Looking for the other device…');
+        await expect(html).not.toHaveAttribute('data-ringback', '1');
+        letIn();
+        await expect(step).toContainText('It is ringing…');
+        await expect(html).toHaveAttribute('data-ringback', '1');
+        if (end === 'hang up') {
+          if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'anruf-klingelt.png') });
+          const cancelled = page.waitForRequest('**/api/cancel');
+          await stage.getByRole('button', { name: 'Hang up' }).click();
+          await cancelled;
+        } else if (end === 'declined') {
+          state = 'declined';
+          await expect(stage).toContainText('Mama declined the call.');
+          await expect(html).not.toHaveAttribute('data-ringback', '1');
+          await stage.getByRole('button', { name: 'Back' }).click();
+        } else {
+          state = 'accepted_and_registered';
+          await page.waitForURL(/grant=/);
+          await expect(stage).toBeVisible(); // the same picture on the page of the call
+        }
+        await expect(html).not.toHaveAttribute('data-ringback', '1');
+        if (end !== 'accepted') await expect(stage).toBeHidden();
+        await page.unroute('**/api/call');
+        await page.unroute('**/api/call-status?**');
+      }
+    });
   });
 });
 

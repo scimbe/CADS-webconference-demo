@@ -15,7 +15,7 @@ import { readFramed, joinChannel, sendTaggedFrame } from './call-transport-share
 import { noiseHandshake } from './peer-keys.js';
 import { computeAttestation, ensureWasmInit } from './identity.js';
 import {
-  chatInput, chatSend, chatForm, log, addChatMessage, notifyIfHidden, playMessageSound, contactsList, simpleTiles,
+  chatInput, chatSend, chatForm, log, addChatMessage, notifyIfHidden, playMessageSound, buzz, contactsList, simpleTiles,
 } from './ui-dom.js';
 import { currentConversationEmail, appendConvMessage, markConvMessageDelivered } from './messenger-ui.js';
 import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests, nameOf } from './contacts.js';
@@ -330,7 +330,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
           postArrived();
           noteStranger(peerEmail.toLowerCase());
           keepInGallery(peerEmail.toLowerCase(), name, mimeType, fileBytes);
-          if (!cardArrived(recorded, peerEmail.toLowerCase())) playMessageSound();
+          if (!cardArrived(recorded, peerEmail.toLowerCase())) newMessage();
         }
         continue;
       }
@@ -366,7 +366,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         refreshContacts(); // updates the list-pane preview text
         postArrived();
         notifyIfHidden(peerEmail, text); // CADS-webconference-demo#55/#56
-        if (!cardArrived(recorded, peerEmail.toLowerCase())) playMessageSound();
+        if (!cardArrived(recorded, peerEmail.toLowerCase())) newMessage();
       }
     }
   } catch {
@@ -499,6 +499,12 @@ function sayStorageFull() {
     return b;
   });
 }
+
+// A child's tablet stays still. While the page is not on the screen the app's notification does this.
+function newMessage() {
+  playMessageSound();
+  if (!kidMode() && !document.hidden) buzz([250, 150, 250]);
+}
 // Runs something that stores a message, and says so if there is no room for it.
 async function storing(work) {
   try { return await work(); } catch (e) {
@@ -596,7 +602,7 @@ async function keepMail(from, m) {
   postArrived();
   if (bytes) keepInGallery(from, name, mime, bytes);
   notifyIfHidden(from, bytes ? `📎 ${name || t('A file')}` : text);
-  if (!cardArrived(recorded, from) && !document.hidden) playMessageSound();
+  if (!cardArrived(recorded, from) && !document.hidden) newMessage();
 }
 
 // Whoever has been taken out of the group, or was never in it, is not heard; what somebody may not see here is stored
@@ -617,7 +623,7 @@ async function keepGroupMail(from, m) {
   if (m.bytes) keepInGallery(from, m.name, m.mime, m.bytes);
   if (isMuted(address)) return;
   notifyIfHidden(`${group.emoji} ${group.name}`, `${nameOf(from)}: ${m.bytes ? `📎 ${m.name || t('A file')}` : m.text}`);
-  if (!cardArrived(recorded, from) && !document.hidden) playMessageSound();
+  if (!cardArrived(recorded, from) && !document.hidden) newMessage();
 }
 
 async function tryBackgroundDeliver(identity, peerEmail) {
