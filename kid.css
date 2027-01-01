@@ -78,7 +78,7 @@
 @media (max-width:640px){.simple-extras{grid-template-columns:repeat(2,1fr)}}
 .simple-extras .simple-tile-practice{grid-column:auto;padding:.6rem}
 :is(#simple-post-btn,.simple-tile-group)[data-news]::after{content:'';position:absolute;top:.8rem;right:.8rem;width:1.4rem;height:1.4rem;border-radius:50%;background:#c8322b}
-:is(#simple-post-btn,.simple-tile-group)[data-news] .simple-tile-icon{animation:kid-pulse 1s infinite}
+:is(#simple-post-btn,.simple-tile-group)[data-news] .simple-tile-icon{animation:kid-pulse 1s 5} /* then the red dot alone: an endless one draws 60 pictures a second */
 @media (prefers-reduced-motion:reduce){.kid-pulse *,.kid-filter[data-loading]{animation:none!important}}
 
 /* Stickers, in every view */

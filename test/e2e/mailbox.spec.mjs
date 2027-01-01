@@ -203,6 +203,11 @@ test('stickers both ways, and the child sees its post', async ({ browser }, info
 
     await tablet.reload();
     await expect(tablet.locator('#simple-post-btn[data-news]')).toBeVisible({ timeout: 20000 });
+    // Waiting post may hop for a moment, never for hours: each frame costs the tablet power and speed.
+    const moving = () => tablet.evaluate(() => document.getAnimations().filter((x) => x.playState === 'running').map((x) => `${x.animationName} ${x.effect.target.id || x.effect.target.className}`));
+    await expect.poll(moving).not.toEqual([]);
+    await expect.poll(moving, { timeout: 9000 }).toEqual([]);
+    await expect(tablet.locator('#simple-post-btn[data-news]')).toBeVisible();
     await tablet.locator('#simple-post-btn').click();
     await expect(tablet.locator('#kid-post > .sticker')).toHaveText('🥰');
     await tablet.screenshot({ path: info.outputPath('post.png') });
