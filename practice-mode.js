@@ -84,6 +84,8 @@ function exitPracticeMode() {
 }
 
 practiceDoneBtn.onclick = exitPracticeMode;
+// Nobody is looking any more, so camera and microphone go off. A permission prompt does not hide the page.
+document.addEventListener('visibilitychange', () => { if (document.hidden && !practiceScreen.hidden) exitPracticeMode(); });
 // The box takes the shape of the camera picture: hats and ears must not be cut off where they are tried out.
 practiceVideo.addEventListener('resize', () => {
   const { videoWidth: w, videoHeight: h } = practiceVideo;

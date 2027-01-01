@@ -440,7 +440,8 @@ async function runWebrtcMediaCall(stream, noiseTransport, isCaller, chatStore, p
           ({ stream, noiseTransport } = await establishChannelSession(wsUrl, grantHex, holderPrivHex, noisePrivHex, isCaller, peerEmail));
           skipUntilPeerFallback = false;
         }
-        await runChannelMediaCall(stream, noiseTransport, isCaller, chatStore, peerEmail, wsUrl, grantHex, holderPrivHex, noisePrivHex, { skipUntilPeerFallback });
+        // A callee whose ICE was blocked never got the chat channel, and so has not seen the history yet.
+        await runChannelMediaCall(stream, noiseTransport, isCaller, chatStore, peerEmail, wsUrl, grantHex, holderPrivHex, noisePrivHex, { skipUntilPeerFallback, historyShown: !!unsubscribeChatOnMessage });
       })(), CHANNEL_FALLBACK_TIMEOUT_MS, `channel fallback timed out after ${CHANNEL_FALLBACK_TIMEOUT_MS / 1000}s`);
     } catch (e) {
       // Fail loudly (#129 fix 2) -- previously a failure here (or deeper

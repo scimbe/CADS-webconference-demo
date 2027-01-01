@@ -1,5 +1,5 @@
 import { world } from './world.js';
-import { sky, glow, noiseAt, field, mix, css, makeRandom, clamp, smoothstep, cumulus } from './paint.js';
+import { sky, glow, noiseAt, field, mix, makeRandom, clamp, smoothstep, cumulus } from './paint.js';
 
 const balloon = (cols) => (c) => {
   const env = () => { c.beginPath(); c.moveTo(-0.055, 0.2); c.bezierCurveTo(-0.13, 0.08, -0.29, 0.02, -0.29, -0.17); c.bezierCurveTo(-0.29, -0.36, -0.15, -0.46, 0, -0.46); c.bezierCurveTo(0.15, -0.46, 0.29, -0.36, 0.29, -0.17); c.bezierCurveTo(0.29, 0.02, 0.13, 0.08, 0.055, 0.2); c.closePath(); };

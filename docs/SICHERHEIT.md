@@ -34,9 +34,12 @@ Klingeln, Postfach). Bild und Ton laufen möglichst direkt zwischen den Geräten
   Nachweis, dass die Anfrage von Caddy kommt (`WEBCONFERENCE_PROXY_SECRET`).
 - **Handys und Tablets** bleiben mit einem Gerätepass angemeldet. Er öffnet nur Anrufe und Nachrichten, endet nach
   90 Tagen ohne Nutzung und lässt sich im Browser unter „Handys und Tablets“ sperren. Der Server kennt nur seinen Hash.
+  Ohne gültigen Pass klingelt ein Gerät nicht mehr; der Anrufer erfährt, dass niemand erreichbar ist.
 - **App-Updates** sind signiert; Android lehnt eine fremde Signatur ab.
 - **Der Server** gibt den Diensten wenig Rechte: keine Rechte-Ausweitung, Webseite und Brücke ohne nicht benötigte
   Capabilities (beim Agent noch nicht erprobt), Speichergrenzen, die Brücke läuft nicht als root. Basis-Images und der Agent sind mit Prüfsummen festgelegt.
+  Speichergrenze und `no-new-privileges` gelten beim Agent erst, wenn sein Container neu angelegt wurde; die README zeigt unter
+  „The tunnel agent“, wie man nachsieht.
 
 ## Was nicht geschützt ist
 
@@ -69,7 +72,7 @@ Eigene Einschätzung anhand des Quelltexts, keine Prüfung nach IT-Grundschutz.
 |---|---|---|
 | CON.1 Kryptokonzept | teilweise | Verfahren beschrieben (hier); keine geregelten Laufzeiten und Wechsel der Schlüssel |
 | CON.3 Datensicherung | teilweise | Skripte mit Prüfung und Test; Einrichten, Auslagern und Üben liegt beim Betreiber |
-| CON.8 Software-Entwicklung | teilweise | Automatische Tests der Webseite; keine für die App in der CI |
+| CON.8 Software-Entwicklung | teilweise | Automatische Tests der Webseite; für die App in der CI eingerichtet, dort noch nicht erprobt |
 | OPS.1.1.3 Patch- und Änderungsmanagement | teilweise | Festgelegte Versionen, wöchentliche Vorschläge; eingespielt wird von Hand |
 | OPS.1.1.5 Protokollierung | teilweise | Fehlerberichte ohne Inhalte, begrenzte Protokolle; keine zentrale Auswertung |
 | APP.1.4 Mobile Anwendungen | teilweise | Signierte App, geprüfte Updates; keine unabhängige Prüfung |
@@ -120,7 +123,8 @@ Die Brücke ist dabei kurz aus. Der alte Stand bleibt im Ordner `before-restore-
 angemeldet wurden, müssen sich neu anmelden; **ein seitdem gesperrtes Gerät ist wieder zugelassen und muss erneut gesperrt
 werden**. Danach gleichen alle Geräte ihre Chats einmal vollständig mit der Brücke ab. Einmal im Halbjahr üben: mit `-s <leerer Ordner>` landet die Sicherung dort statt im Betrieb.
 
-**Überwachung.** `scripts/check-host.sh` alle fünf Minuten per cron meldet Ausfälle und das Ende eines Ausfalls. Weil es auf
+**Überwachung.** `scripts/check-host.sh` alle fünf Minuten per cron meldet Ausfälle und das Ende eines Ausfalls. Eine
+Brücke, die gar nicht mehr antwortet, startet es einmal je Störung neu. Weil es auf
 demselben Server läuft, bemerkt es dessen Totalausfall nicht; dafür braucht es eine Prüfung von außen.
 
 Mit `WEBCONFERENCE_ADMIN_NOTICES=1` meldet sich zusätzlich die Familien-App bei den Verwaltern: bei einer Störung, einer

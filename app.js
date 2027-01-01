@@ -94,7 +94,6 @@ import { runWebrtcMediaCall } from './call-webrtc.js';
 import {
   setCallNote,
   api,
-  startCallFromIdentity,
   myContacts,
   blockedEmails,
   onlyAcceptFromContacts,

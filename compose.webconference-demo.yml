@@ -25,6 +25,10 @@
 #
 #   ./build-wasm.sh   # build pkg/ first -- Caddy.Dockerfile COPYs it in
 #   docker compose -f compose.webconference-demo.yml --env-file .env up --build -d
+#
+# A project of its own: service and volume names are those of the live one, which this would otherwise replace.
+name: webconference-demo-old
+
 # For every service: no way to gain rights after the start, only the capabilities listed per service, and logs that
 # cannot fill the disk (a full disk also stops the bridge from saving its state).
 x-hardening: &hardening

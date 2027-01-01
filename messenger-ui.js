@@ -13,7 +13,7 @@
 
 import {
   blockedList, blockedEmpty, dialEmailInput, msgConvPlaceholder, msgConversation,
-  messengerShell, convAvatar, convName, convMessages, convStatus, msgCallBtn, msgComposeForm,
+  messengerShell, convAvatar, convName, convMessages, convStatus, msgCallBtn, msgComposeForm, log,
 } from './ui-dom.js';
 import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts, myEmail } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
@@ -160,6 +160,9 @@ function systemLine(text, className = '') {
   line.scrollIntoView({ block: 'nearest' });
   return line;
 }
+// While a chat is being opened: what is to happen to its messages once the history is there, else null. What arrives
+// meanwhile belongs below it.
+let afterHistory = null;
 // `email`: a person or the address of a group.
 async function openConversation(email) {
   const group = isGroup(email) ? groupAt(email) : null;
@@ -168,6 +171,7 @@ async function openConversation(email) {
   // What became of a call to somebody else does not belong into this chat; a call that still rings keeps its note.
   if (email !== currentConversationEmail && !outgoingChannel) setCallNote('', '');
   currentConversationEmail = email;
+  afterHistory = dialerChatStore ? [] : null;
   ensureLiveUpdatesRegistered();
   missedSeen(email);
   dialEmailInput.value = group ? '' : email; // dial-form's existing submit handler reads this as the call target
@@ -188,9 +192,13 @@ async function openConversation(email) {
   revokeConvBlobUrls(); // #59 -- release the previous render's file-attachment blob URLs before creating new ones
   convMessages.innerHTML = '';
   if (dialerChatStore) {
-    const [history] = await Promise.all([dialerChatStore.history(email), loadReactions(email)]);
+    const [history] = await Promise.all([dialerChatStore.history(email), loadReactions(email)])
+      .catch((e) => { log(`history not readable: ${e.message || e}`); return [[]]; });
     if (myGeneration !== conversationGeneration) return; // superseded again during the history load -- don't render into a pane a newer call already owns
+    const waiting = afterHistory;
+    afterHistory = null;
     for (const m of history) appendConvMessage(m, false);
+    for (const run of waiting) run();
     convMessages.scrollTop = convMessages.scrollHeight; // once, not for every message: that takes long
     if (group) { showGroupHeader(); group.members.forEach(showPeerNote); } else showPeerNote(email);
   }
@@ -319,6 +327,7 @@ function appendDayLine(ts) {
   convMessages.appendChild(line);
 }
 function appendConvMessage(message, scroll = true) {
+  if (afterHistory) { afterHistory.push(() => appendConvMessage(message, scroll)); return; }
   let { from, text, ts = Date.now(), pending, corrupted, seq, kind, fileName, fileMimeType, fileSize, blob, load, author, todo, of } = message;
   // Robustness audit finding (round 3 spot-check, not yet live-reproduced --
   // needs a message to arrive via background chat delivery (chat-glue.js's
@@ -489,6 +498,7 @@ function appendConvMessage(message, scroll = true) {
 // whatever's currently rendered in sync with it.
 // In a group `todo` are those of its `of` members who do not have it yet, and `final` says that nobody tries any more.
 function markConvMessageDelivered(seq, { todo = [], of = 0, final = true } = {}) {
+  if (afterHistory) { afterHistory.push(() => markConvMessageDelivered(seq, { todo, of, final })); return; }
   const bubble = convMessages.querySelector(`.chat-msg.me[data-seq="${CSS.escape(String(seq))}"]`);
   if (!bubble) return;
   bubble.classList.toggle('pending', of ? todo.length >= of : !final);
@@ -516,6 +526,7 @@ function closeConversation() {
   stopVoice();
   revokeConvBlobUrls(); // #59 -- nothing left open to re-render into, so release now rather than waiting for the next openConversation
   currentConversationEmail = null;
+  afterHistory = null;
   messengerShell.dataset.conversationOpen = '0';
   // data-conversation-open only gates layout below the 859px breakpoint
   // (index.html's media query) -- on desktop's always-visible split pane,

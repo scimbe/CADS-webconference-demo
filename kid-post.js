@@ -3,7 +3,7 @@
 // A family group has a screen of its own here: its newest message, and what is made there goes to that group at once.
 import { round, row, show, person } from './kid.js';
 import { leaveKidScreen, reportShareTaken } from './native-app.js';
-import { kidMode, portrait, photosFor, mapFor } from './kid-store.js';
+import { kidMode, portrait, mapFor } from './kid-store.js';
 import { openStickerPicker, stickerNode } from './stickers.js';
 import { openChatCamera, openVoice, voicePlayer, stopVoice } from './chat-camera.js';
 import { splitMark } from './chatStore.js';

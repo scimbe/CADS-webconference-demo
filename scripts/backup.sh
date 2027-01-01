@@ -17,6 +17,7 @@ shift $((OPTIND - 1))
 TARGET=$1
 [ -d "$TARGET" ] || die "target folder missing: $TARGET (not mounted?)"
 [ -z "$KEY" ] || [ -s "$KEY" ] || die "key file missing or empty: $KEY"
+[ -n "$KEY" ] || echo "warning: not encrypted (no -k): contacts, file names and times can be read in this backup" >&2
 [ -n "$STATE_DIR" ] || find_bridge
 
 TMP=$(mktemp -d "${TMPDIR:-/var/tmp}/bridge-backup.XXXXXX")

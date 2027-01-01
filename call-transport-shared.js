@@ -173,6 +173,9 @@ function withTimeout(promise, ms, message) {
   return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms))]);
 }
 
+// For fetch(): gives up after this time, also while the body is read. A WebView without it keeps waiting, as before.
+const timeLimit = (ms) => AbortSignal.timeout?.(ms);
+
 // Atomic: a frame is taken out of the buffer only once its 2-byte length AND
 // its whole body are there, in one synchronous step. Reading the length and
 // the body as two separate readExact() calls let a SECOND reader of the same
@@ -470,6 +473,7 @@ export {
   WsByteStream,
   writeFramed,
   withTimeout,
+  timeLimit,
   readFramed,
   readChallengeOrRefusal,
   joinChannel,

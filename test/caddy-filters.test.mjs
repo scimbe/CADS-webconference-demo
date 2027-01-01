@@ -7,9 +7,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import { CADDY_IMAGE, HOST_ARGS } from './helpers/caddy.mjs';
+import { ROOT } from './helpers/with-bridge.mjs';
 
 test('static files behind the real Caddy', { skip: !process.env.CADDY_TEST }, async () => {
   const release = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-app-'));
@@ -17,8 +16,8 @@ test('static files behind the real Caddy', { skip: !process.env.CADDY_TEST }, as
   fs.writeFileSync(path.join(release, 'Familienruf-1.apk'), 'x');
   const name = `wc-caddy-filters-${process.pid}`;
   const mount = (from, to) => ['-v', `${path.join(ROOT, from)}:${to}:ro`];
-  execFileSync('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::80', ...mount('Caddyfile.selfservice', '/etc/caddy/Caddyfile'),
-    ...mount('filters', '/srv/filters'), ...mount('vendor', '/srv/vendor'), '-v', `${release}:/srv/app:ro`, '-e', 'WEBCONFERENCE_BRIDGE_ADDR=127.0.0.1:9', '-e', 'WEBCONFERENCE_EDGE_WS=127.0.0.1:9', 'caddy:2']);
+  execFileSync('docker', ['run', '-d', '--rm', '--name', name, ...HOST_ARGS, '-p', '127.0.0.1::80', ...mount('Caddyfile.selfservice', '/etc/caddy/Caddyfile'),
+    ...mount('filters', '/srv/filters'), ...mount('vendor', '/srv/vendor'), '-v', `${release}:/srv/app:ro`, '-e', 'WEBCONFERENCE_BRIDGE_ADDR=127.0.0.1:9', '-e', 'WEBCONFERENCE_EDGE_WS=127.0.0.1:9', CADDY_IMAGE]);
   try {
     const port = execFileSync('docker', ['port', name, '80']).toString().trim().split(':').pop();
     const get = (route, headers = {}) => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port, path: route, headers }, (res) => { res.resume(); res.on('end', () => resolve(res)); }).on('error', reject));

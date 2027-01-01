@@ -130,6 +130,22 @@ test('a locked device loses its open connection', () => withPasses(async (base, 
   await closed;
 }));
 
+test('removing somebody locks their devices even if the control plane refuses, and the missing cookie is named at the start', async () => {
+  const log = {};
+  const env = { WEBCONFERENCE_DEVICE_PASSES_FILE: tmpFile(), WEBCONFERENCE_ADMIN_EMAILS: ADMIN, WEBCONFERENCE_TUNNEL_ID: 't1', CT_PORTAL_SESSION_COOKIE: '' };
+  await withBridge(env, async (base) => {
+    const call = client(base);
+    const cookie = await signIn(call, OMA);
+    assert.equal((await call('/api/allowlist/remove', { as: OMA, body: { email: OMA } })).status, 403);
+    assert.equal(await mayAs(base, '/api/call', cookie), OMA);
+    assert.equal((await call('/api/allowlist/remove', { as: ADMIN, body: { email: ' Oma@x.com' } })).status, 502);
+    assert.equal(await mayAs(base, '/api/call', cookie), null);
+  }, { log });
+  assert.match(log.text, /CT_PORTAL_SESSION_COOKIE not set/);
+  await withBridge({ ...env, CT_PORTAL_SESSION_COOKIE: 'x' }, async () => {}, { log });
+  assert.doesNotMatch(log.text, /CT_PORTAL_SESSION_COOKIE not set/);
+});
+
 test('without the setting there are no passes', () => withBridge({}, async (base) => {
   const call = client(base);
   assert.equal((await call('/api/device/handover', { as: OMA, body: { challenge: hash('x') } })).status, 503);

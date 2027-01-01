@@ -73,7 +73,8 @@ function createSyncStore({ file }) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   let lost = false;
   const incomplete = [];
-  for (const name of fs.readdirSync(dir)) {
+  // also an account of which only the .bak is left
+  for (const name of new Set(fs.readdirSync(dir).map((n) => n.replace(/\.bak$/, '')))) {
     if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
     let damaged = false;
     const saved = loadJson(path.join(dir, name), (s) => isObject(s) && typeof s.email === 'string' && Array.isArray(s.messages), () => { damaged = true; });

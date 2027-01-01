@@ -126,14 +126,14 @@ const UPDATE_STATES = {
   ready: t('The new version is ready. Android may ask once whether to install it.'),
 };
 // Above the contacts and above the tiles; kid.css keeps it off the child's screen.
-function silentBanners() {
+function silentBanners(text, onTap) {
   return [contactsList, simpleTiles].map((place) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'silent-banner';
     b.hidden = true;
-    b.textContent = t('🔕 Calls do not ring. Please tap here.');
-    b.onclick = () => openAppSettings('notifications');
+    b.textContent = text;
+    b.onclick = onTap;
     place.before(b);
     return b;
   });
@@ -543,7 +543,10 @@ async function runDialer(identity, { verified = false } = {}) {
   // deliberately replaced, not one that failed on its own.
   let incomingSocket = null;
   let incomingSocketGeneration = 0;
+  let reconnectTimer = null;
   function connectIncomingSocket() {
+    clearTimeout(reconnectTimer);
+    incomingSocket?.close();
     if (presenceLostBanner) presenceLostBanner.hidden = true;
     const myGeneration = ++incomingSocketGeneration;
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -601,7 +604,7 @@ async function runDialer(identity, { verified = false } = {}) {
     const base = Math.min(1000 * 2 ** incomingSocketAttempt, 60000);
     const delay = Math.round(base / 2 + Math.random() * (base / 2));
     log(`presence socket closed (code ${code}); reconnecting in ~${Math.round(delay / 1000)}s (attempt ${incomingSocketAttempt})`);
-    setTimeout(connectIncomingSocket, delay);
+    reconnectTimer = setTimeout(connectIncomingSocket, delay);
   }
   connectIncomingSocket();
   // Live-reported: mobile screen lock (or the tab simply being backgrounded
@@ -617,7 +620,6 @@ async function runDialer(identity, { verified = false } = {}) {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || identityMismatchDetected) return;
     incomingSocketAttempt = 0;
-    incomingSocket?.close();
     connectIncomingSocket();
   });
   // CADS-webconference-demo#65: an in-page retry (just calling
@@ -761,7 +763,8 @@ async function runDialer(identity, { verified = false } = {}) {
   });
 
   noInternetBanner();
-  const silent = silentBanners();
+  const silent = silentBanners(t('🔕 Calls do not ring. Please tap here.'), () => openAppSettings('notifications'));
+  let outdated = [];
   connectFamilyApp({
     identity,
     api,
@@ -782,6 +785,8 @@ async function runDialer(identity, { verified = false } = {}) {
     onMissed: (calls) => calls.forEach((c) => missedCall(c.from, c.at)),
     onApp: ({ version, save, notify }) => {
       clearTimeout(oldApp);
+      oldApp = 0;
+      for (const b of outdated) b.hidden = true;
       setAppVersion(version);
       document.getElementById('app-update-btn').hidden = false;
       document.getElementById('app-download').hidden = true;
@@ -830,13 +835,15 @@ async function runDialer(identity, { verified = false } = {}) {
   // not https on this host in the phone's browser, which can download the new one (the server leads http to https).
   if (inFamilyApp) oldApp = setTimeout(async () => {
     const latest = await fetch('/app/latest.json').then((r) => r.json()).catch(() => null);
-    if (!/^[\w.-]+\.apk$/.test(latest?.file || '')) return;
+    if (!oldApp || !/^[\w.-]+\.apk$/.test(latest?.file || '')) return; // 0: it has told its version meanwhile
     document.getElementById('app-version').textContent = t('Familienruf, an older version');
     document.getElementById('app-update-state').textContent = t('Newest: {version}', { version: latest.versionName });
     document.getElementById('app-update-btn').hidden = true;
     const link = document.getElementById('app-download');
     link.href = `http://${location.host}/app/${latest.file}`;
     link.hidden = false;
+    outdated = silentBanners(t('⬇ Familienruf is out of date. Please tap here.'), () => link.click());
+    for (const b of outdated) b.hidden = false;
     document.getElementById('app-section').hidden = false;
   }, OLD_APP_MS);
   document.getElementById('app-update-btn').onclick = async () => {

@@ -1,12 +1,6 @@
-# Self-service variant: served through the workflow-maintainer portal account's
-# own free-tier tunnel (site-34a13a96.bunsenbrenner.org), not the operator-issued
-# webconference.bunsenbrenner.org hostname the base Caddyfile targets. While the
-# tunnel is in Gelb (see CADS-Tunnel docs/agent-onboarding.md "Certificate
-# status"), the edge terminates external TLS itself with a shared cert and
-# relays plain HTTP to the origin -- so this listens on plain :80, no `tls`
-# directive, until `ct-agent certificate` reaches Grün and this file gets
-# updated to serve its own fullchain.pem/privkey.pem on :443 like the base
-# Caddyfile does.
+# The supported variant, the one that runs live (compose.webconference-demo.selfservice.yml, start command there). The
+# tunnel's entry point ends TLS and passes plain HTTP on, so this listens on :80 and needs no certificate.
+#
 # Every request to the bridge goes through this: the header proves that it came from here (compose files,
 # WEBCONFERENCE_PROXY_SECRET). It replaces whatever a client sent; without the variable it is empty and the bridge does
 # not ask for it. {env.*} and not {$*}: read at run time, so no character of the value can break this file.
@@ -225,7 +219,7 @@
 		# real reverse_proxy calls to /ws/channel and /api/* later in this
 		# block, which still need Connection/Upgrade intact to actually
 		# perform the real WebSocket upgrade). Fixed the actual root cause
-		# here instead of only mitigating client-side (see app.js's
+		# here instead of only mitigating client-side (see dialer.js's
 		# MAX_INCOMING_SOCKET_ATTEMPTS/reload-on-Reconnect/poll-auto-rearm
 		# history for the earlier, now-largely-redundant mitigation layer --
 		# left in place as defense in depth, but this is what actually stops
@@ -233,6 +227,10 @@
 		reverse_proxy https://bunsenbrenner.org {
 			method GET
 			rewrite /gate/check
+			# a gate that hangs must not hold every request of every browser
+			transport http {
+				response_header_timeout 10s
+			}
 			# the original URI, so a host-bound gate can redeem ?ct_gate_code / ?ct_gate_logout (its 302 is not 2xx or 401,
 			# so Caddy copies it, with Set-Cookie, to the client)
 			header_up X-Forwarded-Uri {http.request.uri}
@@ -262,6 +260,9 @@
 		# independently of the one above.
 		forward_auth https://bunsenbrenner.org {
 			uri /gate/check
+			transport http {
+				response_header_timeout 10s
+			}
 			copy_headers X-Gate-Email
 			header_up -Connection
 			header_up -Upgrade
@@ -285,6 +286,9 @@
 			reverse_proxy https://bunsenbrenner.org {
 				method GET
 				rewrite /gate/check
+				transport http {
+					response_header_timeout 10s
+				}
 				header_up X-Forwarded-Uri {http.request.uri}
 				header_up -Connection
 				header_up -Upgrade

@@ -5,6 +5,8 @@
 // been hand-fixed (and only manually re-verified) across past issues.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { withBridge, ROOT } from './helpers/with-bridge.mjs';
 
@@ -56,6 +58,14 @@ test('admin routes: configured admin can act, non-admin cannot', async () => {
     const addAsNonAdmin = await postJson(base, '/api/allowlist/add', { email: 'x@y.com' }, { 'X-Gate-Email': 'nobody@x.com' });
     assert.equal(addAsNonAdmin.status, 403);
   });
+});
+
+test('access requests older than two weeks are gone after a start, without anybody asking', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-requests-'));
+  const file = path.join(dir, 'access-requests.json');
+  const day = 24 * 3600 * 1000;
+  fs.writeFileSync(file, JSON.stringify([{ email: 'alt@x.com', createdAt: Date.now() - 15 * day }, { email: 'neu@x.com', createdAt: Date.now() - 13 * day }]));
+  await withBridge({}, async () => assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).map((r) => r.email), ['neu@x.com']), { dir });
 });
 
 test('sync push/pull round-trips a row, and reassembles a chunked row', async () => {

@@ -60,17 +60,12 @@
  .eyebrow::before{content:"";width:1.4rem;height:1px;background:var(--accent2)}
 
  h1{font-size:clamp(1.6rem,3.4vw,2.15rem);line-height:1.2;margin:0 0 .7rem}
- .lede{font-size:.98rem;color:var(--muted2);max-width:38rem;margin:0 0 1.6rem}
 
  /* ---- setup screen ---- */
  .panel-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1.5rem}
  .setup-grid{display:grid;grid-template-columns:1.1fr .9fr;gap:1.5rem;align-items:start}
  @media (max-width:760px){.setup-grid{grid-template-columns:1fr}}
  .setup-grid h2{font-size:1.05rem;margin-bottom:.75rem}
- .step-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:.9rem}
- .step-list li{display:flex;gap:.75rem}
- .step-num{flex-shrink:0;width:1.5rem;height:1.5rem;border-radius:50%;background:var(--panel2);border:1px solid var(--line);
-  display:flex;align-items:center;justify-content:center;font-size:.75rem;font-family:var(--mono);color:var(--accent2)}
  pre.cmd{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:.7rem .85rem;font-size:.78rem;overflow-x:auto;margin:.5rem 0 0}
  .trust-strip{display:flex;flex-wrap:wrap;gap:1.1rem;margin:1.3rem 0 0;font-size:.8rem;color:var(--muted)}
  .trust-strip span{display:flex;align-items:center;gap:.45rem}
@@ -270,11 +265,6 @@
  .id-form input:focus{outline:none;border-color:var(--accent2)}
  .id-form button, a.btn, button.btn{font-family:inherit;background:var(--accent2);color:#08211d;border:none;border-radius:8px;padding:.6rem 1.1rem;font-size:.88rem;font-weight:600;cursor:pointer;white-space:nowrap}
  .id-form button:disabled{opacity:.5;cursor:not-allowed}
- .online-badge{display:flex;align-items:center;gap:.5rem;font-size:.88rem;color:var(--muted2);margin-bottom:1.2rem}
- .online-badge .dot{width:8px;height:8px;border-radius:50%;background:var(--accent2);box-shadow:0 0 0 3px rgba(95,184,171,.2)}
- .dialer-row{display:flex;gap:.6rem;max-width:26rem;margin-top:.5rem}
- .dialer-row input{flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:.6rem .8rem;font:inherit;font-size:.9rem}
- .dialer-row input:focus{outline:none;border-color:var(--accent2)}
  .call-note{margin-top:.9rem;font-size:.85rem;padding:.7rem .9rem;border-radius:8px;border:1px solid var(--line);background:var(--panel2);max-width:26rem}
  .call-note.warn{border-color:rgba(217,138,79,.4);color:var(--accent)}
  .call-note.info{color:var(--muted2)}
@@ -342,12 +332,6 @@
  .contacts-list li.contacts-empty:hover{background:transparent}
  .contact-avatar{flex-shrink:0;width:2.1rem;height:2.1rem;border-radius:50%;background:var(--panel2);border:1px solid var(--line);
   display:flex;align-items:center;justify-content:center;font-family:var(--serif);font-weight:600;font-size:.9rem;color:var(--accent2)}
- .contact-info{flex:1;min-width:0}
- .contact-email{font-size:.87rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- .contact-status{font-size:.74rem;font-family:var(--mono);color:var(--muted);display:flex;align-items:center;gap:.35rem}
- .contact-status .dot{width:6px;height:6px;border-radius:50%;background:var(--muted)}
- .contacts-list li[data-online="1"] .contact-status .dot{background:var(--accent2);box-shadow:0 0 0 2px rgba(95,184,171,.2)}
- .contacts-list li[data-online="1"] .contact-status{color:var(--accent2)}
 
  details.manage-access{margin-top:1rem;font-size:.85rem;color:var(--muted);max-width:26rem}
  details.manage-access summary{cursor:pointer;color:var(--muted2)}
@@ -500,7 +484,6 @@
  #msg-compose-form #msg-attach-btn{background:none;color:var(--accent2);font-size:1.6rem}
  #msg-compose-form[hidden]{display:none}
  #msg-compose-form .msg-start-call-btn{width:3rem;height:3rem;flex-shrink:0;padding:0;font-size:1.05rem;aspect-ratio:1;border-radius:50%}
- .chat-msg .pending-mark{font-size:.7rem;margin-left:.35rem}
 
  @media (max-width:859px){
   #messenger-shell[data-conversation-open="1"] .msg-list-pane{display:none}
@@ -674,7 +657,7 @@
     </div>
     <!-- Live-requested: a large-button call screen for kids/grandparents --
          pin contacts for it via the 📍/📌 button on each contact row below.
-         See dialer.js's renderSimpleScreen/enterSimpleMode. -->
+         See contacts.js's renderSimpleScreen, dialer.js's enterSimpleMode. -->
     <button type="button" id="simple-mode-enter-btn" class="msg-start-call-btn" style="width:100%;margin:.4rem 0">
       👵 Simple view (large buttons)
     </button>
@@ -932,7 +915,7 @@
 <!-- ============ SIMPLE MODE (large-button call screen for kids/grandparents) ============
      Live-requested: pin a contact via the 📍/📌 button on its row in the normal contacts
      list (renderContacts in contacts.js) -- those pinned contacts show up here as large
-     tiles. Dialing reuses the EXACT SAME #dial-form the normal dialer uses (dialer.js's
+     tiles. Dialing reuses the EXACT SAME #dial-form the normal dialer uses (contacts.js's
      renderSimpleScreen sets #dial-email then calls dialForm.requestSubmit(), same as the
      contacts list's own 📞 button) -- zero duplicated call-setup logic, same ringing/
      accept flow, same error handling. -->

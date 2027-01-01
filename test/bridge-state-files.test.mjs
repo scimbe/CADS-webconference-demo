@@ -39,6 +39,41 @@ test('a damaged file is kept aside and the previous version used', () => {
   assert.deepEqual(loadJson(file, isObject), { v: 3 });
 });
 
+test('a good .bak is used even if it cannot be copied back, and if the file itself is gone', (t) => {
+  const file = path.join(tmp(), 'x.json');
+  let damage = 0;
+  const load = () => loadJson(file, isObject, () => { damage++; });
+  const said = t.mock.method(console, 'error', () => {});
+  assert.equal(load(), undefined);
+  assert.deepEqual([damage, said.mock.callCount()], [0, 0]); // a first start is no damage
+  saveJson(file, { v: 1 });
+  saveJson(file, { v: 2 });
+
+  fs.writeFileSync(file, 'kaputt');
+  const copy = t.mock.method(fs, 'copyFileSync', () => { throw Object.assign(new Error('no space left'), { code: 'ENOSPC' }); });
+  assert.deepEqual(load(), { v: 1 });
+  assert.equal(damage, 1);
+  assert.equal(fs.existsSync(file), false);
+  copy.mock.restore();
+
+  // the next start
+  said.mock.resetCalls();
+  assert.deepEqual(load(), { v: 1 });
+  assert.equal(damage, 2);
+  assert.ok(said.mock.callCount() > 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1 });
+});
+
+test('an account of which only the .bak is left keeps its history', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'sync-store.json.d'));
+  fs.writeFileSync(`${fileFor(dir, 'oma@x.com')}.bak`, JSON.stringify({ email: 'oma@x.com', store: 'before', ...account([row(1)]) }));
+  const store = createSyncStore({ file: path.join(dir, 'sync-store.json') });
+  assert.equal(store.get('oma@x.com').messages.length, 1);
+  assert.notEqual(store.get('oma@x.com').store, 'before'); // its devices compare everything once
+  store.flush();
+});
+
 test('a locked device stays locked when the pass file is damaged afterwards', () => {
   const file = path.join(tmp(), 'passes.json');
   const passes = createDevicePasses({ file });

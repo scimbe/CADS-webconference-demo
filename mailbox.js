@@ -9,6 +9,7 @@ import * as wasm from './pkg/ct_agent_wasm.js';
 import { ensureWasmInit } from './identity.js';
 import { isValidSeq, splitMark, GROUP_MARK } from './chatStore.js';
 import { log } from './ui-dom.js';
+import { timeLimit } from './call-transport-shared.js';
 import { sign, signer, met } from './peer-keys.js';
 
 const PART = 512 * 1024; // PART_BYTES in bridge/mailbox.js minus the GCM tag
@@ -32,9 +33,10 @@ const partRules = (n, parts) => {
 };
 
 async function request(path, options) {
+  const ms = /^(part|read)\?/.test(path) ? 300000 : 45000; // half a megabyte takes long on a bad line
   for (let i = 1; ; i++) {
     try {
-      const r = await fetch(`/api/mailbox/${path}`, options);
+      const r = await fetch(`/api/mailbox/${path}`, { ...options, signal: timeLimit(ms) });
       if (r.ok) return r;
       const error = new Error((await r.json().catch(() => ({}))).error || `http ${r.status}`);
       // 408: the part did not get through a slow line in time. The bridge accepts it again.

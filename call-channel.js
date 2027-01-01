@@ -60,7 +60,7 @@ import {
   setStatus, routeWebrtc, connectingBanner, connectingBannerText, hideConnecting, addChatMessage, chatForm, chatInput, chatSend,
   remoteVideo, remoteEmpty, localVideo, localEmpty, btnSwitchCamera, log, setIceState,
 } from './ui-dom.js';
-import { createAckWaiter, flushOutbox } from './chat-glue.js';
+import { createAckWaiter, flushOutbox, chatLine } from './chat-glue.js';
 import { isValidSeq } from './chatStore.js';
 import { concatBytes } from './identity.js';
 import { getLocalMedia } from './camera.js';
@@ -114,11 +114,11 @@ async function runChannelMediaCall(byteStream, noiseTransport, isCaller, chatSto
   hideConnecting();
 
   if (chatStore && peerEmail) {
-    chatStore.history(peerEmail).then((history) => {
-      for (const m of history) addChatMessage(m.text, m.from);
+    if (!opts.historyShown) chatStore.history(peerEmail).then((history) => {
+      for (const m of history) addChatMessage(chatLine(m), m.from);
     });
     chatStore.onMessage((msg) => {
-      if (msg.peerEmail === peerEmail.toLowerCase()) addChatMessage(msg.text, msg.from);
+      if (msg.peerEmail === peerEmail.toLowerCase()) addChatMessage(chatLine(msg), msg.from);
     });
   }
 

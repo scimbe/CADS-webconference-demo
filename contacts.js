@@ -30,6 +30,7 @@ import { listedGroups, shownGroups, authorShown, isMuted, rulesForApp } from './
 import { isGroup } from './chatStore.js';
 import { showGroupActions, authorName } from './group-ui.js';
 import { missedAt } from './missed-calls.js';
+import { timeLimit } from './call-transport-shared.js';
 import { t } from './texts.js';
 
 function setCallNote(kind, text) {
@@ -174,14 +175,16 @@ function pollEvery(fn, baseMs, { always = false } = {}) {
 // `_status` set so a caller can distinguish "the bridge said no" from "the
 // bridge is unreachable" without re-deriving it from response shape.
 async function api(path, opts) {
+  const signal = timeLimit(path.startsWith('/sync/') ? 300000 : 45000); // the bridge itself may need 40 s for /attest
   try {
     const resp = await fetch(`/api${path}`, {
       method: opts?.body ? 'POST' : 'GET',
       headers: opts?.body ? { 'content-type': 'application/json' } : undefined,
       body: opts?.body ? JSON.stringify(opts.body) : undefined,
+      signal,
     });
     bridgeAnswers = true;
-    const body = await resp.json().catch(() => ({}));
+    const body = await resp.json().catch((e) => { if (signal?.aborted) throw e; return {}; });
     if (!resp.ok) {
       if (!body.error) body.error = `http ${resp.status}`;
       body._status = resp.status;
@@ -388,7 +391,7 @@ function nameMapFor(email) {
 }
 let myContacts = null;
 // Live-requested: which of myContacts show up as large tiles in simple mode
-// (see dialer.js's renderSimpleScreen) -- same localSetFor('<kind>', email)
+// (see renderSimpleScreen) -- same localSetFor('<kind>', email)
 // storage mechanism myContacts itself already uses (add/remove/has/all,
 // tombstone-based merge), just a different `kind` string, no new storage
 // code needed. Instantiated alongside myContacts in runDialer.

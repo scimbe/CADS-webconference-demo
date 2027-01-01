@@ -39,7 +39,7 @@ const { mediaFallbackDecision } = require('./media-fallback.js');
 const { createPush } = require('./push.js');
 const { createDevicePasses } = require('./device-passes.js');
 const { createMailbox, PART_BYTES } = require('./mailbox.js');
-const { createReports } = require('./reports.js');
+const { createReports, who } = require('./reports.js');
 const { loadJson, saveJson, isObject, writesFailing } = require('./state-file.js');
 const { createSyncStore, mergeEntries, compactRow } = require('./sync-store.js');
 
@@ -179,6 +179,10 @@ if (ADMIN_EMAILS.size === 0) {
   console.warn('bridge: WEBCONFERENCE_ADMIN_EMAILS not set -- nobody can admit or remove people (/api/access-requests, /api/allowlist answer 503)');
 }
 
+if (TUNNEL_ID && ADMIN_EMAILS.size && !readSecret('CT_PORTAL_SESSION_COOKIE')) {
+  console.warn('bridge: CT_PORTAL_SESSION_COOKIE not set -- admitting and removing people will fail here, use the portal');
+}
+
 if (!OPERATOR_KEY || !/^[0-9a-f]{64}$/i.test(OPERATOR_KEY)) {
   console.error('bridge: CT_CHANNEL_OPERATOR_KEY (64-hex) is required');
   process.exit(1);
@@ -204,6 +208,7 @@ const contactRequests = new Map();
 // pending request -- the in-memory Map stays the runtime source of truth
 // (every read goes through it), the file is only a load-on-boot /
 // write-through backup. The admins' phones can be told, see notifyAdmins.
+const accessRequests = new Map();
 // A state file whose directory the process cannot write to used to fail only as a log line on every later
 // persist, so access requests and the sync store silently stopped surviving a restart (seen after the bridge
 // image started running as the unprivileged `node` user against an existing, root-owned volume). Check at start
@@ -223,7 +228,6 @@ function assertStateDirWritable(file, what) {
     process.exit(1);
   }
 }
-const accessRequests = new Map();
 const ACCESS_REQUESTS_FILE = process.env.WEBCONFERENCE_ACCESS_REQUESTS_FILE || './access-requests.json';
 assertStateDirWritable(ACCESS_REQUESTS_FILE, 'access requests');
 for (const entry of loadJson(ACCESS_REQUESTS_FILE, Array.isArray) || []) {
@@ -252,6 +256,8 @@ function pruneAccessRequests() {
   for (const [key, r] of accessRequests) if (Date.now() - r.createdAt > ACCESS_REQUEST_STALE_MS) accessRequests.delete(key);
   if (accessRequests.size !== before) persistAccessRequests();
 }
+pruneAccessRequests();
+setInterval(pruneAccessRequests, 3600 * 1000).unref();
 
 // CADS-webconference-demo#87/#88: cross-device sync store. email (lowercased)
 // -> { nextRevision, messages: [...], contacts: {entries}, blocked: {entries} }.
@@ -262,7 +268,7 @@ function pruneAccessRequests() {
 // row), forwarded here opaquely for another of the SAME identity's devices
 // to pull and decrypt with the key only that identity holds (never this
 // bridge). `contacts`/`blocked` are the tombstone-aware {present, ts} entry
-// maps app.js's localSetFor already builds -- merged here with the exact
+// maps contacts.js's localSetFor already builds -- merged here with the exact
 // same last-write-wins-by-ts rule as the client's own merge(), so the
 // server converges to the same state any two directly-syncing clients
 // would reach. `messages` uses one MONOTONIC REVISION COUNTER per identity
@@ -303,6 +309,7 @@ const push = createPush({
   serviceAccount: readSecret('WEBCONFERENCE_FCM_SERVICE_ACCOUNT'),
   file: PUSH_DEVICES_FILE,
   apiBase: process.env.WEBCONFERENCE_FCM_API_BASE,
+  passValid: (id) => !devicePasses.enabled || devicePasses.list().some((p) => p.id === id),
 });
 if (push.enabled) assertStateDirWritable(PUSH_DEVICES_FILE, 'push devices');
 // Keep the family app signed in after one real login -- see device-passes.js. Off without the variable, which only the
@@ -323,7 +330,10 @@ if (mailbox.enabled) {
 const REPORTS_FILE = process.env.WEBCONFERENCE_REPORTS_FILE || '';
 if (REPORTS_FILE) assertStateDirWritable(REPORTS_FILE, 'error reports');
 const reports = createReports({ file: REPORTS_FILE });
-if (reports.enabled) { reports.sweep(); setInterval(() => reports.sweep(), 24 * 3600 * 1000).unref(); }
+function sweepReports() {
+  try { reports.sweep(); } catch (e) { console.error(`bridge: could not clean up the error reports: ${e.message}`); }
+}
+if (reports.enabled) { sweepReports(); setInterval(sweepReports, 24 * 3600 * 1000).unref(); }
 const MAIL_PUSH_TTL_S = 3 * 24 * 3600;
 // Tells an open client, and wakes the family app on every device that is registered with one of the recipient's keys.
 // tag: names the group to the recipient's app and to nobody else. quiet: nothing to show, a group was changed.
@@ -361,8 +371,7 @@ function revokeDevicePasses(match, { lost = false } = {}) {
       if (!match(pass)) return false;
       locked.push(pass);
       push.dropPass(pass.id);
-      const socket = wsClients.get(pass.email);
-      if (socket?.devicePassId === pass.id) socket.destroy();
+      for (const socket of wsClients.get(pass.email) || []) if (socket.devicePassId === pass.id) socket.destroy();
       return true;
     });
   } catch (e) {
@@ -588,8 +597,23 @@ const incomingByEmail = new Map();
 // never connects, drops, or this code has a bug, the callee still gets the
 // call within one poll interval, just not instantly.
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-// email -> raw net.Socket already upgraded to a WebSocket connection
+// email -> Set of raw net.Sockets already upgraded to a WebSocket connection, one per open page, the newest last
 const wsClients = new Map();
+// Pages from before 2027 can leave replaced sockets behind that still answer pings.
+const WS_MAX_PER_EMAIL = 10;
+function wsAdd(email, socket) {
+  if (!wsClients.has(email)) wsClients.set(email, new Set());
+  const sockets = wsClients.get(email).add(socket);
+  for (const oldest of sockets) {
+    if (sockets.size <= WS_MAX_PER_EMAIL) break;
+    sockets.delete(oldest);
+    oldest.destroy();
+  }
+}
+function wsDrop(email, socket) {
+  const sockets = wsClients.get(email);
+  if (sockets?.delete(socket) && !sockets.size) wsClients.delete(email);
+}
 
 function wsAcceptKey(clientKey) {
   return crypto.createHash('sha1').update(clientKey + WS_MAGIC).digest('base64');
@@ -615,9 +639,19 @@ function wsFrame(obj) {
   return Buffer.concat([header, payload]);
 }
 
-function wsPush(email, obj) {
-  const socket = wsClients.get(email);
-  if (!socket || socket.destroyed) return false;
+// To every open page of the account. newestOnly: for what a client takes on without asking, or two would do it at once.
+// -> whether any took it
+function wsPush(email, obj, { newestOnly = false } = {}) {
+  let taken = false;
+  for (const socket of [...(wsClients.get(email) || [])].reverse()) {
+    if (!wsWrite(email, socket, obj)) continue;
+    taken = true;
+    if (newestOnly) break;
+  }
+  return taken;
+}
+function wsWrite(email, socket, obj) {
+  if (socket.destroyed) return false;
   try {
     // CADS-webconference-demo#12 (finding 5): socket.write()'s return value
     // (false = the kernel send buffer is full, data is queued in userspace
@@ -629,7 +663,7 @@ function wsPush(email, obj) {
     // signal: a client repeatedly failing to drain is either gone or badly
     // stalled, worth logging so it's visible rather than silently growing.
     const drained = socket.write(wsFrame(obj));
-    if (!drained) console.warn(`bridge: wsPush to ${email} did not drain immediately (client reading slowly or stalled)`);
+    if (!drained) console.warn(`bridge: wsPush to ${who(email)} did not drain immediately (client reading slowly or stalled)`);
     return true;
   } catch (_) {
     return false;
@@ -711,20 +745,22 @@ function wsAttachReader(socket, onClose) {
     }
   };
   socket.on('data', onData);
+  // gone without a close frame: Node keeps the other direction open, and the newest page would look alive until the next pings
+  socket.on('end', () => { onClose(); socket.destroy(); });
   socket.on('close', onClose);
   socket.on('error', onClose);
 }
 function wsHeartbeatSweep() {
   const now = Date.now();
-  for (const [email, socket] of wsClients) {
+  for (const [email, sockets] of wsClients) for (const socket of sockets) {
     if (socket.destroyed) {
-      wsClients.delete(email);
+      wsDrop(email, socket);
       continue;
     }
     if (now - socket._wsLastPong > WS_PONG_TIMEOUT_MS) {
-      console.warn(`bridge: WS client ${email} missed ${WS_PONG_TIMEOUT_MS / WS_PING_INTERVAL_MS} pongs -- treating as dead, closing`);
+      console.log(`bridge: WS client ${who(email)} missed ${WS_PONG_TIMEOUT_MS / WS_PING_INTERVAL_MS} pongs -- treating as dead, closing`);
       try { socket.destroy(); } catch (_) {}
-      wsClients.delete(email);
+      wsDrop(email, socket);
       continue;
     }
     try { socket.write(wsPingFrame()); } catch (_) {}
@@ -734,7 +770,7 @@ setInterval(wsHeartbeatSweep, WS_PING_INTERVAL_MS).unref();
 
 // CADS-webconference-demo#81: this used to consult ONLY the directory
 // entry's lastSeen, which is refreshed exclusively by the client's HTTP
-// /api/heartbeat poll (app.js's pollEvery, 15s base cadence) -- a signal
+// /api/heartbeat poll (contacts.js's pollEvery, 15s base cadence) -- a signal
 // that background-tab browser timer throttling degrades well past
 // PRESENCE_TTL_MS (desktop Chrome slows setTimeout recursion to ~1/min
 // after ~5min backgrounded; mobile browsers routinely freeze it outright).
@@ -744,14 +780,13 @@ setInterval(wsHeartbeatSweep, WS_PING_INTERVAL_MS).unref();
 // (wsHeartbeatSweep, WS_PING_INTERVAL_MS/WS_PONG_TIMEOUT_MS above) -- a
 // signal NOT subject to JS-timer throttling, since the ping/pong itself is
 // server-initiated and network-level, not a client setTimeout loop. Now
-// treats a socket that's still in wsClients (not yet swept for a stale
-// pong) as online too -- strictly additive: never makes an actually-dead
+// treats an account with a socket still in wsClients (not yet swept for a
+// stale pong) as online too -- strictly additive: never makes an actually-dead
 // client look online (wsHeartbeatSweep already removes those), only
 // recognizes a genuinely-alive one the HTTP heartbeat alone was blind to.
 function isOnline(entry, email) {
   if (entry && Date.now() - entry.lastSeen < PRESENCE_TTL_MS) return true;
-  const sock = email && wsClients.get(email);
-  return !!sock && !sock.destroyed && Date.now() - sock._wsLastPong < WS_PONG_TIMEOUT_MS;
+  return [...(wsClients.get(email) || [])].some((s) => !s.destroyed && Date.now() - s._wsLastPong < WS_PONG_TIMEOUT_MS);
 }
 
 const CALL_GRANT_TTL_SECS = 4 * 3600; // a reconnect joins with the call's first grant, so it has to outlast long calls
@@ -1107,8 +1142,8 @@ function sweepExpired() {
   // this just catches anything that ever slips past that for another
   // reason (e.g. the 'close'/'error' handlers in wsAttachReader, which
   // already delete their own entry via onClose -- true belt-and-suspenders).
-  for (const [email, socket] of wsClients) {
-    if (socket.destroyed) wsClients.delete(email);
+  for (const [email, sockets] of wsClients) for (const socket of sockets) {
+    if (socket.destroyed) wsDrop(email, socket);
   }
 }
 setInterval(sweepExpired, 10_000).unref();
@@ -1488,7 +1523,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/device/list') {
       const verified = gateVerifiedEmail(req);
       if (!verified) return json(res, 401, { error: 'login required' });
-      return json(res, 200, { devices: devicePasses.list().filter((p) => p.email === verified || ADMIN_EMAILS.has(verified)) });
+      return json(res, 200, { devices: devicePasses.list().filter((p) => p.email === verified || ADMIN_EMAILS.has(verified)).map((p) => ({ ...p, app: push.appOf(p.id) })) });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/device/revoke') {
@@ -1724,7 +1759,7 @@ const server = http.createServer(async (req, res) => {
     // this used to return the FULL directory (every email that has ever
     // registered here, anywhere), regardless of who asked -- a real PII leak
     // (email enumeration) and a presence oracle (who's online right now) for
-    // anyone who could reach this endpoint at all. app.js's refreshContacts()
+    // anyone who could reach this endpoint at all. contacts.js's refreshContacts()
     // already only ever used this to annotate presence for myContacts.all()
     // -- it never needed anyone else's entries -- so scoping the response to
     // an explicit, caller-supplied list changes no real behavior, just closes
@@ -1855,10 +1890,12 @@ const server = http.createServer(async (req, res) => {
       // callerEmail body field, letting any gate-admitted non-admin spoof
       // it to a real admin's address and revoke anyone's access.
       if (!requireAdmin(req, res)) return;
+      // The devices first: they must not stay open because the control plane does not answer.
+      const gone = String(email).trim().toLowerCase();
+      const locked = revokeDevicePasses((p) => p.email === gone, { lost: true });
       const err = await allowlistRemove(email);
       if (err) return json(res, 502, err);
-      const gone = String(email).trim().toLowerCase();
-      if (!revokeDevicePasses((p) => p.email === gone, { lost: true })) return json(res, 500, { error: 'login removed, but locking the account\'s devices could not be saved' });
+      if (!locked) return json(res, 500, { error: 'login removed, but locking the account\'s devices could not be saved' });
       return json(res, 200, { ok: true });
     }
 
@@ -2045,9 +2082,10 @@ const server = http.createServer(async (req, res) => {
       // woken phone comes online, which is exactly when that phone looks up the call it was woken for.
       const ringing = pendingCalls.get(incomingByEmail.get(to));
       if (call.kind === 'call' || ringing?.kind !== 'call' || ringing.status.state !== 'ringing') incomingByEmail.set(to, call.channel);
-      // Push immediately if the callee has a live WS connection -- falls back
+      // Push immediately if the callee has live WS connections -- falls back
       // to their own /api/incoming poll (still running regardless) if not.
-      wsPush(to, { type: 'incoming', channel: call.channel, fromEmail: call.callerEmail, grant: call.grantForCallee, ws: WS_URL, transport: call.transport, kind: call.kind });
+      wsPush(to, { type: 'incoming', channel: call.channel, fromEmail: call.callerEmail, grant: call.grantForCallee, ws: WS_URL, transport: call.transport, kind: call.kind },
+        { newestOnly: call.kind === 'chat-delivery' });
       if (call.kind === 'call') {
         // Also when the callee counts as online: a phone that was just locked still does for up to a minute.
         const woken = push.send(to, calleeHolderPub, { type: 'call', callId: call.callId, channel: call.channel, from }, PUSH_CALL_TTL_S,
@@ -2460,11 +2498,11 @@ server.on('upgrade', (req, socket, head) => {
     // app-level rejection (zero log lines here across the reproduction
     // window) rather than staying an open question about whether the fix
     // in bf8f424 was actually complete.
-    console.warn(`bridge: WS upgrade rejected -- pathname=${url.pathname} email=${email || '(empty)'} hasKey=${!!key}`);
+    console.warn(`bridge: WS upgrade rejected -- pathname=${url.pathname} email=${email ? who(email) : '(empty)'} hasKey=${!!key}`);
     socket.destroy();
     return;
   }
-  // CADS-webconference-demo#9: first-connector-wins with no auth at all --
+  // CADS-webconference-demo#9: without this check
   // an attacker connecting as the victim's email received the victim's own
   // incoming-call grant over this socket (wsPush in /api/call). Same
   // gate-verified-header check as every other identity-sensitive endpoint;
@@ -2473,7 +2511,8 @@ server.on('upgrade', (req, socket, head) => {
   // X-Gate-Email should be present under the same conditions it is
   // anywhere else.
   if (!identityAllowed(req, rawEmail)) {
-    console.warn(`bridge: WS upgrade rejected -- identityAllowed false for claimed=${rawEmail} verified=${gateVerifiedEmail(req)}`);
+    const verified = gateVerifiedEmail(req);
+    console.warn(`bridge: WS upgrade rejected -- identityAllowed false for claimed=${who(email)} verified=${verified ? who(verified) : '(none)'}`);
     socket.destroy();
     return;
   }
@@ -2484,10 +2523,8 @@ server.on('upgrade', (req, socket, head) => {
       `Sec-WebSocket-Accept: ${wsAcceptKey(key)}\r\n\r\n`
   );
   socket.devicePassId = devicePasses.of(req)?.id;
-  wsClients.set(email, socket);
-  wsAttachReader(socket, () => {
-    if (wsClients.get(email) === socket) wsClients.delete(email);
-  });
+  wsAttachReader(socket, () => wsDrop(email, socket));
+  wsAdd(email, socket);
   } catch (e) {
     console.error('bridge: unhandled error on WS upgrade:', e);
     try { socket.destroy(); } catch (_) {}

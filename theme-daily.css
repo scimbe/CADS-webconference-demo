@@ -56,7 +56,7 @@ html[data-look="daily"] .trust-strip .dot,html[data-look="daily"] .brand .flame,
 html[data-look="daily"] input:not([type="checkbox"]):not([type="radio"]),
 html[data-look="daily"] textarea{background:#fff;color:var(--ink);border:2px solid var(--ink);border-radius:6px}
 html[data-look="daily"] .id-form button,html[data-look="daily"] a.btn,html[data-look="daily"] button.btn,
-html[data-look="daily"] .chat-form button,html[data-look="daily"] .access-form button,html[data-look="daily"] .dialer-row button,
+html[data-look="daily"] .chat-form button,html[data-look="daily"] .access-form button,
 html[data-look="daily"] #id-verify-retry,html[data-look="daily"] button.accept{
   background:var(--ink);color:var(--d-btn);border:3px solid var(--ink);border-radius:6px;
   font-family:var(--serif);font-weight:400;text-transform:uppercase;letter-spacing:.6px;

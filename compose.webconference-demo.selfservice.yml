@@ -1,19 +1,7 @@
-# Self-service variant: deploys webconference-demo on the workflow-maintainer
-# portal account's own free-tier tunnel (site-34a13a96.bunsenbrenner.org)
-# instead of the operator-issued webconference.bunsenbrenner.org hostname the
-# base compose.webconference-demo.yml targets. Differences from the base file:
-#   - origin serves plain HTTP on :80 (Caddyfile.selfservice), no cert volume --
-#     the tunnel is in Gelb, so the edge terminates TLS with a shared cert and
-#     relays plaintext here (docs/agent-onboarding.md "Certificate status").
-#     Once `ct-agent certificate` reaches Grün, switch back to the base
-#     Caddyfile + a cert volume and reissue on :443.
-#   - no external `plane` docker network: this account's tunnel connects out to
-#     the public bunsenbrenner.org:4433 edge over the network, the same shape
-#     already proven by flappy-demo/cookbook-demo's own compose files, not by
-#     joining the local ct-selfhost_default network.
-#
-#   ./build-wasm.sh
+# The supported variant, the one that runs live. The tunnel's entry point ends TLS and passes plain HTTP on to Caddy, which
+# listens on :80 (Caddyfile.selfservice). The values come from .env.selfservice, see README.md "Self-hosting".
 #   docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d
+# An update leaves the agent alone and builds two things first: README.md "Updating a running deployment".
 # For every service: no way to gain rights after the start, only the capabilities listed per service, and logs that
 # cannot fill the disk (a full disk also stops the bridge from saving its state).
 x-hardening: &hardening
@@ -74,8 +62,10 @@ services:
     <<: *hardening
     # Far above normal use; it only keeps a runaway bridge from taking the whole host down. Node sizes its heap by it.
     mem_limit: 2g
+    # The key file for the grant helper goes here: in memory it does not outlive a crash and needs no room on the disk.
+    tmpfs: ["/tmp:size=16m,mode=1777"]
     # 503 when the state can no longer be saved (bridge/server.js). Docker does not restart an unhealthy container:
-    # scripts/check-host.sh is what tells somebody.
+    # scripts/check-host.sh tells somebody, and restarts a bridge that does not answer at all.
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8791/healthz').then((r) => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
       interval: 30s
@@ -221,12 +211,7 @@ services:
       context: .
       dockerfile: Agent.Dockerfile
       args:
-        # CADS-webconference-demo#29: must match build-wasm.sh/Agent.Dockerfile/
-        # compose.webconference-demo.yml's own defaults -- see build-wasm.sh's
-        # comment. Bumped 2026-08-13 (v0.4.8, ADMISSION_EXCHANGE_TIMEOUT 15s -> 45s
-        # -- the actual root cause of the CADS-flappy-demo admission-stall saga) --
-        # see Agent.Dockerfile's comment for the full story; all four sync
-        # locations updated together.
+        # The release in Agent.Dockerfile. All ct-agent pins move together, through scripts/bump-ct-agent.sh.
         - CT_AGENT_REF=${CT_AGENT_REF:-09ac2eefb9500ee0122d7afb7ff7321bd8b4c3a6}
     environment:
       - CT_AGENT_MODE=browser

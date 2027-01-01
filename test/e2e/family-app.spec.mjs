@@ -245,6 +245,38 @@ test('an older app, which does not say its version, gets a download link for the
   });
 });
 
+test('an app too old to say its version: one tap above the contacts or the tiles leads to the new one', async ({ page }) => {
+  await withFamilyApp(page, async ({ url }) => {
+    await page.route('**/app/latest.json', (r) => r.fulfill({ json: { versionCode: 11, versionName: '0.6.3', file: 'Familienruf-0.6.3.apk' } }));
+    await page.addInitScript(() => document.addEventListener('click', (ev) => { // where the tap leads, without going there
+      const link = ev.target.closest('a[href$=".apk"]');
+      if (link) { ev.preventDefault(); window.wanted = link.href; }
+    }));
+    await setUpDevice(page, url);
+    const banner = (place) => page.locator(`${place} .silent-banner`, { hasText: 'out of date' });
+    const leads = async (place) => {
+      await banner(place).click({ timeout: 10000 });
+      expect(await page.evaluate(() => { const to = window.wanted; window.wanted = null; return to; })).toMatch(/^http:\/\/.*\/app\/Familienruf-0\.6\.3\.apk$/);
+    };
+    await leads('.msg-list-pane');
+    await store(page, simpleView);
+    await page.reload();
+    await leads('#simple-screen');
+    await page.evaluate(() => document.documentElement.classList.add('kid'));
+    await expect(banner('#simple-screen')).toBeHidden();
+    await page.evaluate(() => document.documentElement.classList.remove('kid'));
+    await expect(banner('#simple-screen')).toBeVisible();
+    await message(page, { type: 'app', version: '0.8.0', notify: true }); // it only was slow
+    await expect(banner('#simple-screen')).toBeHidden();
+
+    await page.reload();
+    await expect(mamaTile(page)).toBeVisible();
+    await message(page, { type: 'app', version: '0.8.0', notify: true });
+    await page.waitForTimeout(5000);
+    await expect(banner('')).toHaveCount(0);
+  });
+});
+
 test('a call that was cut off is reported at the next start, without names', async ({ page }) => {
   await withFamilyApp(page, async ({ url }) => {
     await setUpDevice(page, url);
@@ -509,6 +541,86 @@ test('answered in the app while the page rests: it connects, also if the first q
     await page.clock.resume().catch(() => {});
     await joined;
     expect(failed).toBeGreaterThan(1);
+  });
+});
+
+test('the registration for pushes is tried again until it works, but not after a no or after signing out', async ({ page }) => {
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url }) => {
+    const tried = [];
+    let answers = [503, 200];
+    await page.route('**/api/push/register', (r) => {
+      tried.push(r.request().postDataJSON().token);
+      const status = answers.shift() ?? 200;
+      return r.fulfill({ status, json: status === 200 ? { ok: true } : { error: 'no' } });
+    });
+    await page.route('**/api/device/sign-out', (r) => r.fulfill({ json: { ok: true } }));
+    const works = () => page.evaluate(async () => (await import('/native-app.js')).wakesByPush());
+    const device = async (token, ...next) => {
+      tried.length = 0;
+      answers = next;
+      await message(page, { type: 'device', token, key: 'x' });
+      await expect.poll(() => tried.length).toBe(1);
+    };
+    await setUpDevice(page, url);
+    await expect.poll(() => tried.length).toBe(1);
+    expect(await works()).toBe(false);
+    await page.clock.runFor(16_000);
+    await expect.poll(works).toBe(true);
+    await page.clock.runFor(400_000);
+    expect(tried).toHaveLength(2);
+
+    await device('device-token-of-grandma-0001', 503, 200); // the same one again: it still works meanwhile
+    expect(await works()).toBe(true);
+    await page.clock.runFor(16_000);
+    await expect.poll(() => tried.length).toBe(2);
+
+    await device('token-2', 503); // a newer one takes the place of the waiting one
+    expect(await works()).toBe(false);
+    await device('token-3', 200);
+    await expect.poll(works).toBe(true);
+    await page.clock.runFor(400_000);
+    expect(tried).toEqual(['token-3']);
+
+    await device('token-4', 403);
+    await page.clock.runFor(400_000);
+    expect(tried).toHaveLength(1);
+    expect(await works()).toBe(false);
+
+    await device('token-5', 503);
+    await page.evaluate(async (e) => { const n = await import('/native-app.js'), { api } = await import('/contacts.js'); await n.signOutFamilyApp(e, api); }, OMA);
+    await page.clock.runFor(400_000);
+    expect(tried).toEqual(['token-5']);
+  });
+});
+
+test('going away and coming back, also while a new connection is due, leaves one socket', async ({ page }) => {
+  await page.clock.install();
+  await withFamilyApp(page, async ({ url }) => {
+    const open = new Set();
+    let refuse = false;
+    await page.routeWebSocket(/\/api\/ws/, (ws) => {
+      if (refuse) { ws.close(); return; }
+      open.add(ws);
+      ws.onClose(() => { open.delete(ws); ws.close(); });
+    });
+    await setUpDevice(page, url);
+    await expect.poll(() => open.size).toBe(1);
+    const attempts = () => page.evaluate(() => (document.getElementById('log').textContent.match(/presence socket closed/g) || []).length);
+    for (let i = 0; i < 3; i++) {
+      refuse = true;
+      const before = await attempts();
+      for (const ws of open) ws.close();
+      open.clear();
+      await expect.poll(attempts).toBeGreaterThan(before); // the next try is waiting
+      refuse = false;
+      await look(page, true);
+      await look(page, false);
+      await expect.poll(() => open.size).toBe(1);
+      await page.clock.runFor(5000);
+      await page.waitForTimeout(200);
+      expect(open.size).toBe(1);
+    }
   });
 });
 
@@ -1085,6 +1197,45 @@ test.describe('simple view', () => {
       await expect(page.locator('#simple-screen')).toBeVisible();
       await expect(page.locator('#messenger-shell')).toBeHidden();
       await expect(mamaTile(page)).toBeVisible({ timeout: 9000 });
+    });
+  });
+
+  test('trying out the filters: camera and microphone go off when the page is hidden, also during the question for them', async ({ page }) => {
+    await page.addInitScript(() => {
+      const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      window.tracks = [];
+      navigator.mediaDevices.getUserMedia = async (want) => {
+        window.asking = true;
+        if (window.slowly) await new Promise((r) => { window.allow = r; });
+        const stream = await real(want);
+        window.tracks.push(...stream.getTracks());
+        return stream;
+      };
+    });
+    await withFamilyApp(page, async ({ url }) => {
+      await setUpDevice(page, url);
+      await store(page, simpleView);
+      await page.reload();
+      const states = () => page.evaluate(() => [...new Set(window.tracks.map((t) => t.readyState))]);
+      const practice = page.locator('#practice-screen');
+      await page.click('#simple-practice-btn');
+      await expect(page.locator('#practice-filter-row')).toBeVisible();
+      expect(await states()).toEqual(['live']);
+      await look(page, true);
+      expect(await states()).toEqual(['ended']);
+      await look(page, false);
+      await expect(practice).toBeHidden();
+      await expect(mamaTile(page)).toBeVisible();
+
+      await page.evaluate(() => { window.slowly = true; window.tracks = []; });
+      await page.click('#simple-practice-btn');
+      await page.waitForFunction(() => window.allow);
+      await look(page, true);
+      await page.evaluate(() => window.allow());
+      await expect.poll(states).toEqual(['ended']);
+      await look(page, false);
+      await expect(practice).toBeHidden();
+      await expect(mamaTile(page)).toBeVisible();
     });
   });
 

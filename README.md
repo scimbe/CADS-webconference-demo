@@ -1,163 +1,20 @@
-# CADS-webconference-demo — real WASM-in-browser Agent-Fabric video calling
+# Familienruf (CADS-webconference-demo)
 
-`https://webconference.bunsenbrenner.org` (once deployed) is two browser tabs
-joining a real [CADS-Tunnel](https://github.com/scimbe/CADS-Tunnel) Agent-Fabric
-channel entirely in-browser: `ct-agent-wasm` ([scimbe/ct-agent](https://github.com/scimbe/ct-agent)'s
-browser build — channel-join/Noise_IK-handshake/WebRTC-signaling primitives
-against CADS-Tunnel's `ct-common` core, compiled to WASM) drives a real WebSocket
-connection to the edge's `ws_channel.rs` listener, runs a real Noise_IK handshake,
-and exchanges real encrypted WebRTC signaling messages to establish a real
-`RTCPeerConnection` — genuine browser-native audio/video, not a reimplementation.
+Private video calls, chat, family groups and reactions for one family: a young child on a tablet, parents, and grandparents
+who must find it simple. Three parts:
 
-It has grown well past a bare call demo: a persistent encrypted messenger (chat,
-file attachments, contacts) is layered on top of the same identity and channel
-primitives, plus a handful of on-call video filters.
+- **Web client**, this folder: static ES modules, no build step and no bundler. Start at `index.html` and `app.js`.
+- **Bridge**, `bridge/server.js`: plain Node without dependencies. It knows who is there, makes phones ring, holds encrypted
+  messages until they are fetched and syncs the devices of one person. It never sees what is said or written.
+- **Android app**, `android/family` in [CADS-webconference-android](https://github.com/scimbe/CADS-webconference-android): shows
+  this web client, keeps the sign-in and rings while it is closed.
 
-## What's real, what's simulated
+It runs on one server with Docker Compose, `compose.webconference-demo.selfservice.yml`: the *origin* (Caddy: web client,
+login check), the *bridge*, and the *agent*, which connects the two to the public address through a
+[CADS-Tunnel](https://github.com/scimbe/CADS-Tunnel) plane. What is protected how, and what is not:
+[docs/SICHERHEIT.md](docs/SICHERHEIT.md) (German). Setting up a new server: "Self-hosting" below.
 
-- **Real**: every cryptographic and protocol step. `holderSign`/
-  `buildChannelJoinRequest` (channel admission), the Noise_IK handshake, the
-  encrypted offer/answer/ICE-candidate/bye signaling messages, and the resulting
-  `RTCPeerConnection` are all the genuine article — the same primitives CADS-Tunnel
-  verifies end-to-end against its own edge binary, and, separately, this demo's own
-  live verification: two real Chromium tabs (via Playwright,
-  `--use-fake-device-for-media-stream` for a reproducible capture device) joined a
-  channel registered through a real Keycloak/OIDC login, over the real production
-  edge, and reached `RTCPeerConnection` state `connected` on both sides.
-- **Simulated**: nothing in the call path. The only thing "faked" for automated
-  testing is the camera/microphone hardware itself (Chromium's synthetic test
-  pattern) — the capture, encoding, and peer connection around it are real. A human
-  visiting with a real camera/microphone gets the genuine thing.
-- **Messenger features are real too, not a mockup**: persistent chat backed by
-  `chatStore.js` (message bodies encrypted at rest, one key per conversation),
-  encrypted file attachments (chunked so large files don't blow past a single
-  sync-push request), a contacts/blocked list, and cross-tab live updates via
-  `BroadcastChannel` so a second open tab sees new messages without a reload.
-- **Video filters** (`video-filters.js`, `filters/`): 46 filters in four groups —
-  animals, expression-driven costumes, backgrounds, art and funny shapes
-  (`test/filters/overview.png`). Face mesh, expressions and person mask come from
-  MediaPipe, which runs entirely in the browser; code and models are served from
-  this origin (`vendor/mediapipe/README.md`) and load only when a filter is
-  chosen. Not available on the direct-channel transport (switching filters there
-  would freeze the video; the picker says so). Writing a filter and testing it:
-  `filters/CONTRACT.md`. Tried on synthetic faces in Chromium only so far.
-
-## Known limitations — verified, not assumed
-
-These are current, not historical — each one was independently reproduced against
-the live production site, not inferred from reading the code.
-
-- **Automatic WebRTC→direct-channel switch — signed-in accounts only, verified
-  in the E2E harness, not yet re-verified live.** A call that has no nominated
-  ICE candidate pair 10 s after the other side's answer (or whose ICE reports
-  `failed` earlier, or that gets no answer for 45 s) switches to the
-  direct-channel transport on its own; the badge then reads
-  `direct-channel (auto)` and the chat shows one line saying so. The limit comes
-  from `/api/media-fallback` (`WEBCONFERENCE_ICE_FALLBACK_TIMEOUT_MS`, clamped
-  3–60 s; see `ice-watchdog.js` for why 10 s). Without a gate-verified login there
-  is no automatic switch. Before this, the old path waited for ICE `failed`
-  (~16 s in Chrome) plus a 20 s restart grace and then lost the call to two
-  races (both reproduced on the old code with the `test/e2e/` harness): the
-  WebRTC signaling loop stealing the first direct-channel frames ("decrypt
-  error"), and the MediaSource never opening because `remoteVideo.srcObject`
-  still held the WebRTC stream.
-- **Manual switch**: **"Use direct-channel media (experimental)"** in the menu,
-  ticked *before* dialing, still works for anyone and skips the wait. It isn't
-  persisted across sessions (read fresh from the checkbox at dial time).
-- **TURN only on port 3478** ([#18](https://github.com/scimbe/CADS-webconference-demo/issues/18),
-  closed). Signed-in accounts get a public STUN server and short-lived logins for
-  the plane's TURN relay (`/api/ice-config`, `WEBCONFERENCE_TURN_SHARED_SECRET`);
-  without a login or that secret there is only STUN, which cannot traverse
-  symmetric NAT. TURN is offered on 3478 (UDP/TCP), not on 443: on a network that
-  allows only TCP/443, WebRTC cannot connect at all and the direct-channel
-  transport (one WSS connection to this host, port 443) is the only path.
-- **Identity keys stay in browser storage until you explicitly
-  remove them** ([#42](https://github.com/scimbe/CADS-webconference-demo/issues/42),
-  closed). Each identity's holder/Noise private keys persist in `localStorage`,
-  encrypted with a key the browser does not hand out (in the clear only where that
-  is unavailable, see `identity.js`),
-  across reloads and tab closes by design (that's what lets a reload keep an
-  in-progress call alive), cleared only via "Forget this identity" (or "Log out,"
-  which forgets it too) — independently re-verified live: the action removes
-  exactly that identity's keys, not a blanket wipe of other identities/contacts in
-  the same browser. Contacts, blocked list, and message *metadata* (who/when/
-  direction, not body content — chatStore only encrypts bodies,
-  [#22](https://github.com/scimbe/CADS-webconference-demo/issues/22)) are
-  unencrypted at rest. Anyone who can use this browser profile can act as this
-  identity — don't use this demo
-  on a shared/kiosk machine and walk away without forgetting your identity first.
-- **Bridge trust model** ([#9](https://github.com/scimbe/CADS-webconference-demo/issues/9),
-  closed): every mutating bridge endpoint now checks the caller's identity against
-  the gate-verified header rather than trusting a client-supplied email field.
-  Real secrets (the channel operator key, OIDC client credentials) still live in
-  the bridge process's environment for its entire lifetime — treat this demo as
-  "a small, curated set of participants who trust each other and the operator,"
-  not a hardened multi-tenant service.
-
-## Architecture
-
-- `index.html` / `app.js` — the demo page. The original call screen is
-  configured via URL query params (`ws`, `grant`, `holderPriv`, `noisePriv`,
-  `role`); a full messenger-style shell (contacts, persistent encrypted chat,
-  an admin panel) was layered on top afterward, backed by `chatStore.js` and
-  `bridge/server.js` below — see those files' own header comments for detail
-  this README doesn't duplicate. Still no build step, no bundler.
-- `call-webrtc.js` / `call-channel.js` / `call-protocol.js` /
-  `call-transport-shared.js` — the two call transports (WebRTC and the
-  Agent-Fabric direct channel) and the fallback handoff between them.
-- `chatStore.js` / `messenger-ui.js` / `contacts.js` / `video-filters.js` — the
-  persistent encrypted messenger and on-call video filters layered on top of the
-  original two-tab call demo.
-- `pkg/` — `ct-agent-wasm` compiled for the browser (`wasm-bindgen --target web`),
-  built by `./build-wasm.sh` from a pinned `scimbe/ct-agent` commit (see
-  `Agent.Dockerfile`'s `CT_AGENT_REF` for the exact pin — `ct-agent-wasm` IS
-  `ct-agent` for the browser, sharing one `ct-common` version with the native
-  binary; not specific to this demo, so it stays in that repo's `wasm/` workspace
-  member). This repo only ever builds against that pin, never vendors its source.
-- `video-call-grant/` — `ct-video-call-grant`, the operator-side CLI that mints the
-  `SignedChannelGrant`s two peers need for a manual (non-bridge-mediated) call — a
-  browser peer can't mint its own grant, that needs the channel operator's private
-  key. Pure local signing, no network call.
-- Caddy origin + Browser-Plane agent (`Caddyfile`, `Caddy.Dockerfile`,
-  `Agent.Dockerfile`, `compose.webconference-demo.yml`): Caddy serves the static
-  page and reverse-proxies `/ws/channel` to the edge's dedicated
-  `CT_EDGE_WS_CHANNEL_LISTEN` port; a Browser-Plane `ct-agent` tunnels
-  `webconference.bunsenbrenner.org` traffic to that Caddy, terminating TLS with a
-  cert issued CORE-side via deSEC DNS-01.
-  `compose.webconference-demo.selfservice.yml` is a variant for deploying on a
-  free-tier tunnel account instead of the operator-issued hostname — see that
-  file's own header comment for exactly what differs (plain-HTTP origin behind
-  a shared-cert tunnel, no external plane network).
-- `bridge/server.js` — a directory + presence + call-signaling service so two
-  browser tabs can find each other by email and place a call without a manual
-  `ct-video-call-grant` step: holds the channel operator's private key, mints
-  `SignedChannelGrant`s on demand (shelling out to `video-call-grant/`), proxies
-  control-plane channel registration, and backs the full messenger UI (persistent
-  encrypted chat, contacts, an admin-gated login-allowlist, background message
-  delivery).
-
-## Running it
-
-```bash
-./build-wasm.sh                          # build pkg/
-# mint two grants for a real test call (see video-call-grant/src/main.rs's own
-# doc comment for the full join sequence each peer follows):
-cd video-call-grant && cargo run -- <holder_a_hex> <holder_b_hex>
-```
-
-Tests: `npm test` (unit), `npm ci && npx playwright test` (E2E: two real
-browser peers, real ct-agent-wasm, edge mocked in `test/e2e/harness.mjs`, ICE
-blocked by rewriting candidates to TEST-NET-1; needs `pkg/` and
-`cargo build --release` in `video-call-grant/`, or `GRANT_CMD` pointing at the
-grant CLI). Measurements land in `test-results/fallback-metrics.json`.
-
-Deploying live: `./run-demo.sh up` (needs a running CADS-Tunnel plane reachable
-from this host, `WEBCONFERENCE_CERT_DIR` with a real cert, and
-`WEBCONFERENCE_EDGE_WS=<plane host>:<CT_EDGE_WS_CHANNEL_LISTEN port>` — see that
-script's own header comment for every env var). The TLS certificate is issued
-**CORE-side** (deSEC DNS-01 with the operator's zone-wide token) — this repo never
-holds that credential; see CADS-Tunnel's `docs/dns01-desec.md` for the full
-cert-issuance walkthrough.
+## Operation
 
 ### Updating a running deployment (and rolling back)
 
@@ -180,8 +37,7 @@ Merging to `main` deploys nothing; an update is done by hand on the host, in thi
 4. `docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice up --build -d --no-deps
    webconference-demo-origin webconference-demo-bridge`. The client JavaScript and the Caddyfile are both part of the
    origin image, so a change of either recreates that container; a Caddyfile with a mistake already fails the build.
-   The tunnel agent stays as it is; for a new `ct-agent` version or changed agent settings run the same command with
-   `webconference-demo-agent` (the site is away for some seconds). On a first installation leave out `--no-deps` and the
+   The tunnel agent stays as it is, see "The tunnel agent" below. On a first installation leave out `--no-deps` and the
    names: the one-time `webconference-demo-bridge-init` service then runs first and gives the bridge's state volume to
    the unprivileged `node` user (uid 1000); it is safe to run again at any time. The bridge refuses to start, with a message naming
    the directory, if it still cannot write its state.
@@ -198,32 +54,47 @@ Waiting group messages are ordinary items that an older bridge delivers as well,
 sender's device. Contact requests (`contact-requests.json`) and `sync-store.json.d/*.unsaved` mean nothing to it.
 Clients that were loaded after the update only need a page reload once the old version is back.
 
+### The tunnel agent
+
+A new `ct-agent` version and changed agent settings in the compose file apply only once the agent's container is recreated:
+step 4 above with `webconference-demo-agent` as the only name. The site is away for some seconds; place a test call afterwards.
+What the running container really has (memory limit in bytes, log limits, security options):
+
+    docker inspect -f '{{.HostConfig.Memory}} {{json .HostConfig.LogConfig}} {{json .HostConfig.SecurityOpt}}' \
+      $(docker ps -q --filter label=com.docker.compose.service=webconference-demo-agent)
+
+`0`, an empty log `Config` and `null` mean that it still runs with settings from before the limits.
+
+`start-webconference-on-boot.sh`, if the host runs it at boot, recreates **all** containers, the agent as well. Settings that
+were never tried would then be tried by the next reboot, so recreate the agent on purpose first.
+
 ### The bridge's state
 
 Everything is in the volume at `/srv/data`; always back up all of it. The synced history is one file per account in
 `sync-store.json.d/`. The first start takes the older single `sync-store.json` over (it needs about its size in free space)
 and leaves it as a copy for a rollback; delete it by hand once none is wanted. `<name>.bak` is the version before the last
-change. A file that cannot be read is kept as `<name>.damaged-<time>` and the `.bak` is used. `<account>.unsaved` exists while
-changes wait to be written; if it is still there at a start (a crash, or put there by `restore.sh`), that account's devices
+change. A file that cannot be read is kept as `<name>.damaged-<time>` and the `.bak` is used, also when only the `.bak` is
+left. `<account>.unsaved` exists while changes wait to be written; if it is still there at a start (a crash, or put there by `restore.sh`), that account's devices
 are told to compare their whole history once. `GET /healthz`, only reachable
 inside the compose network, answers 503 when something could not be saved or less than 200 MB is free.
 
 ### Backup, restore and monitoring
 
 - `scripts/backup.sh -k <key file> <target folder>` saves the bridge's state while it runs, checks the archive and keeps
-  the last 14. Daily by cron, with an [age](https://age-encryption.org) recipient as key file: then not even this host can
-  read the backups. The target belongs on another machine or disk.
+  the last 14. Without `-k` it warns: contacts, file names and times can be read in such a backup. Daily by cron, with an
+  [age](https://age-encryption.org) recipient as key file: then not even this host can read the backups. The target belongs on another machine or disk.
 - `scripts/restore.sh -k <key file> <backup file>` puts one back; what was there is kept next to it.
-- `scripts/check-host.sh https://<hostname> <target folder>` every five minutes by cron reports when the page, a container,
-  the disk or the backup needs somebody, and when all is well again. `WEBCONFERENCE_ADMIN_NOTICES=1` in `.env.selfservice`
-  also shows that on the phones of `WEBCONFERENCE_ADMIN_EMAILS`, if they use the family app and ringing while closed is set up
+- `scripts/check-host.sh https://<hostname> <target folder>` every five minutes by cron reports when the page, the bridge
+  behind it, the login gate, a container, the disk or the backup needs somebody, and when all is well again.
+  `WEBCONFERENCE_ADMIN_NOTICES=1` in `.env.selfservice` also shows that on the phones of `WEBCONFERENCE_ADMIN_EMAILS`, if they use the family app and ringing while closed is set up
   (below), and tells them, at most once an hour, that somebody asks to be admitted. The app version must know the message;
   older ones ignore it. It travels through the bridge: when that or the whole host is down, nothing arrives, so keep cron
   mail, `NOTIFY_CMD` or an outside monitor.
 - `docker compose ... ps` shows origin and bridge as `healthy` or `unhealthy`. Docker itself does nothing about the latter.
+  `check-host.sh` restarts an unhealthy bridge that gives no answer at all, once until all is well again, and says so. A bridge
+  that still answers, for example that it cannot save, is left alone: a restart would lose what is not saved.
 
-Each script's header explains its options. What is protected how, and what is not: [docs/SICHERHEIT.md](docs/SICHERHEIT.md)
-(German).
+Each script's header explains its options.
 
 ### Two settings that keep strangers out
 
@@ -238,7 +109,14 @@ Each script's header explains its options. What is protected how, and what is no
 Simplest, and without any request: an administrator signs in **in a browser** (not in the app) and adds the relative by e-mail
 address in the search field. That admits them and adds them as a contact. Otherwise they ask on `/request-access.html`, which is
 open to everybody on the internet: 30 new requests in ten minutes, 200 waiting. When the list is full, new requests are
-refused and nobody who waits is pushed out; an administrator can empty it (`POST /api/access-requests/clear`).
+refused and nobody who waits is pushed out; an administrator can empty it (`POST /api/access-requests/clear`). Requests are
+dropped after 14 days.
+
+Admitting and removing people here needs `WEBCONFERENCE_PORTAL_SESSION_COOKIE` in `.env.selfservice`: the value of the cookie
+`ct_portal_session` of somebody who is signed in to the portal. It lasts about 8 hours; after changing it, recreate the bridge
+(step 4 above). Without a valid one the bridge answers 502, and people are admitted and removed in the portal itself.
+Removing somebody here locks their phones and tablets in any case, also when the portal refuses. Removing them in the portal
+does not: lock the devices as well.
 
 ### Kids' mode and updates of the Android family app
 
@@ -258,7 +136,7 @@ the content is encrypted with a key generated on the device.
 
 1. In the Firebase console, project settings, service accounts: generate a private key. The JSON file is a secret, keep
    it out of git. It must be readable by uid 1000 (the bridge runs as `node`).
-2. Set `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH=<absolute path of that file>` in the deployment's `.env`.
+2. Set `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH=<absolute path of that file>` in `.env.selfservice`.
 3. Rebuild and recreate the bridge and the origin (the web client changed as well).
 
 Without the file the bridge behaves as before: somebody whose app is closed is reported as offline.
@@ -268,12 +146,13 @@ the next day. After one login the app therefore holds a *device pass* (`bridge/d
 `WEBCONFERENCE_DEVICE_PASSES_FILE` in the self-service compose file). It opens calls and chats only; administration,
 handing an account's keys to another device and managing passes still need a login. It ends after 90 days without use, on
 signing out, when an admin revokes the account's access through this app, or when the device is locked under **Menu,
-Phones and tablets** in a normal browser (everybody their own, admins all). Neither a changed password nor an account
+Phones and tablets** in a normal browser (everybody their own, admins all). After the 90 days the device no longer rings and
+callers are told that nobody can be reached; messages are still announced there, and signing in again is all it needs. Neither a changed password nor an account
 disabled in Keycloak or removed in the portal ends it: lock the device as well.
 
 The app signs in through the phone's browser, because Google and others refuse logins inside an app. The Caddyfile, the
 bridge and the web client belong together here: deploy them in one go, before handing out an app of version 0.3.0 or
-later. `CADDY_TEST=1 node --test test/caddy-device-pass.test.mjs` checks the Caddyfile's part (needs Docker).
+later.
 
 ### Messages, pictures and stickers for somebody who is not there
 
@@ -298,7 +177,9 @@ Switched on by `WEBCONFERENCE_REPORTS_FILE` (set in the self-service compose fil
 report crashes, pages that hung and calls that did not end properly by themselves (`reports.js`, `bridge/reports.js`):
 technical details and the last log lines, never content. Addresses and keys are masked, people appear as a short hash.
 Kept for 30 days, 4 MB at most. Reading them:
-`docker compose exec webconference-demo-bridge cat /srv/data/reports.jsonl`.
+
+    docker compose -f compose.webconference-demo.selfservice.yml --env-file .env.selfservice exec webconference-demo-bridge \
+      cat /srv/data/reports.jsonl
 
 ## Self-hosting: running your own instance (not on the operator's host)
 
@@ -307,7 +188,7 @@ the family product runs. `compose.webconference-demo.yml` with `Caddyfile` and `
 operator's own hostname. It starts, but has no sign-in for the family app, no mailbox, no error reports and no TURN relay.
 
 The supported variant needs an account with a tunnel on a CADS-Tunnel plane and these values in `.env.selfservice` (not in
-git; compose stops with the name of a missing one, except for the last three rows):
+git; compose stops with the name of a missing one, except for the last four rows):
 
 | Variable | What it is |
 |---|---|
@@ -317,6 +198,7 @@ git; compose stops with the name of a missing one, except for the last three row
 | `WEBCONFERENCE_TURN_SHARED_SECRET` | the shared secret of the plane's coturn |
 | `WEBCONFERENCE_OIDC_CLIENT_ID`, `WEBCONFERENCE_OIDC_CLIENT_SECRET` | service account from the portal; without it no call can be registered |
 | `WEBCONFERENCE_ADMIN_EMAILS`, `WEBCONFERENCE_TUNNEL_ID` | who may admit people, and to which tunnel |
+| `WEBCONFERENCE_PORTAL_SESSION_COOKIE` | to admit and remove people from here, about 8 hours at a time, see "Admitting people" |
 | `WEBCONFERENCE_PROXY_SECRET`, `WEBCONFERENCE_FCM_SERVICE_ACCOUNT_PATH`, `WEBCONFERENCE_APP_RELEASE_DIR`, `WEBCONFERENCE_ADMIN_NOTICES` | optional, see above |
 
 Then `./build-wasm.sh`, the grant CLI (step 3 of the update above) and
@@ -324,7 +206,10 @@ Then `./build-wasm.sh`, the grant CLI (step 3 of the update above) and
 On a plane other than `bunsenbrenner.org` that name must also be replaced by hand in `Caddyfile.selfservice` (login gate
 and TURN), and `WEBCONFERENCE_TURN_URLS` added to the bridge's environment. That has not been tried.
 
-The rest of this section describes the older variant.
+### The older variant
+
+Its compose project is called `webconference-demo-old`, so that it cannot replace the containers of the supported one on the
+same host.
 
 This demo needs a **CADS-Tunnel plane you control** (an edge + control-plane you
 can reach and admin) — it isn't a standalone service. If you don't already run
@@ -386,30 +271,128 @@ one, that's the actual first step, not something specific to this repo:
    two grants (`video-call-grant/`), open the page as two browser tabs, and
    confirm both reach `RTCPeerConnection` state `connected` — not just that the
    page loads. If you're on a restrictive network, also check the "Known
-   limitations" section above: the automatic switch needs a signed-in account;
+   limitations" section below: the automatic switch needs a signed-in account;
    otherwise enable direct-channel media manually.
 
-Once this is confirmed stable and working end-to-end on your own infrastructure,
-the operator's own copy of this demo can be taken down — this repo, your plane,
-and your subdomain are the durable home for it going forward.
+## Architecture
 
-## Provenance
+- `index.html` / `app.js` — the page. The original call screen is configured via URL query
+  params (`ws`, `grant`, `holderPriv`, `noisePriv`, `role`); contacts, chat and administration
+  came on top. The header comments of the files have the details.
+- `call-webrtc.js` / `call-channel.js` / `call-protocol.js` /
+  `call-transport-shared.js` — the two call transports (WebRTC and the
+  Agent-Fabric direct channel) and the fallback handoff between them.
+- `chatStore.js` / `messenger-ui.js` / `contacts.js` / `video-filters.js` — the
+  persistent encrypted messenger and on-call video filters layered on top of the
+  original two-tab call demo.
+- `pkg/` — `ct-agent-wasm` compiled for the browser (`wasm-bindgen --target web`),
+  built by `./build-wasm.sh` from a pinned `scimbe/ct-agent` commit (see
+  `Agent.Dockerfile`'s `CT_AGENT_REF` for the exact pin — `ct-agent-wasm` IS
+  `ct-agent` for the browser, sharing one `ct-common` version with the native
+  binary; not specific to this demo, so it stays in that repo's `wasm/` workspace
+  member). This repo only ever builds against that pin, never vendors its source.
+- `video-call-grant/` — `ct-video-call-grant`, the operator-side CLI that mints the
+  `SignedChannelGrant`s two peers need for a manual (non-bridge-mediated) call — a
+  browser peer can't mint its own grant, that needs the channel operator's private
+  key. Pure local signing, no network call.
+- `Caddyfile.selfservice`, `Caddy.Dockerfile`, `Agent.Dockerfile` — Caddy serves the page, asks the
+  login gate and passes `/ws/channel` on to the edge and `/api/*` to the bridge; the `ct-agent` carries
+  the traffic of the public address to that Caddy. TLS ends at the tunnel's entry point.
+- `bridge/server.js` — a directory + presence + call-signaling service so two
+  browser tabs can find each other by email and place a call without a manual
+  `ct-video-call-grant` step: holds the channel operator's private key, mints
+  `SignedChannelGrant`s on demand (shelling out to `video-call-grant/`), proxies
+  control-plane channel registration, and backs the full messenger UI (persistent
+  encrypted chat, contacts, an admin-gated login-allowlist, background message
+  delivery).
+- **Video filters** (`video-filters.js`, `filters/`): 46 filters in four groups —
+  animals, expression-driven costumes, backgrounds, art and funny shapes
+  (`test/filters/overview.png`). Face mesh, expressions and person mask come from
+  MediaPipe, which runs entirely in the browser; code and models are served from
+  this origin (`vendor/mediapipe/README.md`) and load only when a filter is
+  chosen. Not available on the direct-channel transport (switching filters there
+  would freeze the video; the picker says so). Writing a filter and testing it:
+  `filters/CONTRACT.md`. Tried on synthetic faces in Chromium only so far.
 
-Extracted from [scimbe/CADS-Tunnel](https://github.com/scimbe/CADS-Tunnel) — the
-demo page, grant-minting CLI, and deployment scaffolding lived at
-`examples/video-call-demo/` and `crates/agent-tools/src/bin/video_call_grant.rs`
-there during development; moved here once the underlying protocol was proven. The
-core primitives this demo depends on — the edge's `ws_channel.rs` browser channel
-listener and cross-transport pairing with the `:443`/QUIC channel brokers —
-remain in CADS-Tunnel itself. `ct-agent-wasm` itself moved a step further, from
-CADS-Tunnel into [scimbe/ct-agent](https://github.com/scimbe/ct-agent)'s own
-`wasm/` workspace member (it's `ct-agent` for the browser, not CADS-Tunnel
-platform code).
+## Development and tests
 
-## Related: a native Android client is in progress
+    ./build-wasm.sh                                                          # pkg/, needed by the browser tests
+    cargo build --release --manifest-path video-call-grant/Cargo.toml        # the grant CLI, needed by them as well
+    cargo test --release --manifest-path video-call-grant/Cargo.toml
+    npm test                                                                 # unit tests, no installation needed
+    npm ci && npx playwright install chromium && npx playwright test         # browser tests, test/e2e
 
-[`CADS-webconference-android`](https://github.com/scimbe/CADS-webconference-android)
-is a separate, in-progress effort to build a native counterpart to this demo — a
-real Agent-Fabric channel-join + Noise_IK handshake + WebRTC client matching this
-repo's own protocol behavior, but as a Kotlin/Android app rather than
-`ct-agent-wasm` in a browser tab.
+The browser tests use two real browser peers and the real ct-agent-wasm; the edge is mocked in `test/e2e/harness.mjs`, and ICE
+is blocked by rewriting candidates to TEST-NET-1. Some tests run only on request or need to be told where something is:
+
+| Variable | What for |
+|---|---|
+| `CADDY_TEST=1` | `test/caddy-device-pass.test.mjs`, `caddy-proxy-secret` and `caddy-filters`: the Caddyfile with the real Caddy (needs Docker) |
+| `GRANT_CMD=<command>` | another grant CLI than `video-call-grant/target/release/ct-video-call-grant`, for the browser tests |
+| `OLD_CLIENT=<folder>` | an older client, from before groups (commit 80e4080) or before reactions (51b8745): `test/e2e/groups.spec.mjs` and `reactions.spec.mjs` try old and new together. Run it before a release, the CI does not |
+
+`scripts/test-bridge-volume-init.sh` (needs Docker) tries the one-time ownership change of the state volume.
+
+## Known limitations — verified, not assumed
+
+These are current, not historical — each one was independently reproduced against
+the live production site, not inferred from reading the code.
+
+- **Automatic WebRTC→direct-channel switch — signed-in accounts only, verified
+  in the E2E harness, not yet re-verified live.** A call that has no nominated
+  ICE candidate pair 10 s after the other side's answer (or whose ICE reports
+  `failed` earlier, or that gets no answer for 45 s) switches to the
+  direct-channel transport on its own; the badge then reads
+  `direct-channel (auto)` and the chat shows one line saying so. The limit comes
+  from `/api/media-fallback` (`WEBCONFERENCE_ICE_FALLBACK_TIMEOUT_MS`, clamped
+  3–60 s; see `ice-watchdog.js` for why 10 s). Without a gate-verified login there
+  is no automatic switch. Before this, the old path waited for ICE `failed`
+  (~16 s in Chrome) plus a 20 s restart grace and then lost the call to two
+  races (both reproduced on the old code with the `test/e2e/` harness): the
+  WebRTC signaling loop stealing the first direct-channel frames ("decrypt
+  error"), and the MediaSource never opening because `remoteVideo.srcObject`
+  still held the WebRTC stream.
+- **Manual switch**: **"Use direct-channel media (experimental)"** in the menu,
+  ticked *before* dialing, still works for anyone and skips the wait. It isn't
+  persisted across sessions (read fresh from the checkbox at dial time).
+- **TURN only on port 3478** ([#18](https://github.com/scimbe/CADS-webconference-demo/issues/18),
+  closed). Signed-in accounts get a public STUN server and short-lived logins for
+  the plane's TURN relay (`/api/ice-config`, `WEBCONFERENCE_TURN_SHARED_SECRET`);
+  without a login or that secret there is only STUN, which cannot traverse
+  symmetric NAT. TURN is offered on 3478 (UDP/TCP), not on 443: on a network that
+  allows only TCP/443, WebRTC cannot connect at all and the direct-channel
+  transport (one WSS connection to this host, port 443) is the only path.
+- **Identity keys stay in browser storage until you explicitly
+  remove them** ([#42](https://github.com/scimbe/CADS-webconference-demo/issues/42),
+  closed). Each identity's holder/Noise private keys persist in `localStorage`,
+  encrypted with a key the browser does not hand out (in the clear only where that
+  is unavailable, see `identity.js`),
+  across reloads and tab closes by design (that's what lets a reload keep an
+  in-progress call alive), cleared only via "Forget this identity" (or "Log out,"
+  which forgets it too) — independently re-verified live: the action removes
+  exactly that identity's keys, not a blanket wipe of other identities/contacts in
+  the same browser. Contacts, blocked list, and message *metadata* (who/when/
+  direction, not body content — chatStore only encrypts bodies,
+  [#22](https://github.com/scimbe/CADS-webconference-demo/issues/22)) are
+  unencrypted at rest. Anyone who can use this browser profile can act as this
+  identity — don't use this demo
+  on a shared/kiosk machine and walk away without forgetting your identity first.
+- **Bridge trust model** ([#9](https://github.com/scimbe/CADS-webconference-demo/issues/9),
+  closed): every mutating bridge endpoint now checks the caller's identity against
+  the gate-verified header rather than trusting a client-supplied email field.
+  Real secrets (the channel operator key, OIDC client credentials) still live in
+  the bridge process's environment for its entire lifetime — treat this demo as
+  "a small, curated set of participants who trust each other and the operator,"
+  not a hardened multi-tenant service.
+
+## History
+
+This began as a demo: two browser tabs joining a real CADS-Tunnel Agent-Fabric channel entirely in the browser.
+`ct-agent-wasm` ([scimbe/ct-agent](https://github.com/scimbe/ct-agent)'s browser build) opens a WebSocket to the edge's
+`ws_channel.rs` listener, runs a Noise_IK handshake and exchanges encrypted WebRTC signaling messages for an ordinary
+`RTCPeerConnection`. Nothing in the call path is simulated; tests only replace the camera and the microphone.
+
+It was extracted from [scimbe/CADS-Tunnel](https://github.com/scimbe/CADS-Tunnel) (`examples/video-call-demo/` and
+`crates/agent-tools/src/bin/video_call_grant.rs`). The edge's channel listener and the pairing with the channel brokers
+remain there; `ct-agent-wasm` moved on into ct-agent's own `wasm/` workspace member. The older deployment for an
+operator's own hostname (`compose.webconference-demo.yml`, `Caddyfile`, `run-demo.sh`) is from that time.

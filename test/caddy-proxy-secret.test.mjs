@@ -1,5 +1,5 @@
 // What Caddyfile.selfservice tells the bridge, the login gate and the edge about where a request came from. The real Caddy,
-// stand-ins for the three others. Needs Docker Desktop or OrbStack, only on request:
+// stand-ins for the three others. Needs Docker, only on request:
 //   CADDY_TEST=1 node --test test/caddy-proxy-secret.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { CADDY_IMAGE, HOST_ARGS, listen } from './helpers/caddy.mjs';
 import { ROOT } from './helpers/with-bridge.mjs';
 
-const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const SECRET = 'a "strange" {secret}';
 
 for (const secret of [SECRET, '']) test(`proxy secret ${secret ? 'set' : 'empty'}`, { skip: !process.env.CADDY_TEST }, async () => {
@@ -29,8 +29,8 @@ for (const secret of [SECRET, '']) test(`proxy secret ${secret ? 'set' : 'empty'
   try {
     fs.writeFileSync(path.join(dir, 'Caddyfile'), fs.readFileSync(path.join(ROOT, 'Caddyfile.selfservice'), 'utf8')
       .replace(/(reverse_proxy|forward_auth) https:\/\/bunsenbrenner\.org/g, `$1 http://host.docker.internal:${gate}`));
-    execFileSync('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::80', '-v', `${dir}:/etc/caddy:ro`, '-e', `WEBCONFERENCE_PROXY_SECRET=${secret}`,
-      '-e', `WEBCONFERENCE_BRIDGE_ADDR=host.docker.internal:${bridge}`, '-e', `WEBCONFERENCE_EDGE_WS=host.docker.internal:${edge}`, 'caddy:2']);
+    execFileSync('docker', ['run', '-d', '--rm', '--name', name, ...HOST_ARGS, '-p', '127.0.0.1::80', '-v', `${dir}:/etc/caddy:ro`, '-e', `WEBCONFERENCE_PROXY_SECRET=${secret}`,
+      '-e', `WEBCONFERENCE_BRIDGE_ADDR=host.docker.internal:${bridge}`, '-e', `WEBCONFERENCE_EDGE_WS=host.docker.internal:${edge}`, CADDY_IMAGE]);
     const port = execFileSync('docker', ['port', name, '80']).toString().trim().split(':').pop();
     const forged = { 'x-proxy-secret': 'forged', 'x-gate-email': 'chef@x.com' };
     const call = (route, { method = 'GET', ...headers } = {}) => new Promise((resolve, reject) => http.request({ host: '127.0.0.1', port, path: route, method, headers: { ...forged, ...headers } },

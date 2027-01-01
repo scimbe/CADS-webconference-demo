@@ -199,6 +199,36 @@ test('a paired device knows the groups and their messages, also what is still on
   });
 });
 
+test('a message that reaches the first members late still gets to the paired device, and only once', async ({ browser }) => {
+  await world(browser, async (open) => {
+    const phone = await open(MAMA, [PAPA, OMA]), papa = await open(PAPA, [MAMA]);
+    const computer = await open(MAMA, [PAPA, OMA], { identity: await identityOf(phone) });
+    const address = await create(phone, [PAPA, OMA]); // Oma has no device
+    await expect.poll(async () => { await pickUp(papa); return !!(await only(papa)); }).toBe(true);
+    await phone.route('**/api/mailbox/keys**', (r) => r.fulfill({ status: 400, json: { error: 'not now' } }));
+    expect(await send(phone, address, 'aus dem Funkloch')).toBe(false);
+    await send(papa, (await only(papa)).address, 'neuer');
+    await pickUp(phone);
+    await sync(phone); // from here on the sync is past the first one's place
+    await phone.unroute('**/api/mailbox/keys**');
+    await deliver(phone, address);
+    const mine = async () => (await history(phone, address)).find((m) => m.from === 'me');
+    expect(await mine()).toMatchObject({ todo: [OMA], pending: true });
+    await sync(phone);
+    await sync(computer); await sync(computer);
+    const both = ['aus dem Funkloch', 'neuer'];
+    expect((await texts(computer, address)).sort()).toEqual(both);
+
+    await open(OMA, [MAMA]);
+    await phone.reload(); // or a minute later
+    await expect(phone.locator('#messenger-shell')).toBeVisible();
+    await deliver(phone, 'groups-out'); await deliver(phone, address);
+    await expect.poll(mine).toMatchObject({ todo: [], pending: false });
+    await sync(phone); await sync(computer);
+    for (const p of [phone, computer]) expect((await texts(p, address)).sort()).toEqual(both);
+  });
+});
+
 test('next to a client from before groups', async ({ browser }) => {
   const root = process.env.OLD_CLIENT;
   test.skip(!root, 'OLD_CLIENT is not set');

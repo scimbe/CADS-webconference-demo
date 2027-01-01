@@ -87,13 +87,16 @@ test('buttons are large enough for an unsteady finger', async ({ page }) => {
 
 test('locking a device asks first', async ({ page }) => {
   let locked = 0;
-  await page.route('**/api/device/list', (r) => r.fulfill({ json: { devices: locked ? [] : [{ id: '1', name: 'Tablet', email: ME, lastUsedAt: 0 }] } }));
+  await page.route('**/api/device/list', (r) => r.fulfill({ json: { devices: locked ? [] : [{ id: '1', name: 'Tablet', email: ME, app: '0.6.4', lastUsedAt: 0 }, { id: '2', name: 'Handy', email: ME, lastUsedAt: 0 }] } }));
   await page.route('**/api/device/revoke', (r) => { locked++; return r.fulfill({ json: { ok: true } }); });
   await page.goto(start());
   await ok(page).click();
   await page.click('#msg-menu-toggle');
   await page.click('#devices-details summary');
-  const lock = page.locator('#devices-list button');
+  const rows = page.locator('#devices-list .msg-row-body');
+  await expect(rows.first()).toContainText(`Tablet · ${ME} · Familienruf 0.6.4 · zuletzt benutzt`);
+  await expect(rows.last()).toContainText(`Handy · ${ME} · zuletzt benutzt`); // nothing is claimed about it
+  const lock = page.locator('#devices-list button').first();
   await lock.click();
   await expect(page.locator('#confirm-overlay-title')).toHaveText('Tablet sperren?');
   await cancel(page).click();

@@ -375,6 +375,7 @@ export const GERMAN = {
   'Familienruf, an older version': 'Familienruf, eine ältere Version',
   'Newest: {version}': 'Neueste: {version}',
   '🔕 Calls do not ring. Please tap here.': '🔕 Anrufe klingeln nicht. Bitte hier tippen.',
+  '⬇ Familienruf is out of date. Please tap here.': '⬇ Familienruf ist veraltet. Bitte hier tippen.',
   'Please switch it on in the settings': 'Bitte in den Einstellungen einschalten',
   'Android settings → Apps → Familienruf → Notifications': 'Android-Einstellungen → Apps → Familienruf → Benachrichtigungen',
   'Android settings → Apps → Familienruf → Permissions': 'Android-Einstellungen → Apps → Familienruf → Berechtigungen',

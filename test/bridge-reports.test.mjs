@@ -56,3 +56,12 @@ test('IPv6 addresses are masked, times and code positions are not', () => {
   createReports({ file }).add('a@x.com', '', { kind: 'x', lines });
   assert.deepEqual(read(file)[0].lines, ['OK relay-only r=<ip> sp=0', 'r=<ip> sp=0', lines[2]]);
 });
+
+test('a clean-up that fails does not stop the bridge', async () => {
+  const file = tmp();
+  fs.writeFileSync(file, `${JSON.stringify({ at: new Date(Date.now() - 31 * 24 * 3600 * 1000).toISOString(), kind: 'old' })}\n`);
+  fs.mkdirSync(`${file}.tmp`); // as good as a full disk
+  const log = {};
+  await withBridge({ WEBCONFERENCE_REPORTS_FILE: file }, async (base) => assert.equal((await fetch(`${base}/healthz`)).status, 200), { log });
+  assert.match(log.text, /could not clean up the error reports/);
+});

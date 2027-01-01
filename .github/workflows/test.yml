@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: 22
       - run: node --test test/*.test.js test/*.test.mjs
+        env:
+          CADDY_TEST: 1 # the real Caddy in Docker, see test/helpers/caddy.mjs
 
   e2e:
     # pinned: Playwright 1.56 has no browser builds for ubuntu 26.04 (ubuntu-latest)
@@ -37,6 +39,8 @@ jobs:
         run: ./build-wasm.sh
       - name: Build the grant CLI
         run: cargo build --release --manifest-path video-call-grant/Cargo.toml
+      - name: Test the grant CLI
+        run: cargo test --release --manifest-path video-call-grant/Cargo.toml
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - name: E2E

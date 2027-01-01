@@ -73,7 +73,7 @@ const btnVideoFilters = document.getElementById('btn-video-filters');
 const filterMenu = document.getElementById('filter-menu');
 const messengerShell = document.getElementById('messenger-shell');
 // Live-requested: a large-button call screen for kids/grandparents
-// (dialer.js's renderSimpleScreen/enterSimpleMode/exitSimpleMode) and a
+// (contacts.js's renderSimpleScreen, dialer.js's enterSimpleMode/exitSimpleMode) and a
 // local-only filter practice screen (practice-mode.js) -- both new,
 // independent top-level screens, same "hidden until shown" convention as
 // setupScreen/callScreen/messengerShell above.

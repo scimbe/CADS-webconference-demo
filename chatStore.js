@@ -256,6 +256,7 @@ export class ChatStore {
     this.keyPromise = deriveKey(identity.holderPriv);
     this._dbPromise = null; // lazily (re)opened by _getDb() -- see its own comment
     this.listeners = new Set();
+    this._converted = new Set(); // conversations _filesToBlobs has been tried for
     this._seenBroadcasts = new Set(); // dedup/replay guard for the channel listener below
     // Same-device, same-identity tab sync -- see header comment. Scoped by
     // email so a shared/kiosk browser's other identities never cross-talk.
@@ -680,7 +681,28 @@ export class ChatStore {
         cursor.continue();
       };
       tx.onerror = () => reject(tx.error);
+    }).then((rows) => {
+      const old = rows.filter((r) => r.kind === 'file' && Array.isArray(r.ciphertext)).map((r) => r.id);
+      if (old.length && !this._converted.has(conversation)) {
+        this._converted.add(conversation);
+        this._filesToBlobs(db, old).catch(() => {}); // they can be read all the same
+      }
+      return rows;
     });
+  }
+
+  // Synced files used to be stored as lists of numbers, which are slow to read. The id has to stay: the sync cursor counts
+  // on it. Nothing else may be awaited in here, or the transaction would end.
+  async _filesToBlobs(db, ids) {
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    for (const id of ids) {
+      store.get(id).onsuccess = (ev) => {
+        const row = ev.target.result;
+        if (Array.isArray(row?.ciphertext)) store.put({ ...row, ciphertext: new Blob([new Uint8Array(row.ciphertext)]) });
+      };
+    }
+    await written(tx);
   }
 
   // Is there such a message? Without decrypting anything.
@@ -832,7 +854,13 @@ export class ChatStore {
       const cursor = ev.target.result;
       if (!cursor) return;
       if (cursor.value.seq === seq && cursor.value.pending && !final) {
-        cursor.update({ ...cursor.value, todo });
+        const { id, ...rest } = cursor.value;
+        if (rest.todo?.length === rest.of && todo.length < rest.of) {
+          // The first members have it, so rowsSince() gives it out from now on: it needs a new id, as below. The cursor
+          // meets it once more, then with the shorter todo.
+          cursor.delete();
+          tx.objectStore(STORE).add({ ...rest, todo });
+        } else cursor.update({ ...cursor.value, todo });
       } else if (cursor.value.seq === seq && cursor.value.pending) {
         // Integration fix on top of #166: rowsSince() cursors by the auto-increment `id`, so a row that is
         // flipped to delivered IN PLACE keeps its old (low) id -- if a newer row was already pushed in the
@@ -897,7 +925,7 @@ export class ChatStore {
       pending: false,
       kind: row.kind || 'text',
       iv: row.iv,
-      ciphertext: row.ciphertext,
+      ciphertext: row.kind === 'file' ? new Blob([new Uint8Array(row.ciphertext)]) : row.ciphertext,
       ...(row.kind === 'file' ? { fileName: row.fileName, fileMimeType: row.fileMimeType, fileSize: row.fileSize } : {}),
     };
     this.clock.observe(row.seq);

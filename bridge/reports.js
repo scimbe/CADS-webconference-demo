@@ -14,6 +14,9 @@ const mask = (text, max) => String(text ?? '').slice(0, max * 2)
   .replace(/\b[0-9a-f]{24,}\b/gi, '<key>').replace(/\b(\d{1,3}\.){3}\d{1,3}\b/g, '<ip>')
   .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:?)*/gi, '<ip>').slice(0, max);
 
+// Tells people apart in reports and logs, names nobody.
+const who = (email) => crypto.createHash('sha256').update(email).digest('hex').slice(0, 8);
+
 // Without `file` reports are off and the route answers 503.
 function createReports({ file, now = Date.now }) {
   const read = () => {
@@ -33,7 +36,7 @@ function createReports({ file, now = Date.now }) {
     const report = {
       at: new Date(now()).toISOString(),
       happened: Number.isFinite(at) && at > 0 && at < 8e15 ? new Date(at).toISOString() : undefined,
-      who: crypto.createHash('sha256').update(email).digest('hex').slice(0, 8), // tells people apart, names nobody
+      who: who(email),
       device: device && mask(device, 80), kind, app: mask(app, 40), system: mask(system, 300), detail: mask(detail, MAX_DETAIL),
       lines: Array.isArray(lines) ? lines.slice(-MAX_LINES).map((l) => mask(l, MAX_LINE)) : [],
     };
@@ -44,4 +47,4 @@ function createReports({ file, now = Date.now }) {
   return { enabled: !!file, add, sweep };
 }
 
-module.exports = { createReports };
+module.exports = { createReports, who };

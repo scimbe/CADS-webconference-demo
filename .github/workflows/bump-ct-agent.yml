@@ -86,8 +86,8 @@ jobs:
             was verified against it BEFORE this PR was opened (see the workflow run).
 
             Review before merging -- this pin flows straight into the live
-            `webconference-demo-agent` container AND `pkg/`'s wasm bundle. A redeploy
-            (`./run-demo.sh up`) after merge exercises the new native ct-agent build
-            for real before it reaches production.
+            `webconference-demo-agent` container AND `pkg/`'s wasm bundle. Merging deploys nothing:
+            follow README "Updating a running deployment" by hand, step 4 also with
+            `webconference-demo-agent`, and place a test call.
           branch: chore/bump-ct-agent
           delete-branch: true

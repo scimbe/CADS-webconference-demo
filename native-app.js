@@ -28,7 +28,7 @@
 //               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now) or 'failed'
 //               {type:'saved', ok}
 //               {type:'open', what:'callback', from}  a tap on "missed call"
-//               {type:'device', token, key}   where the bridge can wake this device
+//               {type:'device', token, key}   where the bridge can wake this device; can come more than once
 //               {type:'accept', channel}      the user answered on the app's own call screen
 //               {type:'dismiss', channel}     the user declined there; the app has already told the bridge
 //               {type:'back'}                 a back gesture, only sent while layers are open
@@ -46,6 +46,8 @@ const inFamilyApp = !!app;
 
 let device = null;
 let registered = false;     // the bridge can wake this device with a push
+let pushRetry = null;       // the timer for the next try
+const PUSH_RETRY_MS = [15000, 60000, 300000];
 let lastShared = '';
 let appInfo = null;         // {version, save}; stays null with an app from before 0.6.3
 let gotAppInfo = null;
@@ -57,9 +59,20 @@ function post(message) {
   app?.postMessage(JSON.stringify(message));
 }
 
+async function registerPush(identity, api, log, tries = 0) {
+  clearTimeout(pushRetry);
+  const mine = device;
+  const resp = await api('/push/register', { body: { email: identity.email, holderPub: identity.holderPub, app: appInfo?.version, ...mine } });
+  if (device !== mine) return; // a newer one has taken over, or nobody is signed in any more
+  if (!resp.error) { registered = true; return; }
+  log(`push registration failed (${resp.error}) -- calls only ring while the app is open`);
+  if (resp._status >= 400 && resp._status < 500 && resp._status !== 429) { registered = false; return; } // it will not change its mind
+  pushRetry = setTimeout(() => registerPush(identity, api, log, tries + 1), PUSH_RETRY_MS[Math.min(tries, PUSH_RETRY_MS.length - 1)]);
+}
+
 function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onOpen, onBackground, onMissed, onApp, onUpdate }) {
   if (!app) return;
-  app.onmessage = async (ev) => {
+  app.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     if (msg.type === 'accept') onAccept(msg.channel || null);
@@ -78,10 +91,9 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
     else if (msg.type === 'saved') savedAnswer?.(msg.ok === true);
     else if (msg.type === 'can-go-home') document.getElementById('kid-home-btn').hidden = false;
     else if (msg.type === 'device') {
+      if (device?.token !== msg.token || device.key !== msg.key) registered = false; // the same one again stays registered
       device = { token: msg.token, key: msg.key };
-      const resp = await api('/push/register', { body: { email: identity.email, holderPub: identity.holderPub, app: appInfo?.version, ...device } });
-      registered = !resp.error;
-      if (resp.error) log(`push registration failed (${resp.error}) -- calls only ring while the app is open`);
+      registerPush(identity, api, log);
     }
   };
   post({ type: 'hello' });
@@ -165,11 +177,13 @@ const SIGN_OUT_WAIT_MS = 5000;
 // Must run while the login is still valid, otherwise the bridge keeps ringing this device for the old account.
 async function signOutFamilyApp(email, api) {
   if (!app) return;
+  const token = device?.token;
+  device = null;
+  clearTimeout(pushRetry);
   // Without a network a request can hang for minutes, and the app must hear about it in any case.
   const ask = (path, body) => Promise.race([api(path, { body }), new Promise((r) => setTimeout(() => r({ error: 'no answer' }), SIGN_OUT_WAIT_MS))]);
-  if (device) await ask('/push/unregister', { email, token: device.token });
+  if (token) await ask('/push/unregister', { email, token });
   const resp = await ask('/device/sign-out', {});
-  device = null;
   registered = false;
   lastShared = '';
   post({ type: 'signed-out' });

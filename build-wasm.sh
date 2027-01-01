@@ -11,21 +11,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# scimbe/ct-agent has no tagged release newer than v0.3.0 yet (see that repo's own
-# Agent.Dockerfile comment) and its wasm/ member didn't exist before the workspace
-# restructure commit -- pinned by commit SHA until a release tag covers it. Bump
-# deliberately (bump-ct-agent.yml automates checking for a newer commit).
-#
-# CADS-webconference-demo#29: this pin MUST match Agent.Dockerfile's own
-# CT_AGENT_REF default and both compose files' -- the WASM build here is
-# the browser half of the same wire protocol the NATIVE ct-agent (built
-# from Agent.Dockerfile, run as webconference-demo-agent) speaks. All four
-# had drifted once before with no CI check catching it -- bump all four
-# together from now on.
-# Bumped 2026-08-13 (v0.4.8): the actual root cause of the CADS-flappy-demo
-# admission-stall saga -- the edge parks a lone pairing member for a 30s
-# TTL, but the client's own ADMISSION_EXCHANGE_TIMEOUT was only 15s. v0.4.8
-# raises it to 45s. See Agent.Dockerfile's comment for the full story.
+# The commit of the release in Agent.Dockerfile. The native agent speaks the same wire protocol, so all ct-agent
+# pins move together, through scripts/bump-ct-agent.sh; test/pins.test.mjs checks that they agree (issue #29).
 CT_AGENT_REF="${CT_AGENT_REF:-09ac2eefb9500ee0122d7afb7ff7321bd8b4c3a6}"
 OUT_DIR="$REPO_ROOT/pkg"
 WASM_BINDGEN_VERSION=0.2.126

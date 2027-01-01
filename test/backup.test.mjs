@@ -29,6 +29,7 @@ function roundTrip(suffix, backupKey, restoreKey) {
     const saved = run('backup.sh', ...keyArgs(backupKey), '-s', state, target);
     assert.equal(saved.status, 0, saved.stderr);
     assert.doesNotMatch(saved.stdout + saved.stderr, /geheim|passwort/);
+    assert.equal(/not encrypted/.test(saved.stderr), !backupKey);
     const [file] = backups(target);
     assert.ok(file.endsWith(suffix), file);
     if (backupKey) assert.notEqual(spawnSync('tar', ['-tzf', path.join(target, file)]).status, 0, 'readable without the key');

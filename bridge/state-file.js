@@ -23,21 +23,23 @@ function loadJson(file, valid, onDamage = () => {}) {
     return value;
   };
   try { return read(file); } catch (e) {
-    if (e.code === 'ENOENT') return undefined;
+    const missing = e.code === 'ENOENT';
+    if (missing && !fs.existsSync(`${file}.bak`)) return undefined; // never had one
     // not e.message: a parse error quotes part of the content
     console.error(`bridge: could not load ${file} (${e.code || e.name})`);
+    if (!missing) setAside(file);
   }
-  setAside(file);
   onDamage();
-  try {
-    const value = read(`${file}.bak`);
-    fs.copyFileSync(`${file}.bak`, file);
-    console.error(`bridge: loaded the previous version, ${file}.bak`);
-    return value;
-  } catch (_) {
+  let value;
+  try { value = read(`${file}.bak`); } catch (_) {
     console.error(`bridge: no usable ${file}.bak -- starting without this state`);
     return undefined;
   }
+  console.error(`bridge: loaded the previous version, ${file}.bak`);
+  try { fs.copyFileSync(`${file}.bak`, file); } catch (e) {
+    console.error(`bridge: could not copy it back to ${file}: ${e.message}`); // a full disk; the content is good all the same
+  }
+  return value;
 }
 
 function keepAsBackup(file, asCopy) {

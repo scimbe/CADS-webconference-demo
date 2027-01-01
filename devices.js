@@ -36,7 +36,7 @@ async function refresh() {
       if (result.error) { log(`lock device: ${result.error}`); list.prepend(row(t('{name} could not be locked. Please try again.', { name: device.name }))); } else await refresh();
       lock.disabled = false;
     });
-    return row(`${device.name} · ${device.email} · ${t('last used {date}', { date: new Date(device.lastUsedAt).toLocaleDateString() })}`, lock);
+    return row(`${device.name} · ${device.email} · ${device.app ? `Familienruf ${device.app} · ` : ''}${t('last used {date}', { date: new Date(device.lastUsedAt).toLocaleDateString() })}`, lock);
   }));
   if (!resp.devices.length) list.replaceChildren(row(t('No devices.')));
 }

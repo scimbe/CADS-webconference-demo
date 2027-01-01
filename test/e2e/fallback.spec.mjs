@@ -162,6 +162,41 @@ for (const timeoutMs of [10000, 4000]) {
   });
 }
 
+test('the chat of a call shows its history once, also after the switch, and files by their name', async ({ browser }) => {
+  test.setTimeout(60000);
+  h.config.fallback = { enabled: true, timeoutMs: 3000 };
+  const links = await h.newCall();
+  const emails = { caller: 'oma@x.com', callee: 'mia@x.com' };
+  const peers = await Promise.all(['callee', 'caller'].map(async (role) => {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await ctx.newPage();
+    await page.addInitScript(probe, { tone: TONE[role], blockIce: true, holeAfterSwitchMs: 0 });
+    await page.goto(new URL('/play-frame.html', links[role]).href);
+    await page.evaluate(async ({ me, peer, key }) => { // an earlier chat, and what a call started on this page leaves behind
+      const { ChatStore } = await import('/chatStore.js');
+      const store = new ChatStore({ email: me, holderPriv: key });
+      await store.record({ peerEmail: peer, from: 'peer', seq: 1, received: true, text: 'von gestern' });
+      await store.record({ peerEmail: peer, from: 'peer', seq: 2, received: true, kind: 'file', fileName: 'Bild.png', fileMimeType: 'image/png', fileSize: 3, fileBytes: new Uint8Array(3) });
+      sessionStorage.setItem('ct-webconference-call-emails', JSON.stringify({ myEmail: me, peerEmail: peer }));
+    }, { me: emails[role], peer: emails[role === 'caller' ? 'callee' : 'caller'], key: new URL(links[role]).searchParams.get('holderPriv') });
+    await page.goto(links[role]);
+    return { ctx, page };
+  }));
+  const [callee, caller] = peers;
+  await onChannel({ caller, callee });
+  for (const p of peers) {
+    await expect(p.page.locator('#chat-send')).toBeEnabled({ timeout: 15000 });
+    await p.page.waitForTimeout(500);
+    const lines = await p.page.locator('#chat-log .chat-msg.peer div:first-child').allTextContents();
+    expect(lines).toEqual(['von gestern', '📎 Bild.png']);
+  }
+  await caller.page.evaluate(async () => { // from another tab of the same person
+    new BroadcastChannel('ct-webconference-chat:oma@x.com').postMessage({ peerEmail: 'mia@x.com', from: 'peer', seq: 3, ts: 1, kind: 'file', fileName: 'Zwei.png', blob: new Blob(['x']) });
+  });
+  await expect(caller.page.locator('#chat-log .chat-msg.peer', { hasText: '📎 Zwei.png' })).toHaveCount(1);
+  for (const p of peers) await p.ctx.close();
+});
+
 test('ICE blocked, long limit: ICE "failed" itself triggers the switch, without an ICE restart first', async ({ browser }) => {
   test.setTimeout(120000);
   h.config.fallback = { enabled: true, timeoutMs: 60000 };

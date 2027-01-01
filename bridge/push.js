@@ -35,9 +35,10 @@ function parseServiceAccount(text) {
   return null;
 }
 
-function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.com' }) {
+// passValid: tells whether a device pass can still sign its device in.
+function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.com', passValid = () => true }) {
   const account = parseServiceAccount(serviceAccount);
-  // email -> [{ token, key, holderPub, passId, updatedAt }]. holderPub is kept because the bridge's directory is lost on a
+  // email -> [{ token, key, holderPub, passId, app, updatedAt }]. holderPub is kept because the bridge's directory is lost on a
   // restart, and a closed app cannot register again until it has been woken.
   const devices = new Map();
   for (const [email, list] of Object.entries(loadJson(file, isObject) || {})) if (Array.isArray(list)) devices.set(email, list);
@@ -156,6 +157,9 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
     return attempt(0);
   }
 
+  // Without a valid pass, answering would lead to the login page. Mail still goes there: opening the app and signing in helps.
+  const canAnswer = (d) => !d.passId || passValid(d.passId);
+
   // Resolves to whether FCM accepted the message for at least one device. Accepted is not the same as delivered.
   // Only devices holding `holderPub` are addressed: the grant is minted for that key, no other device can use it.
   // wanted: asked before every try, false if the message has become pointless.
@@ -164,15 +168,18 @@ function createPush({ serviceAccount, file, apiBase = 'https://fcm.googleapis.co
   const sendAll = (email, message, ttlSeconds) => sendTo(email, () => true, message, ttlSeconds);
   async function sendTo(email, match, message, ttlSeconds, { priority = 'HIGH', wanted = () => true } = {}) {
     if (!account) return false;
-    const targets = (devices.get(email) || []).filter(match);
+    const targets = (devices.get(email) || []).filter((d) => match(d) && (message.type !== 'call' || canAnswer(d)));
     const results = await Promise.all(targets.map((d) => deliver(email, d.token, message, ttlSeconds, priority, wanted)));
     return results.includes(true);
   }
 
   // The key to mint a grant for when the directory does not know this email (closed app, bridge restarted).
-  const holderPubOf = (email) => (account ? devices.get(email)?.at(-1)?.holderPub : undefined);
+  const holderPubOf = (email) => (account ? devices.get(email)?.findLast(canAnswer)?.holderPub : undefined);
 
-  return { enabled: !!account, register, unregister, dropPass, send, sendAll, holderPubOf };
+  // The app version a device named when it registered, if it did.
+  const appOf = (passId) => [...devices.values()].flat().findLast((d) => d.passId === passId)?.app;
+
+  return { enabled: !!account, register, unregister, dropPass, send, sendAll, holderPubOf, appOf };
 }
 
 module.exports = { createPush };

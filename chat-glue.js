@@ -726,6 +726,9 @@ async function autoAcceptChatDelivery(incoming, identity) {
   }
 }
 
+// How a message stands in the chat of a call: a file by its name only.
+const chatLine = (m) => (m.kind === 'file' ? `📎 ${m.fileName || t('A file')}` : m.text);
+
 // chatStore/peerEmail are both optional (see startCallFromIdentity's
 // comment -- a manually-built call link has no identity to key a store to).
 // When present: past history for this contact is loaded and rendered
@@ -752,10 +755,10 @@ function setupChatChannel(channel, localHasCamera, chatStore, peerEmail) {
   let unsubscribeOnMessage = null;
   if (chatStore && peerEmail) {
     chatStore.history(peerEmail).then((history) => {
-      for (const m of history) addChatMessage(m.text, m.from);
+      for (const m of history) addChatMessage(chatLine(m), m.from);
     });
     unsubscribeOnMessage = chatStore.onMessage((msg) => {
-      if (msg.peerEmail === peerEmail.toLowerCase()) addChatMessage(msg.text, msg.from);
+      if (msg.peerEmail === peerEmail.toLowerCase()) addChatMessage(chatLine(msg), msg.from);
     });
   }
   channel.addEventListener('open', () => {
@@ -863,6 +866,7 @@ export {
   deliveryInFlight,
   tryBackgroundDeliver,
   autoAcceptChatDelivery,
+  chatLine,
   setupChatChannel,
   dialerChatStore,
   setDialerChatStore,

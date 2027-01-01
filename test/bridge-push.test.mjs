@@ -327,6 +327,93 @@ test('without a service account everything stays as it was', async () => {
   }
 });
 
+// -> the cookie of a new device pass
+async function signIn(b, as) {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const { body: { code } } = await post(b, '/api/device/handover', { challenge: crypto.createHash('sha256').update(verifier).digest('base64url') }, as);
+  const resp = await fetch(`${b}/api/device/redeem`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, verifier }) });
+  return resp.headers.get('set-cookie').split(';')[0];
+}
+const registerWith = (b, cookie, over = {}) => fetch(`${b}/api/push/register`, {
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-gate-email': 'oma@x.com', cookie },
+  body: JSON.stringify({ email: 'oma@x.com', token: TOKEN, key: KEY, holderPub: OMA, ...over }),
+});
+const reachable = async (b) => (await (await fetch(`${b}/api/contacts?emails=oma@x.com`)).json()).contacts[0].reachable;
+
+test('a device whose pass has run out does not ring and is not reachable, but still hears of mail', async () => {
+  await withPush(async ({ env, google }) => {
+    const passes = path.join(path.dirname(env.WEBCONFERENCE_PUSH_DEVICES_FILE), 'device-passes.json');
+    const withPasses = { ...env, WEBCONFERENCE_DEVICE_PASSES_FILE: passes };
+    await withBridge(withPasses, async (b) => {
+      await registerWith(b, await signIn(b, 'oma@x.com'));
+      await registerMama(b);
+      assert.equal(await reachable(b), true);
+      assert.equal((await call(b)).body.status, 'ringing');
+    });
+    const stored = JSON.parse(fs.readFileSync(passes, 'utf8'));
+    for (const pass of Object.values(stored)) pass.lastUsedAt -= 91 * 24 * 3600 * 1000;
+    fs.writeFileSync(passes, JSON.stringify(stored));
+    google.sent.length = 0;
+    await withBridge(withPasses, async (b) => {
+      await registerMama(b);
+      assert.equal(await reachable(b), false);
+      assert.equal((await call(b)).body.status, 'offline');
+      assert.equal(google.sent.length, 0);
+      await post(b, '/api/contact-requests', { fromEmail: 'mama@x.com', toEmail: 'oma@x.com' }, 'mama@x.com');
+      await until(() => google.sent.length === 1);
+      assert.equal(decrypt(google.sent[0].data.e).type, 'mail');
+      // a second device without a pass, for example a browser login: that one can answer
+      await registerDevice(b, { token: `${TOKEN}-2`, holderPub: 'c'.repeat(64) });
+      assert.equal(await reachable(b), true);
+      assert.equal((await call(b)).body.status, 'ringing');
+      assert.deepEqual(google.sent.slice(1).map((m) => m.token), [`${TOKEN}-2`]);
+    });
+    // passes switched off: as before
+    await withBridge(env, async (b) => {
+      await post(b, '/api/push/unregister', { email: 'oma@x.com', token: `${TOKEN}-2` }, 'oma@x.com');
+      assert.equal(await reachable(b), true);
+    });
+  });
+});
+
+test('the eleventh sign-in: the device that lost its pass stops ringing, an older one that can answer is called', async () => {
+  await withPush(async ({ env, google }) => {
+    const passes = path.join(path.dirname(env.WEBCONFERENCE_PUSH_DEVICES_FILE), 'device-passes.json');
+    const withPasses = { ...env, WEBCONFERENCE_DEVICE_PASSES_FILE: passes };
+    await withBridge(withPasses, async (b) => {
+      const first = await signIn(b, 'oma@x.com');
+      await new Promise((r) => setTimeout(r, 5)); // the first one must be the oldest
+      const kept = await signIn(b, 'oma@x.com');
+      await registerWith(b, kept, { token: `${TOKEN}-2`, holderPub: 'c'.repeat(64) });
+      await registerWith(b, first);
+    });
+    await withBridge(withPasses, async (b) => { // a new start: ten sign-ins a minute are the limit
+      await registerMama(b);
+      for (let i = 0; i < 9; i++) await signIn(b, 'oma@x.com');
+      google.sent.length = 0;
+      assert.equal((await call(b)).body.status, 'ringing');
+      assert.deepEqual(google.sent.map((m) => m.token), [`${TOKEN}-2`]);
+    });
+  });
+});
+
+test('the device list names the app version of a device that told it', async () => {
+  await withPush(async ({ env }) => {
+    const passes = path.join(path.dirname(env.WEBCONFERENCE_PUSH_DEVICES_FILE), 'device-passes.json');
+    await withBridge({ ...env, WEBCONFERENCE_DEVICE_PASSES_FILE: passes }, async (b) => {
+      const list = async () => (await (await fetch(`${b}/api/device/list`, { headers: { 'x-gate-email': 'oma@x.com' } })).json()).devices;
+      const cookie = await signIn(b, 'oma@x.com');
+      assert.equal('app' in (await list())[0], false);
+      await registerWith(b, cookie);
+      assert.equal('app' in (await list())[0], false); // an app that names no version
+      await registerWith(b, cookie, { app: '0.8.0' });
+      await signIn(b, 'oma@x.com');
+      assert.deepEqual((await list()).map((d) => d.app).sort(), ['0.8.0', undefined]);
+      assert.doesNotMatch(fs.readFileSync(passes, 'utf8'), /0\.8\.0/);
+    });
+  });
+});
+
 test('a locked device is not woken any more', async () => {
   await withPush(async ({ env, google }) => {
     const passes = path.join(path.dirname(env.WEBCONFERENCE_PUSH_DEVICES_FILE), 'device-passes.json');
