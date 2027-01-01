@@ -500,10 +500,10 @@ function sayStorageFull() {
   });
 }
 
-// A child's tablet stays still. While the page is not on the screen the app's notification does this.
+// A child's tablet stays still. The Android app vibrates by itself.
 function newMessage() {
   playMessageSound();
-  if (!kidMode() && !document.hidden) buzz([250, 150, 250]);
+  if (!inFamilyApp && !kidMode() && !document.hidden) buzz([250, 150, 250]);
 }
 // Runs something that stores a message, and says so if there is no room for it.
 async function storing(work) {

@@ -4,12 +4,13 @@ import { log } from './ui-dom.js';
 import { filterStats } from './video-filters.js';
 
 const EVERY_MS = 10000;
+const FIRST_MS = 3000; // many calls of a child are over after a few seconds
 const short = (v) => (typeof v === 'number' ? Number(v.toPrecision(3)) : v ?? null);
 
 function watchCallHealth(pc, media) {
   if (media.kind !== 'media') return;
   let before = {};
-  const timer = setInterval(async () => {
+  const look = async () => {
     if (pc.connectionState === 'closed') { clearInterval(timer); return; }
     const now = {}, out = {};
     try {
@@ -29,7 +30,9 @@ function watchCallHealth(pc, media) {
     const f = filterStats();
     if (f) out.filter = [f.filter, `${short(f.fps)} fps`, `level ${f.level}`, `detect ${short(f.detectMs)} ms`, `${f.faces} faces`, Object.values(f.delegate ?? {}).join('+')].join(', ');
     log(`call-health ${JSON.stringify(out)}`);
-  }, EVERY_MS);
+  };
+  setTimeout(look, FIRST_MS);
+  const timer = setInterval(look, EVERY_MS);
 }
 
 export { watchCallHealth };

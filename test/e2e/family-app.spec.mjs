@@ -467,6 +467,13 @@ test('a new version of the website: the button loads it, and an unused app does 
     await page.locator('#app-update-btn').click();
     await expect.poll(() => state.sent.some((m) => m.type === 'check-update')).toBe(true);
     expect(await same()).toBe(true);
+    // the vibration test: only with an app that can, and it says what is in the way
+    await expect(page.locator('#buzz-test')).toBeHidden();
+    await message(page, { type: 'app', version: '0.9.1', buzz: true });
+    await page.locator('#buzz-test button').click();
+    await expect.poll(() => state.sent.some((m) => m.type === 'test-buzz')).toBe(true);
+    await message(page, { type: 'buzz', why: 'silent' });
+    await expect(page.locator('#buzz-state')).toContainText('set to silent');
     version = 'b'.repeat(32);
     await page.locator('#app-update-btn').click();
     await expect.poll(same).toBe(false);

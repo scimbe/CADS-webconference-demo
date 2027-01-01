@@ -37,7 +37,7 @@ import { setupGroups, allGroups, listedGroups, shownGroups, authorShown, GROUPS_
 import { setupReactions, loadReactions, cardsIn, deliverReactions } from './reactions.js';
 import { offerGroups } from './group-ui.js';
 import { enterPracticeMode } from './practice-mode.js';
-import { inFamilyApp, wakesByPush, connectFamilyApp, reportCallGone, goToHomePage, checkForUpdate, openAppSettings } from './native-app.js';
+import { inFamilyApp, wakesByPush, connectFamilyApp, reportCallGone, goToHomePage, testBuzz, checkForUpdate, openAppSettings } from './native-app.js';
 import { setupMissedCalls, noteMissed, missedSeen } from './missed-calls.js';
 import { reportLastCall, setAppVersion } from './reports.js';
 import { keepWebFresh, isNewWebThere, inUse } from './web-version.js';
@@ -121,6 +121,14 @@ async function exitSimpleModeWithPin(identity) {
 const OLD_APP_MS = 4000;
 const REGISTER_WAIT_MS = 5000;
 let oldApp = 0;
+const BUZZ_STATES = {
+  ok: t('It should have vibrated just now.'),
+  silent: t('Your phone is set to silent. Please switch it to ring or vibrate.'),
+  dnd: t('“Do not disturb” is on. Please switch it off.'),
+  off: t('Vibration is switched off in the Android settings: Sound and vibration.'),
+  messages: t('Calls vibrate. For messages it is switched off in the Android settings of Familienruf: Notifications.'),
+  none: t('This device cannot vibrate.'),
+};
 const UPDATE_STATES = {
   current: t('✓ Everything is up to date'), loading: t('A new version is being loaded …'), failed: t('That did not work. Please try again later.'),
   ready: t('The new version is ready. Android may ask once whether to install it.'),
@@ -794,7 +802,7 @@ async function runDialer(identity, { verified = false } = {}) {
     },
     onBack: goBack,
     onMissed: (calls) => calls.forEach((c) => missedCall(c.from, c.at)),
-    onApp: ({ version, save, notify }) => {
+    onApp: ({ version, save, notify, buzz: canBuzz }) => {
       clearTimeout(oldApp);
       oldApp = 0;
       for (const b of outdated) b.hidden = true;
@@ -806,7 +814,9 @@ async function runDialer(identity, { verified = false } = {}) {
       document.getElementById('app-muted').hidden = notify !== false;
       for (const b of silent) b.hidden = notify !== false;
       document.getElementById('gallery-row').hidden = !save || kidMode();
+      document.getElementById('buzz-test').hidden = !canBuzz || kidMode();
     },
+    onBuzz: (why) => { document.getElementById('buzz-state').textContent = BUZZ_STATES[why] || ''; },
     onUpdate: (state) => { document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || ''; },
     onOpen: (wanted) => {
       inUse();
@@ -859,6 +869,7 @@ async function runDialer(identity, { verified = false } = {}) {
     for (const b of outdated) b.hidden = false;
     document.getElementById('app-section').hidden = false;
   }, OLD_APP_MS);
+  document.getElementById('buzz-test').querySelector('button').onclick = testBuzz;
   document.getElementById('app-update-btn').onclick = async () => {
     const state = document.getElementById('app-update-state');
     state.textContent = t('Looking …');

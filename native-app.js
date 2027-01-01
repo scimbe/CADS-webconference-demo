@@ -13,6 +13,7 @@
 //               {type:'missed-seen', from}     somebody has seen that this person called
 //               {type:'open-settings', what}   'app' or 'notifications': open Android's settings for this app (from 0.7.0)
 //               {type:'check-update'}          look for a new version now, answered with 'update'
+//               {type:'test-buzz'}             vibrate once, answered with 'buzz' (from 0.9.1)
 //               {type:'save', name, mime, size}, then {type:'save-part', data} in base64 until size is reached: put a
 //                                              file into the device's gallery or downloads; each answered with 'saved'
 //               {type:'share-taken'}           a shared picture is sent or dropped, url is not needed any more
@@ -30,6 +31,8 @@
 //               {type:'missed', calls: [{from, at}]}  calls nobody answered while this client was not running
 //               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now) or 'failed'
 //               {type:'saved', ok}
+//               {type:'buzz', why}            'ok', or what keeps the device from vibrating: 'silent', 'dnd', 'off' (Android's
+//                                              main switch), 'messages' (only for those) or 'none' (it cannot)
 //               {type:'open', what:'callback', from}  a tap on "missed call"
 //               {type:'device', token, key}   where the bridge can wake this device; can come more than once
 //               {type:'accept', channel}      the user answered on the app's own call screen
@@ -75,7 +78,7 @@ async function registerPush(identity, api, log, tries = 0) {
   pushRetry = setTimeout(() => registerPush(identity, api, log, tries + 1), PUSH_RETRY_MS[Math.min(tries, PUSH_RETRY_MS.length - 1)]);
 }
 
-function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onOpen, onBackground, onMissed, onApp, onUpdate }) {
+function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onOpen, onBackground, onMissed, onApp, onUpdate, onBuzz }) {
   if (!app) return;
   app.onmessage = (ev) => {
     let msg;
@@ -93,6 +96,7 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
       onApp(msg);
     }
     else if (msg.type === 'update') onUpdate(msg.state);
+    else if (msg.type === 'buzz') onBuzz(msg.why);
     else if (msg.type === 'saved') savedAnswer?.(msg.ok === true);
     else if (msg.type === 'can-speak') canRead?.();
     else if (msg.type === 'can-go-home') document.getElementById('kid-home-btn').hidden = false;
@@ -137,6 +141,7 @@ function whenItCanRead(then) {
   post({ type: 'can-speak' });
 }
 const reportMissedSeen = (from) => post({ type: 'missed-seen', from });
+const testBuzz = () => post({ type: 'test-buzz' });
 const checkForUpdate = () => post({ type: 'check-update' });
 
 // what: 'app' (camera, microphone) or 'notifications'. An app from before 0.7.0 ignores the message, so say the way.
@@ -212,4 +217,4 @@ async function signOutFamilyApp(email, api) {
   });
 }
 
-export { reportCards, readAloud, whenItCanRead, wakesByPush, reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };
+export { reportCards, readAloud, whenItCanRead, wakesByPush, reportCallOver, reportCallWith, reportMissedSeen, testBuzz, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };
