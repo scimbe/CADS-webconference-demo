@@ -18,6 +18,9 @@
 //               {type:'share-taken'}           a shared picture is sent or dropped, url is not needed any more
 //               {type:'opened'}                the page has taken over what 'open' asked for
 //               {type:'kid-state', state}      kids' mode: 'calling', 'mirror' or 'idle'
+//               {type:'cards', waiting}        kids' mode: whether a message from Mama or Papa has not been shown yet
+//               {type:'speak', text}           read this aloud; empty: be quiet
+//               {type:'can-speak'}             can this device read aloud? Only a yes is answered, with the same type
 //               {type:'kid-leave', result, home}  kids' mode: done, back to where the child came from; result 'unanswered'
 //                                              if nobody could be reached; home: the child asked to leave, so leave
 //                                              even if it opened this app itself
@@ -37,6 +40,7 @@
 //               {type:'open', what:'share', url, name, size}  another app shares a picture or video: fetch it from url.
 //                                              Not only in kids' mode, like the next one
 //               {type:'open', what:'mail', from}  the user tapped the message about something new from that person
+//               {type:'open', what:'card'}    kids' mode: show what Mama or Papa have sent, then 'kid-leave' (from 0.9.0)
 //               {type:'can-go-home'}          the app understands 'home' above (from 0.5.2)
 import { showAlertOverlay } from './ui-dom.js';
 import { t } from './texts.js';
@@ -53,6 +57,7 @@ let appInfo = null;         // {version, save}; stays null with an app from befo
 let gotAppInfo = null;
 const appInfoCame = new Promise((r) => { gotAppInfo = r; });
 let savedAnswer = null;
+let canRead = null;
 const SETTINGS_KEY = 'ct-webconference-app-settings'; // the call page never says 'hello', so it knows this from the start page
 
 function post(message) {
@@ -89,6 +94,7 @@ function connectFamilyApp({ identity, api, log, onAccept, onDismiss, onBack, onO
     }
     else if (msg.type === 'update') onUpdate(msg.state);
     else if (msg.type === 'saved') savedAnswer?.(msg.ok === true);
+    else if (msg.type === 'can-speak') canRead?.();
     else if (msg.type === 'can-go-home') document.getElementById('kid-home-btn').hidden = false;
     else if (msg.type === 'device') {
       if (device?.token !== msg.token || device.key !== msg.key) registered = false; // the same one again stays registered
@@ -118,6 +124,18 @@ function setBackAvailable(open) {
 
 const reportKidState = (state) => post({ type: 'kid-state', state });
 const leaveKidScreen = (result) => post({ type: 'kid-leave', result });
+const reportCards = (waiting) => post({ type: 'cards', waiting });
+let reading = false;
+function readAloud(text) {
+  if (!text && !reading) return;
+  reading = !!text;
+  post({ type: 'speak', text });
+}
+// Runs `then` if this device can read aloud without the network; an app before 0.9.0 and a browser never answer.
+function whenItCanRead(then) {
+  canRead = then;
+  post({ type: 'can-speak' });
+}
 const reportMissedSeen = (from) => post({ type: 'missed-seen', from });
 const checkForUpdate = () => post({ type: 'check-update' });
 
@@ -194,4 +212,4 @@ async function signOutFamilyApp(email, api) {
   });
 }
 
-export { wakesByPush, reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };
+export { reportCards, readAloud, whenItCanRead, wakesByPush, reportCallOver, reportCallWith, reportMissedSeen, checkForUpdate, openAppSettings, canSave, saveToDevice, inFamilyApp, connectFamilyApp, shareContacts, reportCallGone, reportKidState, leaveKidScreen, reportShareTaken, goToHomePage, setBackAvailable, signOutFamilyApp };

@@ -1,8 +1,9 @@
 // Sending pictures, videos, stickers and spoken messages without a chat, and looking at what came in: for the kids' mode,
 // for the simple view, and for "share" from another Android app. Like kid.js: pictures and colours carry the meaning.
+// A new message from Mama or Papa comes up by itself once, as a card to put away.
 // A family group has a screen of its own here: its newest message, and what is made there goes to that group at once.
 import { round, row, show, person } from './kid.js';
-import { leaveKidScreen, reportShareTaken } from './native-app.js';
+import { leaveKidScreen, reportShareTaken, reportCards, readAloud, whenItCanRead } from './native-app.js';
 import { kidMode, portrait, mapFor } from './kid-store.js';
 import { openStickerPicker, stickerNode } from './stickers.js';
 import { openChatCamera, openVoice, voicePlayer, stopVoice } from './chat-camera.js';
@@ -54,6 +55,7 @@ function clean() {
   empty = false;
   reactionRow = null;
   stopVoice();
+  readAloud('');
   stage.querySelectorAll('video').forEach((v) => v.pause());
   urls.forEach((u) => URL.revokeObjectURL(u));
   urls = [];
@@ -65,7 +67,7 @@ function close() {
   stage.replaceChildren();
   const then = onClose;
   onClose = null;
-  then?.();
+  if (then) then(); else nextCard();
 }
 const home = () => round('🏠', t('Back'), 'light', close);
 
@@ -169,6 +171,35 @@ function groupTools(address) {
   return tools;
 }
 
+// What a message says or shows, and the mark of its group.
+async function contentOf(message) {
+  // from somebody whose group this device does not know, or knew nothing of then: the name is in the message
+  const { mark, rest } = splitMark((message.kind === 'file' ? message.fileName : message.text) || '');
+  let what;
+  if (message.kind === 'file') {
+    const blob = message.blob || await message.load().catch(() => null);
+    if (blob && /^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/|audio\/)/.test(blob.type)) return { mark, blob };
+    what = document.createElement('p');
+    what.textContent = `📎 ${rest || t('file')}`;
+  } else {
+    what = stickerNode(rest);
+    if (!what) { what = document.createElement('p'); what.className = 'kid-post-text'; what.textContent = rest; return { mark, what, words: rest }; }
+  }
+  return { mark, what };
+}
+function sender(email, where) {
+  const who = person(email, me.email);
+  const from = document.createElement('div');
+  from.className = 'kid-post-from';
+  from.append(...who.parts);
+  if (where) {
+    const small = document.createElement('small');
+    small.textContent = where;
+    who.parts[1].append(small);
+  }
+  return { name: who.name, from };
+}
+
 // The hearts and thumbs under somebody's message. What is tapped shows at once; storing it follows.
 function reactionButtons(m) {
   const box = document.createElement('div');
@@ -211,6 +242,7 @@ async function openPost({ leave = false, address = null } = {}) {
     localStorage.removeItem(newsKey());
     showNews();
   }
+  keepCards(address ? cards().filter((c) => !c.startsWith(`${address}|`)) : []); // whoever looks needs no card
   if (!all.length) {
     const note = document.createElement('h1');
     note.textContent = t('No mail yet');
@@ -225,34 +257,16 @@ async function openPost({ leave = false, address = null } = {}) {
     const m = all[i];
     const card = !!m.reaction;
     const message = card ? m.message : m;
-    const who = person(card ? m.by : m.author || m.peerEmail, me.email);
     const group = groupOf(m.peerEmail);
     if (group) setGroupNews(m.peerEmail, false);
-    // from somebody whose group this device does not know, or knew nothing of then: the name is in the message
-    const { mark, rest } = splitMark((message.kind === 'file' ? message.fileName : message.text) || '');
-    let what;
-    if (message.kind === 'file') {
-      const blob = message.blob || await message.load().catch(() => null);
-      if (turn !== round_) return;
-      if (blob && /^(image\/(png|jpeg|gif|webp|bmp|avif)|video\/|audio\/)/.test(blob.type)) what = media(blob);
-      else { what = document.createElement('p'); what.textContent = `📎 ${rest || t('file')}`; }
-    } else {
-      what = stickerNode(rest);
-      if (!what) { what = document.createElement('p'); what.className = 'kid-post-text'; what.textContent = rest; }
-    }
-    const from = document.createElement('div');
-    from.className = 'kid-post-from';
-    from.append(...who.parts);
-    if (!address && (group || (mark && !card))) {
-      const where = document.createElement('small');
-      where.textContent = group ? `${group.emoji} ${group.name}` : mark;
-      who.parts[1].append(where);
-    }
-    const parts = [from, what];
-    let label = t('From {name}', { name: who.name });
+    const { mark, blob, what } = await contentOf(message);
+    if (turn !== round_) return;
+    const { name: who, from } = sender(card ? m.by : m.author || m.peerEmail, !address && (group ? `${group.emoji} ${group.name}` : !card && mark));
+    const parts = [from, blob ? media(blob) : what];
+    let label = t('From {name}', { name: who });
     if (card) {
       const name = REACTIONS.find(([emoji]) => emoji === m.reaction)[1];
-      label = t('{name} answers your message: {what}', { name: who.name, what: name });
+      label = t('{name} answers your message: {what}', { name: who, what: name });
       const big = document.createElement('span');
       big.className = 'kid-answer';
       big.textContent = m.reaction;
@@ -274,6 +288,101 @@ async function openPost({ leave = false, address = null } = {}) {
     show(stage, kind, label, ...parts, row(newer, home(), older));
   };
   at(0);
+}
+
+// ---- The card: what Mama or Papa have just sent, over whatever is on the screen, once, until it is put away. Who that is
+// a grown-up chooses in the menu of the contact (contacts.js). In the Android app it comes up over the tablet's home page.
+
+const CARDS_MAX = 3;      // more than these at once: the newest alone, the others wait in the post
+let leaving = false;      // the app came to the front only for the card and goes back afterwards
+const cardsKey = () => `ct-webconference-cards-waiting:${me.email.toLowerCase()}`;
+const cards = () => { try { return JSON.parse(localStorage.getItem(cardsKey())) || []; } catch (_) { return []; } };
+function keepCards(list) {
+  localStorage.setItem(cardsKey(), JSON.stringify(list));
+  reportCards(list.length > 0);
+}
+const cardOf = (m) => `${m.peerEmail.toLowerCase()}|${(m.author || '').toLowerCase()}|${m.seq}`;
+const nothingElse = () => (leaving || !document.hidden) && !document.getElementById('simple-screen').hidden
+  && ['kid-stage', 'kid-post', 'kid-ring', 'chat-camera', 'confirm-overlay'].every((id) => document.getElementById(id).hidden);
+
+// Says whether this message gets a card.
+function cardArrived(m, from) {
+  if (!me || !kidMode() || !mapFor('cards', me.email).get(from)) return false;
+  keepCards([...cards(), cardOf(m)]);
+  nextCard();
+  return true;
+}
+
+function nextCard() {
+  if (!me || !kidMode() || !cards().length || !nothingElse()) return false;
+  showCard();
+  return true;
+}
+
+async function showCard() {
+  clean();
+  const mine = round_;
+  const waiting = cards();
+  const many = waiting.length > CARDS_MAX;
+  const id = waiting.at(many ? -1 : 0);
+  const putAway = () => {
+    keepCards(many ? cards().filter((c) => !waiting.includes(c)) : cards().filter((c) => c !== id));
+    if (!nextCard()) leaveAfterCards();
+  };
+  const m = (await me.received()).find((one) => !one.reaction && cardOf(one) === id);
+  if (mine !== round_) return;
+  if (!m) { putAway(); return; } // deleted, or from somebody the child does not see any more
+  const { mark, blob, what, words } = await contentOf(m);
+  if (mine !== round_) return;
+  const group = groupOf(m.peerEmail);
+  const { name, from } = sender(m.author || m.peerEmail, group ? `${group.emoji} ${group.name}` : mark);
+  const parts = [from, blob ? media(blob) : what];
+  if (many) {
+    const more = document.createElement('p');
+    more.textContent = t('📬 There is more in your post');
+    parts.push(more);
+  }
+  const ok = round('✔', t('Put away'), 'green', close);
+  ok.classList.add('kid-put-away');
+  const buttons = row(ok);
+  if (words) {
+    const ear = round('👂', t('Read aloud'), 'light', () => readAloud(words));
+    ear.hidden = true;
+    buttons.prepend(ear);
+    whenItCanRead(() => { ear.hidden = false; });
+  }
+  onClose = putAway;
+  show(stage, 'kid-post kid-note', t('From {name}', { name }), ...parts, buttons);
+}
+
+function leaveAfterCards() {
+  if (!leaving) return;
+  leaving = false;
+  leaveKidScreen();
+}
+
+// The app has come to the front for it. `pickUp` fetches the message, which may not be here yet.
+async function openCards(pickUp) {
+  if (!kidMode()) { leaveKidScreen(); return; }
+  leaving = true;
+  hideCard(); // or whatever was left open here
+  await pickUp();
+  if (!leaving || !stage.hidden || nextCard()) return;
+  reportCards(cards().length > 0);
+  leaveAfterCards();
+}
+
+// Something more urgent needs the screen. The card is not put away and comes again.
+function hideCard() {
+  onClose = null;
+  if (stage.hidden) { clean(); return; }
+  clean();
+  stage.hidden = true;
+  stage.replaceChildren();
+}
+function makeWay() {
+  leaving = false;
+  if (stage.hidden || stage.classList.contains('kid-note')) hideCard();
 }
 
 const showNews = () => openBtn.toggleAttribute('data-news', localStorage.getItem(newsKey()) === '1');
@@ -298,9 +407,14 @@ function setupPost(wiring) {
   openBtn.onclick = () => openPost();
   onReaction((which) => { if (reactionRow && isSameMessage(reactionRow.message, which)) reactionRow.draw(); }); // from an own other device
   showNews();
+  reportCards(cards().length > 0);
 }
+// Once the start page is there, and whenever it comes back to the screen. Later than what the app was opened for.
+const CARD_LATER_MS = 1000;
+const cardSoon = () => setTimeout(() => { if (stage.hidden) nextCard(); }, CARD_LATER_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) cardSoon(); });
 
 // For the back gesture (navigation.js)
 const postLayer = { open: () => !stage.hidden, close };
 
-export { setupPost, openShare, openPost, postArrived, hasNews, postLayer };
+export { setupPost, cardArrived, openCards, cardSoon, makeWay, openShare, openPost, postArrived, hasNews, postLayer };

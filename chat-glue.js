@@ -21,7 +21,7 @@ import { currentConversationEmail, appendConvMessage, markConvMessageDelivered }
 import { api, refreshContacts, pollCallStatus, blockedEmails, myContacts, onlyAcceptFromContacts, pendingRequests, renderRequests, nameOf } from './contacts.js';
 import { kidMode } from './kid-store.js';
 import { inFamilyApp, saveToDevice } from './native-app.js';
-import { postArrived } from './kid-post.js';
+import { postArrived, cardArrived } from './kid-post.js';
 import { isValidSeq, fileType, isGroup } from './chatStore.js';
 import { sendMail, sendMailTo, receiveMail } from './mailbox.js';
 import { groupAt, isMember, shownGroups, recipientsOf, authorShown, takeGroup, isMuted, addressOf, stateOf, tagOf, GROUPS_OUT } from './groups.js';
@@ -330,7 +330,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
           postArrived();
           noteStranger(peerEmail.toLowerCase());
           keepInGallery(peerEmail.toLowerCase(), name, mimeType, fileBytes);
-          playMessageSound();
+          if (!cardArrived(recorded, peerEmail.toLowerCase())) playMessageSound();
         }
         continue;
       }
@@ -366,7 +366,7 @@ async function backgroundChatSession(stream, noiseTransport, isCaller, chatStore
         refreshContacts(); // updates the list-pane preview text
         postArrived();
         notifyIfHidden(peerEmail, text); // CADS-webconference-demo#55/#56
-        playMessageSound();
+        if (!cardArrived(recorded, peerEmail.toLowerCase())) playMessageSound();
       }
     }
   } catch {
@@ -596,7 +596,7 @@ async function keepMail(from, m) {
   postArrived();
   if (bytes) keepInGallery(from, name, mime, bytes);
   notifyIfHidden(from, bytes ? `📎 ${name || t('A file')}` : text);
-  if (!document.hidden) playMessageSound();
+  if (!cardArrived(recorded, from) && !document.hidden) playMessageSound();
 }
 
 // Whoever has been taken out of the group, or was never in it, is not heard; what somebody may not see here is stored
@@ -617,7 +617,7 @@ async function keepGroupMail(from, m) {
   if (m.bytes) keepInGallery(from, m.name, m.mime, m.bytes);
   if (isMuted(address)) return;
   notifyIfHidden(`${group.emoji} ${group.name}`, `${nameOf(from)}: ${m.bytes ? `📎 ${m.name || t('A file')}` : m.text}`);
-  if (!document.hidden) playMessageSound();
+  if (!cardArrived(recorded, from) && !document.hidden) playMessageSound();
 }
 
 async function tryBackgroundDeliver(identity, peerEmail) {

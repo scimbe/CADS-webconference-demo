@@ -32,7 +32,7 @@ import { syncNow } from './sync.js';
 import { refreshAccessRequests } from './access-requests.js';
 import { renderBlockedList, openConversation, closeConversation, showGroupHeader, currentConversationEmail } from './messenger-ui.js';
 import { tryBackgroundDeliver, autoAcceptChatDelivery, setDialerChatStore, dialerChatStore, sendMessage, deliverGroup, placeOf, pickUpMail, deliveryInFlight, GALLERY_OFF_KEY } from './chat-glue.js';
-import { setupPost, openShare, openPost } from './kid-post.js';
+import { setupPost, openShare, openPost, openCards, cardSoon, makeWay } from './kid-post.js';
 import { setupGroups, allGroups, listedGroups, shownGroups, authorShown, GROUPS_OUT } from './groups.js';
 import { setupReactions, loadReactions, cardsIn, deliverReactions } from './reactions.js';
 import { offerGroups } from './group-ui.js';
@@ -732,6 +732,7 @@ async function runDialer(identity, { verified = false } = {}) {
     // otherwise silently swallow every subsequent incoming call forever
     // (showIncoming() bails out early whenever currentIncoming is non-null).
     clearIncoming();
+    makeWay();
     kidConnecting(incoming.fromEmail);
     missedSeen(incoming.fromEmail);
     const name = nameOf(incoming.fromEmail);
@@ -799,6 +800,8 @@ async function runDialer(identity, { verified = false } = {}) {
     onUpdate: (state) => { document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || ''; },
     onOpen: (wanted) => {
       inUse();
+      if (wanted.what === 'card') { openCards(() => pickUpMail(identity)); return; }
+      makeWay();
       if (wanted.what === 'share') openShare(wanted);
       else if (wanted.what === 'callback') {
         if (!mayCall(wanted.from) || currentIncoming) return;
@@ -870,6 +873,7 @@ async function runDialer(identity, { verified = false } = {}) {
   };
   if (inSimpleMode(identity.email)) {
     enterSimpleMode(identity);
+    cardSoon();
     // Asked once: the grown-up who has just signed in is still here. Later it would be the child who sets it.
     if (takePinGone() && kidMode() && !await ensureSimplePinSet(identity, '')) await ensureSimplePinSet(identity, '');
   } else if (kidMode()) setKidMode(false); // left over from another account

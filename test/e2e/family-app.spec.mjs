@@ -409,6 +409,21 @@ test.describe('on a phone', () => {
     });
   });
 
+  test('a grown-up chooses in the menu whose messages come up large for the child, and the app hears it', async ({ page }) => {
+    await withFamilyApp(page, async ({ url, state }) => {
+      await setUpDevice(page, url);
+      await addContact(page, MAMA);
+      await page.click('#msg-back-btn');
+      const card = () => state.sent.filter((m) => m.type === 'contacts').at(-1).contacts.find((c) => c.email === MAMA).card;
+      const choose = async (name) => { await hold(page, row(page, MAMA)); await page.getByRole('button', { name }).click(); };
+      await choose('Show in the simple view');
+      await choose('show new messages large, once');
+      await expect.poll(card).toBe(true);
+      await choose('no longer show messages large');
+      await expect.poll(card).toBe(undefined);
+    });
+  });
+
   test('the list has the latest chat on top and can be searched', async ({ page }) => {
     await withFamilyApp(page, async ({ url }) => {
       await setUpDevice(page, url);

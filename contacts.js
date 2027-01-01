@@ -23,7 +23,7 @@ import { formatMsgTime, openConversation, closeConversation, currentConversation
 import { showActions } from './touch.js';
 import { dialerChatStore } from './chat-glue.js';
 import { inFamilyApp, shareContacts } from './native-app.js';
-import { kidMode, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
+import { kidMode, mapFor, photosFor, startCodesFor, photoFromFile, portrait } from './kid-store.js';
 import { kidCall } from './kid.js';
 import { openPost, hasNews } from './kid-post.js';
 import { listedGroups, shownGroups, authorShown, isMuted, rulesForApp } from './groups.js';
@@ -480,8 +480,9 @@ async function doRefreshContacts() {
   renderSimpleScreen(contacts);
   renderRequests();
   const photos = photosFor(myEmail).all();
+  const bigCards = mapFor('cards', myEmail).all();
   shareContacts({
-    contacts: mine.map((email) => ({ email, name: myNames?.get(email) || '', photo: photos[email] })),
+    contacts: mine.map((email) => ({ email, name: myNames?.get(email) || '', photo: photos[email], card: bigCards[email] ? true : undefined })),
     blocked: blockedEmails ? blockedEmails.all() : [],
     onlyContacts: onlyAcceptFromContacts || kidMode(),
     kid: kidMode(),
@@ -648,6 +649,14 @@ function showContactActions(email) {
           simplePins.add(email);
           if (known) myContacts.add(email); // now somebody has decided it
         }
+        refreshContacts();
+      },
+    },
+    pinned && {
+      icon: '💌', label: mapFor('cards', myEmail).get(email) ? t("In kids' mode: no longer show messages large") : t("In kids' mode: show new messages large, once"),
+      run: () => {
+        const big = mapFor('cards', myEmail);
+        big.set(email, big.get(email) ? null : 1);
         refreshContacts();
       },
     },

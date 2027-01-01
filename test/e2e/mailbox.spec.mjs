@@ -526,3 +526,141 @@ for (const count of [2, 5]) {
     }, Object.fromEntries(names.slice(0, count).map((n, i) => [`p${i}@x.com`, n])));
   });
 }
+
+// ---- The card with what Mama or Papa have just sent
+
+const tell = async (page, message) => {
+  await page.waitForFunction(() => window.familyApp.onmessage);
+  await page.evaluate((m) => window.familyApp.onmessage({ data: JSON.stringify(m) }), message);
+};
+const told = (page, type) => page.evaluate((t) => window.sent.filter((m) => m.type === t), type);
+const write = async (page, ...texts) => {
+  for (const text of texts) { await page.locator('#msg-compose-input').fill(text); await page.locator('#msg-compose-input').press('Enter'); }
+  await expect(page.locator('.chat-msg.me:not(.pending)').filter({ hasText: texts.at(-1) })).toBeVisible({ timeout: 20000 });
+};
+// These sites have no socket that says "mail", so the page is told to look. `away`: it is off the screen when the answer comes.
+const look = (page, away = false) => page.evaluate((off) => {
+  delete document.hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+  if (off) Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+}, away);
+// As a grown-up does it in the contact's menu.
+const wantCards = (page, from = PAPA) => page.evaluate(([me, who]) => localStorage.setItem(`ct-webconference-cards:${me}`, JSON.stringify({ [who]: 1 })), [KID, from]);
+const waitingCards = (page) => page.evaluate((me) => JSON.parse(localStorage.getItem(`ct-webconference-cards-waiting:${me}`) || '[]').length, KID);
+
+test('a card shows Papa\'s message once, over the start page, until it is put away', async ({ browser }, info) => {
+  await family(browser, async ({ kid, papa }) => {
+    const tablet = await kid.open();
+    await wantCards(tablet);
+    const phone = await papa.open();
+    await openChat(phone);
+    await write(phone, 'Gute Nacht, mein Schatz. Ich bin gleich zu Hause!');
+    await look(tablet);
+    const card = tablet.locator('#kid-post.kid-note');
+    await expect(card).toContainText('Gute Nacht, mein Schatz', { timeout: 20000 });
+    await expect(card).toContainText('Papa');
+    await expect(card.getByRole('button')).toHaveCount(1); // only an app that says so reads aloud
+    await tell(tablet, { type: 'can-speak' });
+    await card.getByRole('button', { name: 'Read aloud' }).click();
+    expect((await told(tablet, 'speak')).at(-1).text).toBe('Gute Nacht, mein Schatz. Ich bin gleich zu Hause!');
+    expect(await cutOff(tablet)).toEqual([]);
+    await tablet.screenshot({ path: info.outputPath('karte.png') });
+    await card.getByRole('button', { name: 'Put away' }).click();
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    expect((await told(tablet, 'speak')).at(-1).text).toBe('');
+    expect(await told(tablet, 'kid-leave')).toEqual([]); // the child was here anyway
+    expect((await told(tablet, 'cards')).at(-1).waiting).toBe(false);
+    await tablet.reload();
+    await expect(tablet.locator('#simple-post-btn[data-news]')).toBeVisible();
+    await tablet.waitForTimeout(2000);
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    await tablet.locator('#simple-post-btn').click();
+    await expect(tablet.locator('#kid-post')).toContainText('Gute Nacht'); // it stays in the post
+    expect(tablet.errors.concat(phone.errors)).toEqual([]);
+  });
+});
+
+test('the app comes up for a card and goes back to the home page after the last one', async ({ browser }, info) => {
+  await family(browser, async ({ kid, papa }) => {
+    const before = await kid.open();
+    await wantCards(before);
+    await before.close();
+    const phone = await papa.open();
+    await openChat(phone);
+    await write(phone, 'eins');
+    await phone.locator('#msg-attach-input').setInputFiles({ name: 'bild.png', mimeType: 'image/png', buffer: PNG });
+    await expect(phone.locator('.chat-msg.me:not(.pending)')).toHaveCount(2, { timeout: 20000 });
+    const tablet = await kid.open();
+    await tell(tablet, { type: 'open', what: 'card' });
+    const card = tablet.locator('#kid-post.kid-note');
+    await expect(card).toContainText('eins', { timeout: 20000 });
+    await expect.poll(() => waitingCards(tablet)).toBe(2);
+    await card.getByRole('button', { name: 'Put away' }).click();
+    await expect(card.locator('img.kid-post-media')).toBeVisible();
+    await tablet.screenshot({ path: info.outputPath('karte-bild.png') });
+    expect(await told(tablet, 'kid-leave')).toEqual([]);
+    await card.getByRole('button', { name: 'Put away' }).click();
+    await expect.poll(() => told(tablet, 'kid-leave')).toHaveLength(1);
+    await tell(tablet, { type: 'open', what: 'card' }); // nothing left: back at once, without a card
+    await expect.poll(() => told(tablet, 'kid-leave')).toHaveLength(2);
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+  });
+});
+
+test('a card waits while the page is hidden or the mirror is open, and gives way to it', async ({ browser }) => {
+  await family(browser, async ({ kid, papa }) => {
+    const tablet = await kid.open();
+    await wantCards(tablet);
+    const phone = await papa.open();
+    await openChat(phone);
+    await tell(tablet, { type: 'open', what: 'mirror' });
+    await expect(tablet.locator('#kid-stage')).toBeVisible();
+    await write(phone, 'hallo');
+    await look(tablet);
+    await expect.poll(async () => (await told(tablet, 'cards')).at(-1)?.waiting, { timeout: 20000 }).toBe(true);
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    await tablet.locator('#kid-stage').getByRole('button', { name: 'Back' }).click();
+    await tell(tablet, { type: 'open', what: 'card' });
+    await expect(tablet.locator('#kid-post.kid-note')).toContainText('hallo');
+    await tell(tablet, { type: 'open', what: 'mirror' });
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    await expect(tablet.locator('#kid-stage')).toBeVisible();
+    expect(await waitingCards(tablet)).toBe(1); // not put away, so it comes again
+    await tablet.locator('#kid-stage').getByRole('button', { name: 'Back' }).click();
+    await write(phone, 'noch da?');
+    await look(tablet, true);
+    await expect.poll(() => waitingCards(tablet), { timeout: 20000 }).toBe(2);
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    await look(tablet);
+    await expect(tablet.locator('#kid-post.kid-note')).toContainText('hallo');
+  });
+});
+
+test('many at once: the newest alone; and no card from anybody else', async ({ browser }) => {
+  await family(browser, async ({ kid, papa }) => {
+    const tablet = await kid.open();
+    await wantCards(tablet);
+    const phone = await papa.open();
+    await openChat(phone);
+    await write(phone, ...[1, 2, 3, 4, 5].map((n) => `Nachricht ${n}`));
+    await look(tablet, true);
+    await expect.poll(() => waitingCards(tablet), { timeout: 20000 }).toBe(5);
+    await tell(tablet, { type: 'open', what: 'card' });
+    const card = tablet.locator('#kid-post.kid-note');
+    await expect(card).toContainText('Nachricht 5');
+    await expect(card).toContainText('There is more');
+    await card.getByRole('button', { name: 'Put away' }).click();
+    await expect.poll(() => told(tablet, 'kid-leave')).toHaveLength(1);
+    expect(await waitingCards(tablet)).toBe(0);
+    await tablet.locator('#simple-post-btn').click();
+    await tablet.locator('#kid-post').getByRole('button', { name: 'Back' }).last().click();
+    await expect(tablet.locator('#simple-post-btn[data-news]')).toHaveCount(0);
+    await wantCards(tablet, OMA);
+    await write(phone, 'Nachricht 6');
+    await look(tablet);
+    await expect(tablet.locator('#simple-post-btn[data-news]')).toBeVisible({ timeout: 20000 });
+    await tablet.waitForTimeout(1500);
+    await expect(tablet.locator('#kid-post')).toBeHidden();
+    expect(await waitingCards(tablet)).toBe(0);
+  });
+});
