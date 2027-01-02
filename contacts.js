@@ -518,6 +518,16 @@ function previewOf(last, group) {
   const waiting = last.of ? last.todo?.length >= last.of : last.pending;
   return `${waiting ? '🕓' : '✓'} ${summary}`;
 }
+// The list is drawn every few seconds, so the messages are only counted when something has changed.
+const counted = new Map();
+async function countUnread({ email, last, group }, since) {
+  const key = `${myEmail} ${last.seq} ${last.ts} ${since} ${group ? group.members.length : ''}`;
+  if (counted.get(email)?.key === key) return counted.get(email).count;
+  const rows = await dialerChatStore.unreadSince(email, since).catch(() => []);
+  const count = Math.max(1, rows.filter((m) => !group || !m.author || authorShown(m.author)).length);
+  counted.set(email, { key, count });
+  return count;
+}
 // `contacts` also has the groups: {email: address, group}
 async function renderContacts(contacts) {
   const rows = await Promise.all(contacts.map(async ({ email, online, group }) => ({
@@ -529,7 +539,7 @@ async function renderContacts(contacts) {
     for (const row of rows) {
       if (!marks.isUnread(row.last) || (row.group && !authorShown(row.last.author))) continue;
       if (row.email === currentConversationEmail && document.visibilityState === 'visible') marks.markRead(row.last);
-      else row.unread = true;
+      else row.unread = await countUnread(row, marks.readUntil(row.email));
     }
   }
   const latest = (r) => Math.max(r.last?.ts || 0, r.missed || 0);
@@ -571,6 +581,13 @@ async function renderContacts(contacts) {
       time.className = 'msg-row-time';
       time.textContent = formatMsgTime(last.ts);
       top.appendChild(time);
+      if (unread) {
+        const count = document.createElement('span');
+        count.className = 'msg-row-count';
+        count.textContent = unread > 99 ? '99+' : unread;
+        count.setAttribute('aria-label', unread === 1 ? t('1 new message') : t('{count} new messages', { count: count.textContent }));
+        top.appendChild(count);
+      }
       preview.textContent = previewOf(last, group);
     }
     body.append(top);
@@ -721,7 +738,8 @@ function readMarks() {
   const save = () => localStorage.setItem(key, JSON.stringify(marks));
   if (!marks) { marks = { since: Date.now(), peers: {} }; save(); }
   return {
-    isUnread: (last) => last?.from === 'peer' && last.ts > (marks.peers[last.peerEmail] || marks.since),
+    readUntil: (email) => marks.peers[email.toLowerCase()] || marks.since,
+    isUnread(last) { return last?.from === 'peer' && last.ts > this.readUntil(last.peerEmail); },
     markRead: (last) => { marks.peers[last.peerEmail] = last.ts; save(); },
   };
 }
@@ -864,6 +882,7 @@ let outgoingChannel = null;
 function setOutgoingChannel(v) { outgoingChannel = v; }
 
 export {
+  readMarks,
   setCallNote,
   noteApiResult,
   noInternet,

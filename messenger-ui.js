@@ -15,7 +15,7 @@ import {
   blockedList, blockedEmpty, dialEmailInput, msgConvPlaceholder, msgConversation,
   messengerShell, convAvatar, convName, convMessages, convStatus, msgCallBtn, msgComposeForm, log,
 } from './ui-dom.js';
-import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts, myEmail } from './contacts.js';
+import { blockedEmails, myContacts, nameOf, canReach, showPresence, setCallNote, outgoingChannel, api, refreshContacts, myEmail, readMarks } from './contacts.js';
 import { dialerChatStore } from './chat-glue.js';
 import { stickerNode } from './stickers.js';
 import { inFamilyApp, canSave, saveToDevice } from './native-app.js';
@@ -160,6 +160,50 @@ function systemLine(text, className = '') {
   line.scrollIntoView({ block: 'nearest' });
   return line;
 }
+// Where the open chat stays while pictures load and the keyboard comes and goes, until somebody scrolls: at its end or at
+// the line above the new messages. null: wherever it was scrolled to.
+let hold = null;
+let newLine = null;
+let placed = 0; // where that was last; the pane being anywhere else means that somebody has scrolled
+const isAtEnd = () => convMessages.scrollHeight - convMessages.scrollTop - convMessages.clientHeight < 8;
+const atEnd = () => { convMessages.scrollTop = convMessages.scrollHeight; };
+// The last message that has been read stays in sight above the line, or at least its end.
+const atNewLine = () => {
+  const read = newLine.previousElementSibling;
+  const room = Math.min(read ? read.offsetHeight + 24 : 0, convMessages.clientHeight * 0.4);
+  convMessages.scrollTop += newLine.getBoundingClientRect().top - convMessages.getBoundingClientRect().top - room;
+};
+const place = () => { if (!hold) return; hold(); placed = convMessages.scrollTop; };
+// The browser's own way of keeping the place would look like somebody scrolling, so it is only on without `hold`.
+const stay = (where) => { hold = where; convMessages.style.overflowAnchor = hold ? 'none' : ''; place(); };
+const resized = new ResizeObserver(place);
+function dropNewLine() {
+  newLine?.remove();
+  newLine = null;
+  if (hold === atNewLine) stay(isAtEnd() ? atEnd : null);
+}
+function putNewLine(bubble) {
+  dropNewLine();
+  newLine = document.createElement('div');
+  newLine.className = 'msg-new';
+  newLine.setAttribute('role', 'separator');
+  newLine.textContent = t('New messages');
+  bubble.before(newLine);
+}
+convMessages.addEventListener('scroll', () => {
+  if (hold && Math.abs(convMessages.scrollTop - placed) < 2) return;
+  stay(isAtEnd() ? atEnd : null);
+}, { passive: true });
+document.addEventListener('visibilitychange', () => { if (document.hidden) dropNewLine(); else place(); });
+// The oldest message of the history that has not been read, by the same rule as the number in the list.
+function firstUnread(history, since) {
+  let first = null;
+  for (const m of [...history].reverse()) {
+    if (m.from === 'me' || m.ts <= since) break;
+    if (!m.author || authorShown(m.author)) first = m;
+  }
+  return first && convMessages.querySelector(`.chat-msg.peer[data-seq="${CSS.escape(String(first.seq))}"]`);
+}
 // While a chat is being opened: what is to happen to its messages once the history is there, else null. What arrives
 // meanwhile belongs below it.
 let afterHistory = null;
@@ -170,6 +214,7 @@ async function openConversation(email) {
   const myGeneration = ++conversationGeneration;
   // What became of a call to somebody else does not belong into this chat; a call that still rings keeps its note.
   if (email !== currentConversationEmail && !outgoingChannel) setCallNote('', '');
+  const since = myEmail ? readMarks().readUntil(email) : Infinity; // before the list marks it as read
   currentConversationEmail = email;
   afterHistory = dialerChatStore ? [] : null;
   ensureLiveUpdatesRegistered();
@@ -191,6 +236,9 @@ async function openConversation(email) {
   stopVoice();
   revokeConvBlobUrls(); // #59 -- release the previous render's file-attachment blob URLs before creating new ones
   convMessages.innerHTML = '';
+  hold = newLine = null;
+  resized.disconnect();
+  resized.observe(convMessages);
   if (dialerChatStore) {
     const [history] = await Promise.all([dialerChatStore.history(email), loadReactions(email)])
       .catch((e) => { log(`history not readable: ${e.message || e}`); return [[]]; });
@@ -199,8 +247,10 @@ async function openConversation(email) {
     afterHistory = null;
     for (const m of history) appendConvMessage(m, false);
     for (const run of waiting) run();
-    convMessages.scrollTop = convMessages.scrollHeight; // once, not for every message: that takes long
     if (group) { showGroupHeader(); group.members.forEach(showPeerNote); } else showPeerNote(email);
+    const first = firstUnread(history, since);
+    if (first) putNewLine(first);
+    stay(newLine ? atNewLine : atEnd); // once, not for every message: that takes long
   }
   await refreshContacts(); // updates the .active row highlight
 }
@@ -484,9 +534,16 @@ function appendConvMessage(message, scroll = true) {
   div.append(body, meta);
   messages.set(div, message);
   drawReactions(div, message);
+  resized.observe(div);
   if (shown) { shown.replaceWith(div); return; } // the readable copy came after all
+  const sawEnd = scroll && (hold === atEnd || isAtEnd());
   convMessages.appendChild(div);
-  if (scroll) convMessages.scrollTop = convMessages.scrollHeight;
+  if (!scroll) return;
+  if (from === 'me') { dropNewLine(); stay(atEnd); return; }
+  if (!document.hidden && sawEnd) { stay(atEnd); return; }
+  // Nobody is pulled away from what they are reading further up.
+  if (!newLine) putNewLine(div);
+  if (document.hidden && sawEnd) stay(atNewLine); else place();
 }
 
 // CADS-webconference-demo#49: flips a specific "sending…" bubble to

@@ -797,6 +797,26 @@ export class ChatStore {
     return this._decodeRecord(row).catch(() => ({ ...this._plainFields(row), text: '', corrupted: true }));
   }
 
+  // What the peer has sent since `since` and after my own last message, newest first, at most `most`. A group's texts come
+  // with their author, for which they have to be decrypted; files never are.
+  async unreadSince(peerEmail, since, most = 100) {
+    const db = await this._getDb();
+    const conversation = conversationKey(this.identity.email, peerEmail);
+    const rows = await new Promise((resolve, reject) => {
+      const found = [];
+      const tx = db.transaction(STORE, 'readonly');
+      tx.onerror = () => reject(tx.error);
+      tx.objectStore(STORE).index('byConversation')
+        .openCursor(IDBKeyRange.bound([conversation, -Infinity], [conversation, Infinity]), 'prev').onsuccess = (ev) => {
+          const cursor = ev.target.result;
+          if (!cursor || cursor.value.from === 'me' || cursor.value.ts <= since || found.length >= most) { resolve(found); return; }
+          found.push(cursor.value);
+          cursor.continue();
+        };
+    });
+    return Promise.all(rows.map((row) => (isGroup(peerEmail) && row.kind !== 'file' && this._decodeRecord(row).catch(() => null)) || this._plainFields(row)));
+  }
+
   // Outbox: every not-yet-delivered outgoing message for one peer, oldest
   // first -- what setupChatChannel's 'open' handler flushes the moment a
   // live channel to that peer actually exists. CADS-webconference-demo#24:

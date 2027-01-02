@@ -420,7 +420,7 @@
  .msg-chat-list .contact-avatar{width:2.6rem;height:2.6rem;font-size:1rem;flex-shrink:0}
  .msg-row-body{flex:1;min-width:0}
  .msg-row-top{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem}
- .msg-row-name{font-size:.92rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .msg-row-name{font-size:.92rem;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .msg-row-time{font-size:.875rem;color:var(--muted);flex-shrink:0}
  .msg-row-preview{font-size:.9rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.15rem}
  .msg-row-preview .you{color:var(--muted2)}
@@ -441,10 +441,13 @@
  #contacts-list li,.chat-msg{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
  @media (hover:hover){.chat-msg{-webkit-user-select:text;user-select:text}}
  #contacts-list li.filtered{display:none}
- li.unread .msg-row-name,li.unread .msg-row-preview{color:var(--text);font-weight:700}
+ li.unread .msg-row-preview{color:var(--text);font-weight:700}
+ li.unread .msg-row-name{color:var(--text);font-weight:800}
  .msg-row-missed{font-size:.86rem;font-weight:700;color:var(--danger);margin-top:.15rem}
  li.unread .msg-row-time{color:var(--accent2)}
- li.unread .msg-row-time::after{content:"";display:inline-block;width:.6rem;height:.6rem;border-radius:50%;background:var(--accent2);margin-left:.4rem}
+ .msg-row-count{flex:none;min-width:1.5rem;padding:0 .4rem;border-radius:99px;background:var(--accent2);color:var(--bg);font-size:.86rem;font-weight:800;line-height:1.5rem;text-align:center}
+ .msg-new{align-self:stretch;display:flex;align-items:center;gap:.6rem;color:var(--accent2);font-size:.875rem;font-weight:700;margin:.3rem 0}
+ .msg-new::before,.msg-new::after{content:"";flex:1;border-top:1px solid currentColor}
  .msg-day{align-self:center;background:var(--panel2);color:var(--muted);font-size:.875rem;border-radius:99px;padding:.2rem .7rem;margin:.3rem 0}
  .msg-conv-messages .chat-msg .meta{text-align:right}
 
