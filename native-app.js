@@ -29,7 +29,8 @@
 //                                              notify: Android lets it show notifications; settings: it understands
 //                                              'open-settings'. Comes again whenever the app is back on the screen
 //               {type:'missed', calls: [{from, at}]}  calls nobody answered while this client was not running
-//               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now) or 'failed'
+//               {type:'update', state}        'current', 'loading', 'ready' (Android may ask now), 'failed', and from 0.9.2
+//                                              'refused' (by Android) or 'later' (not during a call)
 //               {type:'saved', ok}
 //               {type:'buzz', why}            'ok', or what keeps the device from vibrating: 'silent', 'dnd', 'off' (Android's
 //                                              main switch), 'messages' (only for those) or 'none' (it cannot)

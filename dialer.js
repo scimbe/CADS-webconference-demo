@@ -129,9 +129,21 @@ const BUZZ_STATES = {
   messages: t('Calls vibrate. For messages it is switched off in the Android settings of Familienruf: Notifications.'),
   none: t('This device cannot vibrate.'),
 };
+const LOOK_FOR_APP_KEY = 'webconference-look-for-app'; // the button has loaded a newer page, the app is still to be asked
+function showDownload({ file }) {
+  const link = document.getElementById('app-download');
+  link.href = `http://${location.host}/app/${file}`;
+  link.hidden = false;
+  return link;
+}
+async function offerDownload() {
+  const latest = await fetch('/app/latest.json').then((r) => r.json());
+  if (/^[\w.-]+\.apk$/.test(latest?.file || '') && !kidMode()) showDownload(latest);
+}
 const UPDATE_STATES = {
   current: t('✓ Everything is up to date'), loading: t('A new version is being loaded …'), failed: t('That did not work. Please try again later.'),
   ready: t('The new version is ready. Android may ask once whether to install it.'),
+  refused: t('Android did not install it. Please use the button below.'), later: t('Please end the call first.'),
 };
 // Above the contacts and above the tiles; kid.css keeps it off the child's screen.
 function silentBanners(text, onTap) {
@@ -809,6 +821,7 @@ async function runDialer(identity, { verified = false } = {}) {
       setAppVersion(version);
       document.getElementById('app-update-btn').hidden = false;
       document.getElementById('app-download').hidden = true;
+      if (sessionStorage.getItem(LOOK_FOR_APP_KEY)) { sessionStorage.removeItem(LOOK_FOR_APP_KEY); checkForUpdate(); }
       document.getElementById('app-version').textContent = `Familienruf ${version}`;
       document.getElementById('app-section').hidden = false;
       document.getElementById('app-muted').hidden = notify !== false;
@@ -817,7 +830,11 @@ async function runDialer(identity, { verified = false } = {}) {
       document.getElementById('buzz-test').hidden = !canBuzz || kidMode();
     },
     onBuzz: (why) => { document.getElementById('buzz-state').textContent = BUZZ_STATES[why] || ''; },
-    onUpdate: (state) => { document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || ''; },
+    onUpdate: (state) => {
+      document.getElementById('app-update-state').textContent = UPDATE_STATES[state] || '';
+      // Up to 0.9.1 Android's question can get lost: the way through the browser always works.
+      if (state === 'ready' || state === 'refused') offerDownload().catch(() => {});
+    },
     onOpen: (wanted) => {
       inUse();
       if (wanted.what === 'card') { openCards(() => pickUpMail(identity)); return; }
@@ -862,9 +879,7 @@ async function runDialer(identity, { verified = false } = {}) {
     document.getElementById('app-version').textContent = t('Familienruf, an older version');
     document.getElementById('app-update-state').textContent = t('Newest: {version}', { version: latest.versionName });
     document.getElementById('app-update-btn').hidden = true;
-    const link = document.getElementById('app-download');
-    link.href = `http://${location.host}/app/${latest.file}`;
-    link.hidden = false;
+    const link = showDownload(latest);
     outdated = silentBanners(t('⬇ Familienruf is out of date. Please tap here.'), () => link.click());
     for (const b of outdated) b.hidden = false;
     document.getElementById('app-section').hidden = false;
@@ -875,7 +890,8 @@ async function runDialer(identity, { verified = false } = {}) {
     state.textContent = t('Looking …');
     if (await isNewWebThere() && !currentIncoming && !outgoingChannel && !deliveryInFlight.size) {
       state.textContent = UPDATE_STATES.loading;
-      location.reload(); // the next start looks for a newer app by itself
+      sessionStorage.setItem(LOOK_FOR_APP_KEY, '1'); // the app looks only now and then by itself
+      location.reload();
     } else checkForUpdate();
   };
   keepWebFresh(() => !currentIncoming && !outgoingChannel && !deliveryInFlight.size && !currentConversationEmail

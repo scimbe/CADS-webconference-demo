@@ -336,6 +336,8 @@ export const GERMAN = {
   "Couldn't reach {name}.": '{name} war nicht zu erreichen.',
   '{name} declined the call.': '{name} kann gerade nicht.',
   "{name} didn't answer.": '{name} hat nicht abgenommen.',
+  'Android did not install it. Please use the button below.': 'Android hat sie nicht installiert. Bitte nimm die Taste darunter.',
+  'Please end the call first.': 'Bitte beende zuerst den Anruf.',
   '📳 Test vibration': '📳 Vibration testen',
   'It should have vibrated just now.': 'Gerade sollte es vibriert haben.',
   'Your phone is set to silent. Please switch it to ring or vibrate.': 'Dein Handy ist lautlos gestellt. Bitte stell es auf Klingeln oder Vibrieren.',

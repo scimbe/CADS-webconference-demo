@@ -478,8 +478,24 @@ test('a new version of the website: the button loads it, and an unused app does 
     await page.locator('#app-update-btn').click();
     await expect.poll(same).toBe(false);
 
-    // a short absence changes nothing, a long one does
+    // after that the app is asked too, and the way through the browser is there if Android's question does not come
     await expect(page.locator('#msg-search')).toBeVisible();
+    await page.route('**/app/latest.json', (r) => r.fulfill({ json: { versionCode: 18, versionName: '0.9.2', file: 'Familienruf-0.9.2.apk' } }));
+    const looked = () => state.sent.filter((m) => m.type === 'check-update').length;
+    expect(looked()).toBe(1);
+    await message(page, { type: 'app', version: '0.9.1' });
+    await expect.poll(looked).toBe(2);
+    await message(page, { type: 'app', version: '0.9.1' });
+    await page.locator('#msg-menu-toggle').click();
+    await expect(page.locator('#app-download')).toBeHidden();
+    await message(page, { type: 'update', state: 'refused' });
+    await expect(page.locator('#app-update-state')).toContainText('did not install');
+    await expect(page.locator('#app-download')).toHaveAttribute('href', /^http:\/\/.*\/app\/Familienruf-0\.9\.2\.apk$/);
+    await expect(page.locator('#app-download')).toBeVisible();
+    expect(looked()).toBe(2);
+    await page.evaluate(() => { document.getElementById('msg-menu').hidden = true; });
+
+    // a short absence changes nothing, a long one does
     await page.waitForLoadState('networkidle');
     await mark();
     version = 'c'.repeat(32);
